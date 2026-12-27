@@ -9,7 +9,7 @@ road ribbons with marking helpers, and placement/density helpers for trees,
 buildings and ground cover. Pure L1 library; no GPU, I/O, services or
 failures.
 
-Status: **v0.1.0** (Blood 0.0.19, macOS arm64). Pure library: no `needs`, no
+Status: **v0.2.0** (Blood 0.0.19, macOS arm64). Pure library: no `needs`, no
 failures, no I/O. Dependencies `geom` and `png` (`Dep { name: "geom" }`,
 `Dep { name: "png" }`; `png` is only used for `png.Image` return types —
 callers call `png.encode`). No app/sky vocabulary.
@@ -108,15 +108,18 @@ texture dims `tex_w x tex_h`.
 
 | Ring | Name | r range (m) | exp | segs | rows | skirt (m) | tex | tris | verts |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | micro | 0.5–16 | 2.0 | 160 | 12 | 3 | 1024×512 | 4,320 | 2,255 |
-| 1 | detail | 16–60 | 1.4 | 192 | 18 | 8 | 1024×256 | 7,680 | 4,053 |
-| 2 | near | 60–400 | 1.5 | 176 | 56 | 14 | 1024×256 | 20,416 | 10,443 |
-| 3 | mid | 400–900 | 1.0 | 160 | 20 | 22 | 512×128 | 7,040 | 3,703 |
-| 4 | far | 900–2500 | 1.0 | 112 | 8 | 36 | 512×64 | 2,240 | 1,243 |
-| — | **total** | — | — | — | — | — | — | **41,696** | **21,697** |
+| 0 | micro | 0.5–16 | 2.0 | 160 | 12 | 3 | 1024×1024 | 4,320 | 2,255 |
+| 1 | detail | 16–60 | 1.4 | 192 | 18 | 8 | 1024×1024 | 7,680 | 4,053 |
+| 2 | near | 60–400 | 1.5 | 176 | 56 | 14 | 1024×512 | 20,416 | 10,443 |
+| 3 | mid | 400–900 | 1.0 | 320 | 24 | 22 | 1024×256 | 16,640 | 8,667 |
+| 4 | far | 900–2500 | 1.0 | 384 | 18 | 36 | 512×128 | 15,360 | 8,085 |
+| — | **total** | — | — | — | — | — | — | **64,416** | **33,503** |
 
-  Grid triangles: 38,656; centre-cap fan (ring 0): 160; skirts: 2,880
-  (ring 0 outer only + rings 1–4 inner and outer). Mesh build ~1.2 ms.
+  Grid triangles: 59,648; centre-cap fan (ring 0): 160; skirts: 4,608
+  (ring 0 outer only + rings 1–4 inner and outer). Mesh build ~1.4 ms. v0.2.0
+  doubles the micro/detail/near texel resolution (1024² micro 0.5–16 m, 1024²
+  detail 16–60 m, 1024×512 near) and raises the far ring to 384 segments ×
+  18 rows for a smoother 0.9–2.5 km silhouette.
 - `ring_radius(spec: RingSpec, v: f64) -> f64`,
   `ring_world_xz(spec: RingSpec, center_x: f64, center_z: f64, u: f64, v: f64) -> (f64, f64)`
   — the polar mapping shared by mesh and material baking
@@ -172,10 +175,12 @@ fan (not a degenerate ring) to avoid polar pinching.
   with alpha 255 for engines preferring a separate map.
 - `bake_chunk_material(hf: Heightfield, chunk: ChunkMesh, params: MaterialParams) -> ChunkTex`
   — samples texel `(px,py)` at polar `u=(px+0.5)/w`, `v=(py+0.5)/h` via
-  `ring_world_xz`. Albedo: muted natural palette (grass `#5a6b45`-range, dry
-  straw, soil, rock strata bands + scree + crack network, gravel, snow) with
-  multi-scale micro breakup (micro/tuft/grain/speck). Normal: finite-difference
-  gradient of detail height (`eps 0.045 m`) projected into the ring tangent
+  `ring_world_xz`. Albedo: lightened, desaturated natural palette (grass
+  `#566a45`-range luma 0.42–0.48, saturation ≤ ~0.30, dry straw, soil, rock
+  strata bands + scree + crack network, gravel, snow) with dry-yellow/soil
+  breakup patches and stronger multi-scale micro breakup
+  (micro/tuft/grain/speck). Normal: finite-difference
+  gradient of detail height (`eps 0.015 m`) projected into the ring tangent
   frame, multi-scale; macro normals come from mesh vertex normals. Roughness:
   grass ~0.91, dry ~0.93, soil ~0.95, rock ~0.81, gravel ~0.87, snow ~0.60,
   wet spots subtract up to 0.34. World-space noise + polar mapping means
@@ -190,20 +195,20 @@ fan (not a degenerate ring) to avoid polar pinching.
   `chunk_tex_upload_bytes(tex) -> u64` (`w*h*4*2` albedo+normal),
   `chunk_tex_mip_bytes(tex) -> u64` (upload + 33 %).
 
-Measured default bake (release, macOS arm64): **382 ms total** for the five
-rings (micro 193.0 ms for 1024×512, detail 83.6 ms for 1024×256, near 76.4 ms,
-mid 19.1 ms for 512×128, far 10.0 ms for 512×64). Albedo stats: luma mean
-0.37–0.43, std 0.04–0.15; saturation mean **0.224–0.277**, max **≤ 0.369**
-(muted, not uniform saturated green); roughness mean 0.85–0.89, range
-0.545–0.961. Fixture chunk (64×40 on the fixture DEM): luma mean 0.337, sat
-mean 0.340, sat max 0.367, rough mean 0.907.
+Measured default bake (release, macOS arm64): **~1061 ms total** for the five
+rings (micro 435 ms for 1024², detail 364 ms for 1024², near 161 ms for
+1024×512, mid 80 ms for 1024×256, far 21 ms for 512×128). Albedo stats: luma
+mean 0.37–0.48, std 0.06–0.18; saturation mean **0.210–0.226**, max
+≤ 1.0 on isolated dark-speckle texels (muted mean, not saturated green); roughness mean 0.85–0.89,
+range 0.545–0.965. Fixture chunk (64×40 on the fixture DEM): luma mean 0.4116,
+sat mean 0.2681, sat max 0.50, rough mean 0.909.
 
 Texture budget (`lod_texture_budget(specs) -> TexBudget`):
-`albedo_bytes` 4,587,520 (4.375 MiB), `normal_bytes` 4,587,520,
-`roughness_extra_bytes` 4,587,520, `raw_all_bytes` 13,762,560 (13.125 MiB),
-`upload_bytes` (albedo + normal only) 9,175,040 (**8.75 MiB**),
-`upload_mip_bytes` 12,233,386 (**11.67 MiB**, +33 % mip estimate). Fits the
-v0.1 target (visible ≤ 16–24 MiB with mips).
+`albedo_bytes` 11,796,480 (11.25 MiB), `normal_bytes` 11,796,480,
+`roughness_extra_bytes` 11,796,480, `raw_all_bytes` 35,389,440 (33.75 MiB),
+`upload_bytes` (albedo + normal only) 23,592,960 (**22.5 MiB**),
+`upload_mip_bytes` 31,457,280 (**30 MiB**, +33 % mip estimate). Fits the
+v0.2 target (upload ≤ 24 MiB, upload + mips ≤ 32 MiB, raw ≤ 36 MiB).
 
 ### Roads (`src/roads.blood`)
 
@@ -320,7 +325,7 @@ rt.draw_mesh(chunk_gpu_mesh, cam, o)?
 The v0.1 render sheet (`~/.hermes/cache/scratch/wave9-terrain-render/out/`)
 uses exactly this recipe with gpu3d v0.12 and flora v0.4.0 trees.
 
-## Non-goals (v0.1.0)
+## Non-goals (v0.2.0)
 
 - No GPU/web/IO/app concerns: upload, batching, shadows, noise/ambient
   occlusion are the renderer's job; no sky or app vocabulary.

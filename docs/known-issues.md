@@ -1,14 +1,20 @@
-# Known issues — terrain v0.1.0
+# Known issues — terrain v0.2.0
 
 ## Burn-down status (2026-12-26)
 
 12 KI rows (KI-1..KI-12) — 0 open, 12 accepted/documented.
-Version v0.1.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
+Version v0.2.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
 `blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **27/27 passed**,
-release measurements in `tests/fixtures/terrain_measured.json`, and the v0.1
-scratch render sheet (gpu3d v0.12 material v2, flora v0.4.0 trees)
+release measurements in `tests/fixtures/terrain_measured.json`. v0.2.0 raises
+micro/detail/near chunk textures (1024² micro 0.5–16 m, 1024² detail 16–60 m,
+1024×512 near), lifts and desaturates the grass palette (luma 0.37–0.48,
+sat mean 0.21–0.23) with high-frequency speckle, dry/soil breakup and stronger micro
+detail, and raises the mid ring to 320 segments × 24 rows (1024×256) and the far
+ring to 384 segments × 18 rows (64,416 tris / 33,503 verts). The v0.1.0
+scratch render sheet (gpu3d v0.12 material v2,
+flora v0.4.0 trees) is kept as the visual-probe record:
 `~/.hermes/cache/scratch/wave9-terrain-render/out/terrain_v1_{day,closeup,seams,map}.png`
-reviewed over multiple vision rounds (see `tests/fixtures/NOTES.md`).
+(see `tests/fixtures/NOTES.md`).
 
 ### Open (0)
 
@@ -29,16 +35,16 @@ reviewed over multiple vision rounds (see `tests/fixtures/NOTES.md`).
   projection/CRS belongs to `dem`/`geodesy`/`osmgeo`. No nodata flag: non-finite
   heights are ignored for `min_h/max_h`, `height_at` maps NaN coordinates to
   the minimum corner. No tiled/streaming grids or non-square grids.
-- **KI-3 — Texture memory and bake cost.**
-  Default five-ring bake is 1,146,880 texels/channel: albedo 4.375 MiB,
-  normal (with roughness alpha) 4.375 MiB, optional separate roughness
-  4.375 MiB → raw 13.125 MiB, upload (albedo + normal) **8.75 MiB**, +33 %
-  mips **11.67 MiB**, within the 16–24 MiB visible target. Release bake cost
-  is **~382 ms for all five rings** (micro 1024×512 ~193 ms, detail ~84 ms,
-  near ~76 ms, mid 512×128 ~19 ms, far 512×64 ~10 ms); dev builds are several
-  times slower. Baking is intentionally app-cached/offline, not per-frame.
-  No shared tiling detail atlas yet (per-chunk polar textures); a 1024²
-  micro texture is reused across the whole central 16 m disc.
+- **KI-3 — Texture memory and bake cost.** v0.2.0: default five-ring bake is
+  2,752,512 texels/channel: albedo 11.25 MiB, normal (with roughness alpha)
+  11.25 MiB, optional separate roughness 11.25 MiB → raw 33.75 MiB, upload
+  (albedo + normal) **22.5 MiB**, +33 % mips **30 MiB**, within the 24/32/36 MiB
+  visible targets. Release bake cost is **~958 ms for all five rings** (micro
+  1024² ~417 ms, detail 1024² ~344 ms, near 1024×512 ~157 ms, mid 512×128
+  ~20 ms, far 512×128 ~20 ms); dev builds are several times slower. Baking is
+  intentionally app-cached/offline, not per-frame. No shared tiling detail
+  atlas yet (per-chunk polar textures); a 1024² micro texture is reused across
+  the whole central 16 m disc.
 - **KI-4 — Polar ring pinch and seam handling.**
   Ring 0 (0.5–16 m) closes the centre with a centre-cap triangle fan
   (`center_cap`, `cap_vertex`) instead of a degenerate polar column, so there
@@ -55,8 +61,8 @@ reviewed over multiple vision rounds (see `tests/fixtures/NOTES.md`).
 - **KI-5 — No triplanar texturing; polar UV stretching and per-chunk texture
   seams.** Material textures are baked in the polar ring mapping
   (`ring_world_xz`), not triplanar/object space. Near the cap, angular texel
-  density is much lower than radial (micro ring 1024×512 over 16 m radius:
-  ~0.04 m angular vs ~0.03 m radial at mid-radius, coarser at r=0.5 m), so
+  density is much lower than radial (micro ring 1024² over 16 m radius:
+  ~0.022 m angular vs ~0.016 m radial at mid-radius, coarser at r=0.5 m), so
   ground detail blurs at grazing angles and close to the camera. Chunks are
   separate textures: world-space noise keeps material content consistent in
   pattern, but filtering/tiling differ at ring boundaries (subtle splat

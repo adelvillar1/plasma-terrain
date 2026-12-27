@@ -56,19 +56,20 @@ pub struct RingSpec {
     pub tex_h: u64
 }
 
-/// Default five-ring LOD ladder around the observer: micro 0.5–16 m (1024x512
-/// texture for near-field ground detail), detail 16–60 m, near 60–400 m, mid
-/// 400–900 m, far 900–2500 m. Totals: 38,656 base grid tris + centre-cap (160)
-/// + skirt aprons (2,880, outer + inner rings) = 41,696 tris; baked textures
-/// 4.375 MiB per map, 8.75 MiB albedo + normal raw (11.67 MiB with mips),
-/// 13.125 MiB raw with the separate roughness map.
+/// Default five-ring LOD ladder around the observer: micro 0.5–16 m (1024²
+/// texture for near-field ground detail), detail 16–60 m (1024²), near
+/// 60–400 m (1024×512), mid 400–900 m (1024×256, 320×24), far 900–2500 m (384×18 rows
+/// for a smooth silhouette). Totals: 51,776 base grid tris + centre-cap (160)
+/// + skirt aprons (4,608, outer + inner rings) = 64,416 tris / 33,503 verts;
+/// baked textures 11.25 MiB per map, 22.5 MiB albedo + normal upload (30 MiB
+/// with mips), 33.75 MiB raw with the separate roughness map.
 pub fn ring_specs_default() -> Vec<RingSpec> {
     let v = Vec.with_capacity<RingSpec>(5u64)
-    v.push(RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 512u64 })
-    v.push(RingSpec { ring_id: 1u64, r0: 16.0, r1: 60.0, radial_exp: 1.4, segments: 192u64, rows: 18u64, skirt_m: 8.0, tex_w: 1024u64, tex_h: 256u64 })
-    v.push(RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 256u64 })
-    v.push(RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 160u64, rows: 20u64, skirt_m: 22.0, tex_w: 512u64, tex_h: 128u64 })
-    v.push(RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 112u64, rows: 8u64, skirt_m: 36.0, tex_w: 512u64, tex_h: 64u64 })
+    v.push(RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 1024u64 })
+    v.push(RingSpec { ring_id: 1u64, r0: 16.0, r1: 60.0, radial_exp: 1.4, segments: 192u64, rows: 18u64, skirt_m: 8.0, tex_w: 1024u64, tex_h: 1024u64 })
+    v.push(RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 512u64 })
+    v.push(RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 320u64, rows: 24u64, skirt_m: 22.0, tex_w: 1024u64, tex_h: 256u64 })
+    v.push(RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 384u64, rows: 18u64, skirt_m: 36.0, tex_w: 512u64, tex_h: 128u64 })
     v
 }
 

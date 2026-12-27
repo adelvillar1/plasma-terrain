@@ -92,6 +92,8 @@ priv struct SplatSample {
     tuft: f64
     speck: f64
     grain: f64
+    granule: f64
+    grit: f64
     pebble: f64
     strata: f64
     seam: f64
@@ -115,6 +117,11 @@ priv fn splat_sample(hf: Heightfield, params: MaterialParams, x: f64, z: f64) ->
     let tuft = fbm2(seed_stream(s, 14u64), x * 3.1, z * 3.1, 2u64)
     let speck = noise2(seed_stream(s, 15u64), x * 7.4, z * 7.4)
     let grain = noise2(seed_stream(s, 6u64), x * 4.3, z * 4.3)
+    // Wave 9 Phase 2b.1: high-frequency granule/grit layers (2–5 cm world
+    // scale) so the 1024² micro/detail chunk textures resolve crisp grass/soil
+    // breakup instead of only metre-scale blobs.
+    let granule = noise2(seed_stream(s, 16u64), x * 18.0, z * 18.0)
+    let grit = noise2(seed_stream(s, 17u64), x * 39.0, z * 39.0)
     let pebble = smoothstep(0.52, 0.80, noise2(seed_stream(s, 8u64), x * 2.4, z * 2.4))
 
     // Rock strata bands follow world height with noise wobble; each band has
@@ -145,9 +152,9 @@ priv fn splat_sample(hf: Heightfield, params: MaterialParams, x: f64, z: f64) ->
     // Dry grass: low-frequency regional patches with crisp broken edges.
     let dry_n = 0.50 * region_n + 0.28 * breakup + 0.14 * macro + 0.10 * alt01
         + (fine - 0.5) * 0.09 + params.dry_bias
-    let dry_k = smoothstep(0.565, 0.605, dry_n)
+    let dry_k = smoothstep(0.545, 0.590, dry_n)
     // Bare soil breaks inside ground cover.
-    let soil_k = smoothstep(0.61, 0.68, 0.55 * breakup + 0.45 * fine) * 0.75
+    let soil_k = smoothstep(0.575, 0.650, 0.55 * breakup + 0.45 * fine) * 0.85
 
     // Sinuous gravel/path band along a level set of a low-frequency field;
     // narrow, flat-ground only, and weighted toward dry ground so it reads as
@@ -202,6 +209,8 @@ priv fn splat_sample(hf: Heightfield, params: MaterialParams, x: f64, z: f64) ->
         tuft: tuft,
         speck: speck,
         grain: grain,
+        granule: granule,
+        grit: grit,
         pebble: pebble,
         strata: strata,
         seam: seam,
@@ -221,25 +230,27 @@ priv fn scale3(a: [f64; 3], f: f64) -> [f64; 3] {
     [a[0] * f, a[1] * f, a[2] * f]
 }
 
-// Muted natural sRGB palette (0..1). Grass stays below ~0.36 saturation
-// ((max-min)/max) (near #5a6b45), dry grass ~0.29-0.32, rock/scree ~0.12-0.18,
-// soil ~0.28, snow ~0.05-0.07.
-priv fn g_deep() -> [f64; 3] { [0.262, 0.330, 0.212] }
-priv fn g_mid() -> [f64; 3] { [0.345, 0.414, 0.266] }
-priv fn g_olive() -> [f64; 3] { [0.410, 0.452, 0.316] }
-priv fn g_pale() -> [f64; 3] { [0.520, 0.518, 0.388] }
-priv fn d_dry() -> [f64; 3] { [0.563, 0.522, 0.386] }
-priv fn d_straw() -> [f64; 3] { [0.632, 0.590, 0.450] }
-priv fn soil_dark() -> [f64; 3] { [0.365, 0.318, 0.262] }
-priv fn soil_light() -> [f64; 3] { [0.462, 0.408, 0.332] }
-priv fn rock_dark() -> [f64; 3] { [0.290, 0.278, 0.259] }
-priv fn rock_light() -> [f64; 3] { [0.545, 0.520, 0.478] }
-priv fn strata_warm() -> [f64; 3] { [0.455, 0.396, 0.325] }
-priv fn strata_cool() -> [f64; 3] { [0.361, 0.365, 0.357] }
-priv fn scree() -> [f64; 3] { [0.573, 0.545, 0.494] }
+// Natural sRGB palette (0..1) for a clear-day ground read: luma lifted and
+// saturation capped (grass stays <= ~0.30 (max-min)/max, dry grass ~0.27-0.30,
+// rock/scree ~0.12-0.18, soil ~0.28, snow ~0.05-0.07) so the terrain reads
+// sunlit mid-green/olive with dry-yellow breakup rather than dark saturated
+// forest green.
+priv fn g_deep() -> [f64; 3] { [0.340, 0.388, 0.280] }
+priv fn g_mid() -> [f64; 3] { [0.452, 0.496, 0.370] }
+priv fn g_olive() -> [f64; 3] { [0.518, 0.542, 0.408] }
+priv fn g_pale() -> [f64; 3] { [0.612, 0.608, 0.478] }
+priv fn d_dry() -> [f64; 3] { [0.622, 0.590, 0.450] }
+priv fn d_straw() -> [f64; 3] { [0.705, 0.670, 0.524] }
+priv fn soil_dark() -> [f64; 3] { [0.408, 0.352, 0.288] }
+priv fn soil_light() -> [f64; 3] { [0.520, 0.456, 0.372] }
+priv fn rock_dark() -> [f64; 3] { [0.255, 0.242, 0.222] }
+priv fn rock_light() -> [f64; 3] { [0.405, 0.382, 0.345] }
+priv fn strata_warm() -> [f64; 3] { [0.470, 0.410, 0.336] }
+priv fn strata_cool() -> [f64; 3] { [0.376, 0.380, 0.372] }
+priv fn scree() -> [f64; 3] { [0.420, 0.395, 0.355] }
 priv fn crack_dark() -> [f64; 3] { [0.196, 0.184, 0.169] }
-priv fn gravel_dark() -> [f64; 3] { [0.380, 0.355, 0.310] }
-priv fn gravel_light() -> [f64; 3] { [0.585, 0.560, 0.500] }
+priv fn gravel_dark() -> [f64; 3] { [0.392, 0.366, 0.320] }
+priv fn gravel_light() -> [f64; 3] { [0.455, 0.430, 0.380] }
 priv fn snow_shade() -> [f64; 3] { [0.804, 0.831, 0.867] }
 priv fn snow_base() -> [f64; 3] { [0.878, 0.902, 0.929] }
 priv fn snow_hi() -> [f64; 3] { [0.945, 0.957, 0.969] }
@@ -253,24 +264,34 @@ priv fn albedo_at(smp: SplatSample) -> [f64; 3] {
     let gm = clamp_f64(0.50 * smp.macro + 0.32 * smp.region_n + 0.30 * (smp.fine - 0.5) + 0.16 * (smp.micro - 0.5), 0.0, 1.0)
     let g0 = mix3(g_deep(), g_mid(), smoothstep(0.18, 0.50, gm))
     let g1 = mix3(g0, g_olive(), smoothstep(0.50, 0.85, gm))
-    let gd = smoothstep(0.54, 0.78, 0.6 * smp.region_n + 0.4 * smp.breakup) * 0.55
+    let gd = smoothstep(0.50, 0.74, 0.6 * smp.region_n + 0.4 * smp.breakup) * 0.62
     let g2 = mix3(g1, g_pale(), gd * (0.6 + 0.4 * smp.macro))
-    let gclump = (smp.micro - 0.5) * 0.30 + (smp.tuft - 0.5) * 0.26
-        + (smp.grain - 0.5) * 0.16 + (smp.speck - 0.5) * 0.14 + (smp.fine - 0.5) * 0.12
-    let grass = scale3(g2, 1.0 + gclump)
+    // Dry-yellow flecks and bare-soil breaks inside near grass.
+    let gy = smoothstep(0.62, 0.82, 0.5 * smp.breakup + 0.5 * smp.fine) * 0.34
+    let g2b = mix3(g2, d_dry(), gy)
+    let g2c = mix3(g2b, soil_light(), smoothstep(0.68, 0.86, 0.55 * smp.fine + 0.45 * smp.tuft) * 0.22)
+    let gclump = (smp.micro - 0.5) * 0.40 + (smp.tuft - 0.5) * 0.34
+        + (smp.grain - 0.5) * 0.22 + (smp.speck - 0.5) * 0.22 + (smp.fine - 0.5) * 0.16
+        + (smp.granule - 0.5) * 0.52 + (smp.grit - 0.5) * 0.46
+    let gfleck = smoothstep(0.60, 0.80, 0.5 * smp.grit + 0.5 * smp.granule)
+    let gshade = smoothstep(0.40, 0.20, 0.5 * smp.grit + 0.5 * smp.granule)
+    let g3 = scale3(g2c, 1.0 + gclump + gfleck * 0.50 - gshade * 0.38)
+    let grass = g3
 
     // Dry grass: straw mix with darker soil flecks.
     let dm = clamp_f64(0.5 * smp.region_n + 0.35 * smp.breakup + 0.25 * (smp.fine - 0.5) + 0.5 * (smp.alt01 - 0.5), 0.0, 1.0)
     let d0 = mix3(d_dry(), d_straw(), dm)
-    let d1 = mix3(d0, soil_dark(), smoothstep(0.60, 0.82, smp.breakup) * 0.45)
-    let dclump = (smp.micro - 0.5) * 0.18 + (smp.tuft - 0.5) * 0.16
-        + (smp.grain - 0.5) * 0.14 + (smp.speck - 0.5) * 0.12
+    let d1 = mix3(d0, soil_dark(), smoothstep(0.56, 0.80, smp.breakup) * 0.50)
+    let dclump = (smp.micro - 0.5) * 0.24 + (smp.tuft - 0.5) * 0.20
+        + (smp.grain - 0.5) * 0.18 + (smp.speck - 0.5) * 0.16
+        + (smp.granule - 0.5) * 0.24 + (smp.grit - 0.5) * 0.22
     let dry = scale3(d1, 1.0 + dclump)
 
     // Soil: cloddy earth.
     let sm = clamp_f64(0.45 * smp.fine + 0.35 * smp.micro + 0.20 * smp.breakup, 0.0, 1.0)
     let s0 = mix3(soil_dark(), soil_light(), sm)
-    let sco = (smp.grain - 0.5) * 0.20 + (smp.tuft - 0.5) * 0.12 + (smp.speck - 0.5) * 0.15
+    let sco = (smp.grain - 0.5) * 0.26 + (smp.tuft - 0.5) * 0.16 + (smp.speck - 0.5) * 0.18
+        + (smp.granule - 0.5) * 0.22 + (smp.grit - 0.5) * 0.20
     let soil = scale3(s0, 1.0 + sco)
 
     // Rock: strata bands, warm/cool tint, scree patches, grain, cracks + seams.
@@ -331,8 +352,10 @@ priv fn detail_h_at(smp: SplatSample, x: f64, z: f64, params: MaterialParams) ->
     let d = 0.0
     if w.grass > 0.01 {
         let hg = 0.095 * fbm2(seed_stream(s, 21u64), x * 0.85, z * 0.85, 3u64)
-            + 0.045 * noise2(seed_stream(s, 22u64), x * 2.7, z * 2.7)
-            + 0.012 * noise2(seed_stream(s, 35u64), x * 7.2, z * 7.2)
+            + 0.055 * noise2(seed_stream(s, 22u64), x * 2.7, z * 2.7)
+            + 0.024 * noise2(seed_stream(s, 35u64), x * 7.2, z * 7.2)
+            + 0.016 * noise2(seed_stream(s, 40u64), x * 18.0, z * 18.0)
+            + 0.009 * noise2(seed_stream(s, 41u64), x * 39.0, z * 39.0)
         d += w.grass * hg
     }
     if w.dry > 0.01 {
@@ -416,7 +439,7 @@ pub fn bake_chunk_material(
         tex_w: w,
         tex_h: h,
     }
-    let eps = 0.045
+    let eps = 0.015
     let rough_sum = 0.0
     let py = 0u64
     while py < h {

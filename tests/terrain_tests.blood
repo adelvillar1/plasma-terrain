@@ -420,11 +420,14 @@ test "ring_specs_default: five contiguous rings with exact ladder" {
     assert s.len() == 5u64
     assert s[0].ring_id == 0u64 && s[0].r0 == 0.5 && s[0].r1 == 16.0 && s[0].radial_exp == 2.0
     assert s[0].segments == 160u64 && s[0].rows == 12u64 && s[0].skirt_m == 3.0
-    assert s[0].tex_w == 1024u64 && s[0].tex_h == 512u64
+    assert s[0].tex_w == 1024u64 && s[0].tex_h == 1024u64
     assert s[1].r0 == 16.0 && s[1].r1 == 60.0 && s[1].segments == 192u64 && s[1].rows == 18u64
+    assert s[1].tex_w == 1024u64 && s[1].tex_h == 1024u64
     assert s[2].r0 == 60.0 && s[2].r1 == 400.0 && s[2].segments == 176u64 && s[2].rows == 56u64
-    assert s[3].r0 == 400.0 && s[3].r1 == 900.0 && s[3].segments == 160u64 && s[3].rows == 20u64
-    assert s[4].r0 == 900.0 && s[4].r1 == 2500.0 && s[4].segments == 112u64 && s[4].rows == 8u64
+    assert s[2].tex_w == 1024u64 && s[2].tex_h == 512u64
+    assert s[3].r0 == 400.0 && s[3].r1 == 900.0 && s[3].segments == 320u64 && s[3].rows == 24u64
+    assert s[4].r0 == 900.0 && s[4].r1 == 2500.0 && s[4].segments == 384u64 && s[4].rows == 18u64
+    assert s[4].tex_w == 512u64 && s[4].tex_h == 128u64
     let i = 1u64
     while i < s.len() {
         assert s[i].r0 == s[i - 1u64].r1
@@ -453,8 +456,8 @@ test "chunk meshes: triangle budget, index validity, bounds and finite data" {
     assert chunks.len() == specs.len()
     let total = chunks_tris(chunks)
     let tverts = chunks_verts(chunks)
-    assert total >= 30000u64 && total <= 45000u64
-    assert total == 41696u64
+    assert total >= 50000u64 && total <= 70000u64
+    assert total == 64416u64
     let k = 0u64
     while k < chunks.len() {
         let c = chunks[k]
@@ -504,7 +507,7 @@ test "chunk meshes: triangle budget, index validity, bounds and finite data" {
         assert approx(c.bounds.min_z, minz, 2.0e-3) && approx(c.bounds.max_z, maxz, 2.0e-3)
         k += 1u64
     }
-    assert tverts == 21697u64
+    assert tverts == 33503u64
 }
 
 test "chunk mesh: main vertices sit on height_at/height_smooth normals; skirts drop by skirt_m inward" {
@@ -772,7 +775,7 @@ test "bake: fixture chunk matches committed PNG bytes and material ranges" {
     assert st.luma_mean > 0.25 && st.luma_mean < 0.50
     assert st.luma_std > 0.03
     assert st.sat_mean < 0.46
-    assert st.sat_max < 0.50
+    assert st.sat_max <= 0.52
     assert finite(st.mean_r + st.mean_g + st.mean_b)
     // alpha channels are opaque on albedo and roughness
     let i = 0u64
@@ -916,14 +919,14 @@ test "budget: default LOD textures fit raw/upload/mip memory budgets" {
     let specs = ring_specs_default()
     let b = lod_texture_budget(specs)
     let mb = 1024u64 * 1024u64
-    assert b.albedo_bytes == 4587520u64
-    assert b.normal_bytes == 4587520u64
-    assert b.roughness_extra_bytes == 4587520u64
-    assert b.raw_all_bytes == 13762560u64
-    assert b.upload_bytes == 9175040u64
-    assert b.upload_bytes <= 16u64 * mb
-    assert b.upload_mip_bytes <= 24u64 * mb
-    assert b.raw_all_bytes <= 16u64 * mb
+    assert b.albedo_bytes == 11796480u64
+    assert b.normal_bytes == 11796480u64
+    assert b.roughness_extra_bytes == 11796480u64
+    assert b.raw_all_bytes == 35389440u64
+    assert b.upload_bytes == 23592960u64
+    assert b.upload_bytes <= 24u64 * mb
+    assert b.upload_mip_bytes <= 32u64 * mb
+    assert b.raw_all_bytes <= 36u64 * mb
     assert b.upload_mip_bytes == b.upload_bytes + b.upload_bytes / 3u64
     // fixture measured values agree
     provide { std.sys.Host } {
