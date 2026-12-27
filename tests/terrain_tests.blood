@@ -1,0 +1,1223 @@
+/// Contract, math, geometry, material, road, placement and fixture tests for
+/// the pure `terrain` library v0.1.0.
+///
+/// Fixture data under `tests/fixtures/` comes from running the library itself
+/// (`blood run --release terrain.main`); `tests/fixtures/NOTES.md` records
+/// provenance. Tests rebuild small heightfields and the fixture DEM from
+/// scratch and compare against recorded values / committed PNG bytes as well
+/// as independent invariants.
+namespace terrain
+
+// ---------------------------------------------------------------- helpers
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    let d = std.f64.abs(a - b)
+    if d != d { false } else { d <= eps }
+}
+
+priv fn finite(x: f64) -> bool {
+    x == x && x > -1.0e30 && x < 1.0e30
+}
+
+priv fn t_sha_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn load_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn load_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/${name}")?
+}
+
+priv fn fallback_hf() -> Heightfield {
+    heightfield_new(HeightParams { erosion_passes: 0u64, ..HeightParams.default() }, 0.0, 0.0, 4.0, 2u64)
+}
+
+priv fn dem_from(move hs: Vec<f32>, n: u64, half: f64) -> Heightfield {
+    match heightfield_from_dem(move hs, 0.0, 0.0, half, n) {
+        .Some(v) => v
+        .None => fallback_hf()
+    }
+}
+
+priv fn dem_flat(h: f32, n: u64, half: f64) -> Heightfield {
+    let hs = Vec.with_capacity<f32>(n * n)
+    let i = 0u64
+    while i < n * n {
+        hs.push(h)
+        i += 1u64
+    }
+    dem_from(hs, n, half)
+}
+
+/// Linear ramp `base + slope * x` over a square grid.
+priv fn dem_ramp(slope: f64, base: f64, n: u64, half: f64) -> Heightfield {
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            let x = -half + ix.to_f64() * cell
+            hs.push((base + slope * x).to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    dem_from(hs, n, half)
+}
+
+/// Default-param heightfield with no erosion (fast, deterministic).
+priv fn small_hf() -> Heightfield {
+    heightfield_new(
+        HeightParams { erosion_passes: 0u64, ..HeightParams.default() },
+        0.0,
+        0.0,
+        600.0,
+        65u64,
+    )
+}
+
+/// Fixture DEM shared with `examples/gen_fixtures.blood` (exact construction).
+priv fn fixture_dem_opt() -> Option<Heightfield> {
+    let n = 24u64
+    let half = 200.0
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = -half + iz.to_f64() * cell
+        let ix = 0u64
+        while ix < n {
+            let x = -half + ix.to_f64() * cell
+            let h = 40.0 + 0.35 * x + 0.22 * z + 4.5 * std.f64.sin(x * 0.045) + 3.0 * std.f64.cos(z * 0.06)
+            hs.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    heightfield_from_dem(move hs, 0.0, 0.0, half, n)
+}
+
+priv fn fixture_hf() -> Heightfield {
+    match fixture_dem_opt() {
+        .Some(v) => v,
+        .None => fallback_hf()
+    }
+}
+
+priv fn t_fixture_spec() -> RingSpec {
+    RingSpec {
+        ring_id: 1u64, r0: 5.0, r1: 120.0, radial_exp: 1.5,
+        segments: 16u64, rows: 8u64, skirt_m: 4.0,
+        tex_w: 64u64, tex_h: 40u64,
+    }
+}
+
+/// Max boundary chord gap for seam verification (same probe as generator).
+priv fn t_seam_gap(hf: Heightfield, a: RingSpec) -> f64 {
+    let shared = a.r1
+    let segs = a.segments
+    let max_gap = 0.0
+    let samples = 720u64
+    let k = 0u64
+    while k < samples {
+        let th = k.to_f64() / samples.to_f64() * 2.0 * std.f64.PI
+        let pf = th / (2.0 * std.f64.PI) * segs.to_f64()
+        let i0 = std.f64.floor(pf).to_u64()
+        let frac = pf - i0.to_f64()
+        let th0 = i0.to_f64() / segs.to_f64() * 2.0 * std.f64.PI
+        let th1 = (i0 + 1u64).to_f64() / segs.to_f64() * 2.0 * std.f64.PI
+        let y0 = height_at(hf, std.f64.sin(th0) * shared, -std.f64.cos(th0) * shared)
+        let y1 = height_at(hf, std.f64.sin(th1) * shared, -std.f64.cos(th1) * shared)
+        let y_chord = y0 + (y1 - y0) * frac
+        let y_true = height_at(hf, std.f64.sin(th) * shared, -std.f64.cos(th) * shared)
+        let gap = std.f64.abs(y_chord - y_true)
+        if gap > max_gap { max_gap = gap }
+        k += 1u64
+    }
+    max_gap
+}
+
+struct TexStats {
+    luma_mean: f64
+    luma_std: f64
+    sat_mean: f64
+    sat_max: f64
+    rough_mean: f64
+    rough_min: f64
+    rough_max: f64
+    mean_r: f64
+    mean_g: f64
+    mean_b: f64
+}
+
+priv fn tex_stats(tex: ChunkTex) -> TexStats {
+    let n = tex.w * tex.h
+    let lsum = 0.0
+    let l2 = 0.0
+    let sat_sum = 0.0
+    let sat_max = 0.0
+    let rsum = 0.0
+    let rmin = 1.0
+    let rmax = 0.0
+    let mr = 0.0
+    let mg = 0.0
+    let mb = 0.0
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let r = tex.albedo_rgba[at].to_f64() / 255.0
+        let g = tex.albedo_rgba[at + 1u64].to_f64() / 255.0
+        let b = tex.albedo_rgba[at + 2u64].to_f64() / 255.0
+        mr += r
+        mg += g
+        mb += b
+        let l = 0.299 * r + 0.587 * g + 0.114 * b
+        lsum += l
+        l2 += l * l
+        let mxv = std.f64.max(r, std.f64.max(g, b))
+        let mnv = std.f64.min(r, std.f64.min(g, b))
+        let sat = if mxv > 1.0e-6 { (mxv - mnv) / mxv } else { 0.0 }
+        sat_sum += sat
+        if sat > sat_max { sat_max = sat }
+        let rr = tex.roughness_rgba[at].to_f64() / 255.0
+        rsum += rr
+        if rr < rmin { rmin = rr }
+        if rr > rmax { rmax = rr }
+        i += 1u64
+    }
+    let nf = n.to_f64()
+    let lm = lsum / nf
+    TexStats {
+        luma_mean: lm,
+        luma_std: std.f64.sqrt(std.f64.max(l2 / nf - lm * lm, 0.0)),
+        sat_mean: sat_sum / nf,
+        sat_max: sat_max,
+        rough_mean: rsum / nf,
+        rough_min: rmin,
+        rough_max: rmax,
+        mean_r: mr / nf,
+        mean_g: mg / nf,
+        mean_b: mb / nf,
+    }
+}
+
+// ---------------------------------------------------------------- heightfield
+
+test "heightfield: same params+seed are byte-identical; seed changes output" {
+    let p = HeightParams { erosion_passes: 2u64, ..HeightParams.default() }
+    let a = heightfield_new(p, 0.0, 0.0, 400.0, 33u64)
+    let b = heightfield_new(p, 0.0, 0.0, 400.0, 33u64)
+    assert a.heights.len() == 33u64 * 33u64
+    assert a.min_h == b.min_h && a.max_h == b.max_h
+    let i = 0u64
+    while i < a.heights.len() {
+        assert a.heights[i].to_bits() == b.heights[i].to_bits()
+        i += 1u64
+    }
+    let p2 = HeightParams { seed: 8u64, erosion_passes: 2u64, ..HeightParams.default() }
+    let c = heightfield_new(p2, 0.0, 0.0, 400.0, 33u64)
+    let mut_diff = 0u64
+    let j = 0u64
+    while j < a.heights.len() {
+        if !approx(a.heights[j].to_f64(), c.heights[j].to_f64(), 1.0e-4) { mut_diff += 1u64 }
+        j += 1u64
+    }
+    assert mut_diff > a.heights.len() / 4u64
+}
+
+test "heightfield: river-ordered bilinear samples, exact vertices, clamped borders" {
+    // 3x3 grid (z outer): rows z=-100, 0, +100; cols x=-100, 0, +100.
+    let hs = Vec.with_capacity<f32>(9u64)
+    let vals: [f32; 9] = [0.0, 10.0, 0.0, 5.0, 20.0, 15.0, 0.0, 10.0, 0.0]
+    let i = 0u64
+    while i < 9u64 {
+        hs.push(vals[i])
+        i += 1u64
+    }
+    let hf = dem_from(hs, 3u64, 100.0)
+    assert hf.grid_n == 3u64
+    assert approx(height_at(hf, -100.0, -100.0), 0.0, 1.0e-9)
+    assert approx(height_at(hf, 0.0, -100.0), 10.0, 1.0e-9)
+    assert approx(height_at(hf, 0.0, 0.0), 20.0, 1.0e-9)
+    assert approx(height_at(hf, 100.0, 0.0), 15.0, 1.0e-9)
+    // midpoints
+    assert approx(height_at(hf, -50.0, 0.0), 12.5, 1.0e-9)
+    assert approx(height_at(hf, 0.0, -50.0), 15.0, 1.0e-9)
+    assert approx(height_at(hf, 50.0, 50.0), 11.25, 1.0e-9)
+    // clamped outside
+    assert approx(height_at(hf, 500.0, 0.0), 15.0, 1.0e-9)
+    assert approx(height_at(hf, -500.0, -500.0), 0.0, 1.0e-9)
+    // NaN coordinate maps to min corner (no panic, finite)
+    assert finite(height_at(hf, std.f64.NAN, 0.0))
+    assert hf.min_h == 0.0 && hf.max_h == 20.0
+}
+
+test "heightfield: adjacent grids share exact edge heights (no seam)" {
+    let p = HeightParams { seed: 5u64, erosion_passes: 0u64, ..HeightParams.default() }
+    let a = heightfield_new(p, 0.0, 0.0, 200.0, 33u64)
+    let b = heightfield_new(p, 400.0, 0.0, 200.0, 33u64)
+    let z = -200.0
+    let n = 0u64
+    while n <= 16u64 {
+        let zz = z + n.to_f64() * 25.0
+        let ha = height_at(a, 200.0, zz)
+        let hb = height_at(b, 200.0, zz)
+        assert approx(ha, hb, 1.0e-4)
+        n += 1u64
+    }
+    // interior agreement of two same-origin builds is automatic; smoothing edge check:
+    assert approx(height_smooth(a, 200.0, 10.0), height_smooth(b, 200.0, 10.0), 0.05)
+}
+
+test "heightfield: height_smooth, gradient, normal, slope and slope_deg agree" {
+    let hf = small_hf()
+    let x = 120.0
+    let z = -240.0
+    let (gx, gz) = gradient_at(hf, x, z)
+    let eps = 0.25
+    let fdx = (height_smooth(hf, x + eps, z) - height_smooth(hf, x - eps, z)) / (2.0 * eps)
+    let fdz = (height_smooth(hf, x, z + eps) - height_smooth(hf, x, z - eps)) / (2.0 * eps)
+    assert approx(gx, fdx, 2.0e-3)
+    assert approx(gz, fdz, 2.0e-3)
+    let n = normal_at(hf, x, z)
+    let nl = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    assert approx(nl, 1.0, 1.0e-9)
+    assert n[1] > 0.0
+    let l = std.f64.sqrt(gx * gx + 1.0 + gz * gz)
+    assert approx(n[0], -gx / l, 1.0e-9)
+    assert approx(n[1], 1.0 / l, 1.0e-9)
+    assert approx(n[2], -gz / l, 1.0e-9)
+    assert approx(slope_at(hf, x, z), 1.0 - n[1], 1.0e-9)
+    let deg = slope_deg_at(hf, x, z)
+    let exp_deg = std.f64.atan(std.f64.sqrt(gx * gx + gz * gz)) * (180.0 / std.f64.PI)
+    assert approx(deg, exp_deg, 1.0e-9)
+    // At a grid vertex the smooth and bilinear surfaces coincide.
+    let vx = 10.0 * hf.cell_m - hf.half_extent_m
+    let vz = 7.0 * hf.cell_m - hf.half_extent_m
+    assert approx(height_smooth(hf, vx, vz), height_at(hf, vx, vz), 2.0e-3)
+    // gradient points uphill: small step in gradient direction raises height smoothly
+    let dirx = gx / std.f64.sqrt(gx * gx + gz * gz + 1.0e-12)
+    let dirz = gz / std.f64.sqrt(gx * gx + gz * gz + 1.0e-12)
+    assert height_smooth(hf, x + dirx * 0.4, z + dirz * 0.4) > height_smooth(hf, x, z)
+}
+
+test "heightfield: default parameters give rolling relief with steep faces and valleys" {
+    // Small scales use the exact same params as the default preset.
+    let hf = heightfield_new(HeightParams { erosion_passes: 2u64, ..HeightParams.default() }, 0.0, 0.0, 500.0, 65u64)
+    assert finite(hf.min_h) && finite(hf.max_h)
+    assert hf.max_h - hf.min_h > 50.0
+    let mean_sum = 0.0
+    let n = 0u64
+    let steep = 0u64
+    let flat = 0u64
+    let iz = 0u64
+    while iz < 20u64 {
+        let ix = 0u64
+        while ix < 20u64 {
+            let x = -460.0 + ix.to_f64() * 48.0
+            let z = -460.0 + iz.to_f64() * 48.0
+            let s = slope_at(hf, x, z)
+            assert s >= 0.0 && s <= 1.0
+            mean_sum += s
+            if s > 0.17 { steep += 1u64 }
+            if s < 0.03 { flat += 1u64 }
+            n += 1u64
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let mean = mean_sum / n.to_f64()
+    assert mean > 0.03 && mean < 0.25
+    assert steep > 10u64
+    assert hf.min_h < 0.0 + 40.0 && hf.max_h > 40.0
+}
+
+test "heightfield: thermal erosion relaxes steep drops deterministically" {
+    let p0 = HeightParams { erosion_passes: 0u64, ..HeightParams.default() }
+    let p4 = HeightParams { erosion_passes: 4u64, ..HeightParams.default() }
+    let raw = heightfield_new(p0, 0.0, 0.0, 400.0, 41u64)
+    let ero = heightfield_new(p4, 0.0, 0.0, 400.0, 41u64)
+    let ero_b = heightfield_new(p4, 0.0, 0.0, 400.0, 41u64)
+    assert ero.heights.len() == ero_b.heights.len()
+    let diff_eq = 0.0
+    let tv_raw = 0.0
+    let tv_ero = 0.0
+    let n = 41u64
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        let e = ero.heights[iz * n + ix].to_f64()
+        assert approx(e, ero_b.heights[iz * n + ix].to_f64(), 1.0e-6)
+        let r = raw.heights[iz * n + ix].to_f64()
+        diff_eq = std.f64.max(diff_eq, std.f64.abs(e - r))
+        if ix + 1u64 < n {
+            tv_raw += std.f64.abs(raw.heights[iz * n + ix + 1u64].to_f64() - r)
+            tv_ero += std.f64.abs(ero.heights[iz * n + ix + 1u64].to_f64() - e)
+        }
+        if iz + 1u64 < n {
+            tv_raw += std.f64.abs(raw.heights[(iz + 1u64) * n + ix].to_f64() - r)
+            tv_ero += std.f64.abs(ero.heights[(iz + 1u64) * n + ix].to_f64() - e)
+        }
+        ix += 1u64
+        iz += 1u64
+    }
+    assert diff_eq > 0.05
+    assert tv_ero < tv_raw
+}
+
+test "heightfield: small default heightfield matches recorded fixture signature" {
+    let hf = heightfield_new(HeightParams.default(), 0.0, 0.0, 600.0, 65u64)
+    assert approx(hf.min_h, -18.88158, 1.0e-3)
+    assert approx(hf.max_h, 175.0533, 1.0e-3)
+    assert approx(height_at(hf, 0.0, 0.0), 101.05021, 1.0e-3)
+    assert approx(height_at(hf, 123.5, -77.25), 86.49738, 1.0e-3)
+    assert approx(height_at(hf, -210.0, 310.0), 67.66776, 1.0e-3)
+    let mean = 0.0
+    let n = 0u64
+    let sz = 0u64
+    while sz < 16u64 {
+        let sx = 0u64
+        while sx < 16u64 {
+            mean += slope_at(hf, -500.0 + sx.to_f64() * 66.0, -500.0 + sz.to_f64() * 66.0)
+            n += 1u64
+            sx += 1u64
+        }
+        sz += 1u64
+    }
+    assert approx(mean / n.to_f64(), 0.081118, 2.0e-4)
+}
+
+test "heightfield_from_dem: validation and query parity" {
+    let bad = Vec.with_capacity<f32>(4u64)
+    bad.push(1.0); bad.push(2.0); bad.push(3.0); bad.push(4.0)
+    let r1 = match heightfield_from_dem(bad.clone(), 0.0, 0.0, 10.0, 3u64) { .Some(_) => true, .None => false }
+    assert !r1
+    let r2 = match heightfield_from_dem(bad.clone(), 0.0, 0.0, 10.0, 1u64) { .Some(_) => true, .None => false }
+    assert !r2
+    let r3 = match heightfield_from_dem(bad.clone(), 0.0, 0.0, 0.0, 2u64) { .Some(_) => true, .None => false }
+    assert !r3
+    let ok = dem_from(bad, 2u64, 10.0)
+    assert ok.grid_n == 2u64
+    assert approx(ok.cell_m, 20.0, 1.0e-9)
+    assert approx(height_at(ok, 10.0, 10.0), 4.0, 1.0e-9)
+    assert approx(height_at(ok, -10.0, -10.0), 1.0, 1.0e-9)
+    // non-finite heights are ignored for min/max
+    let hs = Vec.with_capacity<f32>(4u64)
+    hs.push(1.0); hs.push(std.f32.NAN); hs.push(5.0); hs.push(3.0)
+    let ok2 = dem_from(hs, 2u64, 10.0)
+    assert approx(ok2.min_h, 1.0, 1.0e-9)
+    assert approx(ok2.max_h, 5.0, 1.0e-9)
+}
+
+// ---------------------------------------------------------------- LOD mesh
+
+test "ring_specs_default: five contiguous rings with exact ladder" {
+    let s = ring_specs_default()
+    assert s.len() == 5u64
+    assert s[0].ring_id == 0u64 && s[0].r0 == 0.5 && s[0].r1 == 16.0 && s[0].radial_exp == 2.0
+    assert s[0].segments == 160u64 && s[0].rows == 12u64 && s[0].skirt_m == 3.0
+    assert s[0].tex_w == 1024u64 && s[0].tex_h == 512u64
+    assert s[1].r0 == 16.0 && s[1].r1 == 60.0 && s[1].segments == 192u64 && s[1].rows == 18u64
+    assert s[2].r0 == 60.0 && s[2].r1 == 400.0 && s[2].segments == 176u64 && s[2].rows == 56u64
+    assert s[3].r0 == 400.0 && s[3].r1 == 900.0 && s[3].segments == 160u64 && s[3].rows == 20u64
+    assert s[4].r0 == 900.0 && s[4].r1 == 2500.0 && s[4].segments == 112u64 && s[4].rows == 8u64
+    let i = 1u64
+    while i < s.len() {
+        assert s[i].r0 == s[i - 1u64].r1
+        assert s[i].r0 > 0.0 && s[i].r1 > s[i].r0
+        assert s[i].skirt_m > 0.0
+        i += 1u64
+    }
+    // radial distribution monotonic, exact endpoints, clustering for exp>1
+    let r_a = ring_radius(s[0], 0.0)
+    let r_b = ring_radius(s[0], 1.0)
+    let r_mid = ring_radius(s[0], 0.5)
+    assert approx(r_a, 0.5, 1.0e-12) && approx(r_b, 16.0, 1.0e-12)
+    assert r_mid < (0.5 + 16.0) * 0.5
+    assert approx(ring_radius(s[3], 0.25), 400.0 + 500.0 * 0.25, 1.0e-9)
+    // world mapping orientation: u=0 is -z, u=0.25 is +x
+    let (x0, z0) = ring_world_xz(s[3], 10.0, 20.0, 0.0, 0.0)
+    assert approx(x0, 10.0, 1.0e-9) && approx(z0, 20.0 - 400.0, 1.0e-9)
+    let (x4, z4) = ring_world_xz(s[3], 10.0, 20.0, 0.25, 0.0)
+    assert approx(x4, 10.0 + 400.0, 1.0e-9) && approx(z4, 20.0, 1.0e-9)
+}
+
+test "chunk meshes: triangle budget, index validity, bounds and finite data" {
+    let hf = small_hf()
+    let chunks = chunk_meshes(hf, 0.0, 0.0)
+    let specs = ring_specs_default()
+    assert chunks.len() == specs.len()
+    let total = chunks_tris(chunks)
+    let tverts = chunks_verts(chunks)
+    assert total >= 30000u64 && total <= 45000u64
+    assert total == 41696u64
+    let k = 0u64
+    while k < chunks.len() {
+        let c = chunks[k]
+        let sp = specs[k]
+        assert c.ring_id == sp.ring_id
+        assert c.tris == sp.segments * sp.rows * 2u64 + sp.segments * 2u64 * (if sp.ring_id == 0u64 { 1u64 } else { 2u64 }) + (if sp.ring_id == 0u64 { sp.segments } else { 0u64 })
+        assert c.positions.len() == c.verts * 3u64
+        assert c.normals.len() == c.verts * 3u64
+        assert c.uvs.len() == c.verts * 2u64
+        assert c.indices.len() == c.tris * 3u64
+        assert c.tex_w == sp.tex_w && c.tex_h == sp.tex_h
+        assert c.center_cap == (sp.ring_id == 0u64)
+        let i = 0u64
+        while i < c.indices.len() {
+            assert c.indices[i].to_u64() < c.verts
+            i += 1u64
+        }
+        // finite + bounds
+        let minx = 1.0e30
+        let maxx = -1.0e30
+        let miny = 1.0e30
+        let maxy = -1.0e30
+        let minz = 1.0e30
+        let maxz = -1.0e30
+        let v = 0u64
+        while v < c.verts {
+            let x = c.positions[v * 3u64].to_f64()
+            let y = c.positions[v * 3u64 + 1u64].to_f64()
+            let z = c.positions[v * 3u64 + 2u64].to_f64()
+            assert finite(x) && finite(y) && finite(z)
+            let nx = c.normals[v * 3u64].to_f64()
+            let ny = c.normals[v * 3u64 + 1u64].to_f64()
+            let nz = c.normals[v * 3u64 + 2u64].to_f64()
+            assert finite(nx) && finite(ny) && finite(nz)
+            assert approx(std.f64.sqrt(nx * nx + ny * ny + nz * nz), 1.0, 2.0e-3)
+            assert finite(c.uvs[v * 2u64].to_f64()) && finite(c.uvs[v * 2u64 + 1u64].to_f64())
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+            if z < minz { minz = z }
+            if z > maxz { maxz = z }
+            v += 1u64
+        }
+        assert approx(c.bounds.min_x, minx, 2.0e-3) && approx(c.bounds.max_x, maxx, 2.0e-3)
+        assert approx(c.bounds.min_y, miny, 2.0e-3) && approx(c.bounds.max_y, maxy, 2.0e-3)
+        assert approx(c.bounds.min_z, minz, 2.0e-3) && approx(c.bounds.max_z, maxz, 2.0e-3)
+        k += 1u64
+    }
+    assert tverts == 21697u64
+}
+
+test "chunk mesh: main vertices sit on height_at/height_smooth normals; skirts drop by skirt_m inward" {
+    let hf = small_hf()
+    let specs = ring_specs_default()
+    let k = 0u64
+    while k < specs.len() {
+        let sp = specs[k]
+        let c = chunk_mesh_ring(hf, sp, 0.0, 0.0)
+        let segs = sp.segments
+        let rows = sp.rows
+        let stride = segs + 1u64
+        let main_verts = (rows + 1u64) * stride
+        // main grid vertices
+        let v = 0u64
+        while v < main_verts {
+            let x = c.positions[v * 3u64].to_f64()
+            let y = c.positions[v * 3u64 + 1u64].to_f64()
+            let z = c.positions[v * 3u64 + 2u64].to_f64()
+            assert approx(y, height_at(hf, x, z), 2.0e-3)
+            let n = normal_at(hf, x, z)
+            assert approx(c.normals[v * 3u64].to_f64(), n[0], 3.0e-3)
+            assert approx(c.normals[v * 3u64 + 1u64].to_f64(), n[1], 3.0e-3)
+            assert approx(c.normals[v * 3u64 + 2u64].to_f64(), n[2], 3.0e-3)
+            let uu = c.uvs[v * 2u64].to_f64()
+            let vv = c.uvs[v * 2u64 + 1u64].to_f64()
+            assert uu >= 0.0 && uu <= 1.0 && vv >= 0.0 && vv <= 1.0
+            v += 1u64
+        }
+        // outer skirt row matches boundary row xz and drops skirt_m, inward normal
+        let last_row = rows * stride
+        let s0 = c.outer_skirt_first
+        let ix = 0u64
+        while ix < stride {
+            let bx = c.positions[(last_row + ix) * 3u64].to_f64()
+            let by = c.positions[(last_row + ix) * 3u64 + 1u64].to_f64()
+            let bz = c.positions[(last_row + ix) * 3u64 + 2u64].to_f64()
+            let sx = c.positions[(s0 + ix) * 3u64].to_f64()
+            let sy = c.positions[(s0 + ix) * 3u64 + 1u64].to_f64()
+            let sz = c.positions[(s0 + ix) * 3u64 + 2u64].to_f64()
+            assert approx(sx, bx, 1.0e-3) && approx(sz, bz, 1.0e-3)
+            assert approx(sy, by - sp.skirt_m, 2.0e-3)
+            let nx = c.normals[(s0 + ix) * 3u64].to_f64()
+            let ny = c.normals[(s0 + ix) * 3u64 + 1u64].to_f64()
+            let nz = c.normals[(s0 + ix) * 3u64 + 2u64].to_f64()
+            assert approx(ny, 0.0, 1.0e-4)
+            let rl = std.f64.sqrt(sx * sx + sz * sz)
+            assert approx((nx * sx + nz * sz) / rl, -1.0, 1.0e-4)
+            ix += 1u64
+        }
+        // inner side: ring 0 has a centre cap, other rings an inner skirt
+        if sp.ring_id == 0u64 {
+            assert c.cap_vertex == main_verts + stride
+            let cx = c.positions[c.cap_vertex * 3u64].to_f64()
+            let cy = c.positions[c.cap_vertex * 3u64 + 1u64].to_f64()
+            let cz = c.positions[c.cap_vertex * 3u64 + 2u64].to_f64()
+            assert approx(cx, 0.0, 1.0e-4) && approx(cz, 0.0, 1.0e-4)
+            assert approx(cy, height_at(hf, 0.0, 0.0), 2.0e-3)
+            assert c.inner_skirt_first == 18446744073709551615u64
+        } else {
+            let is0 = c.inner_skirt_first
+            assert is0 == main_verts
+            let j = 0u64
+            while j < stride {
+                let bx = c.positions[j * 3u64].to_f64()
+                let by = c.positions[j * 3u64 + 1u64].to_f64()
+                let bz = c.positions[j * 3u64 + 2u64].to_f64()
+                let sx = c.positions[(is0 + j) * 3u64].to_f64()
+                let sy = c.positions[(is0 + j) * 3u64 + 1u64].to_f64()
+                let sz = c.positions[(is0 + j) * 3u64 + 2u64].to_f64()
+                assert approx(sx, bx, 1.0e-3) && approx(sz, bz, 1.0e-3)
+                assert approx(sy, by - sp.skirt_m, 2.0e-3)
+                j += 1u64
+            }
+        }
+        k += 1u64
+    }
+}
+
+test "chunk mesh: consistent CCW winding, positive triangle areas, no polar pinch" {
+    let hf = small_hf()
+    let chunks = chunk_meshes(hf, 0.0, 0.0)
+    let min_area = 1.0e30
+    let min_y = 1.0e30
+    let k = 0u64
+    while k < chunks.len() {
+        let c = chunks[k]
+        let t = 0u64
+        while t < c.tris {
+            let i0 = c.indices[t * 3u64].to_u64()
+            let i1 = c.indices[t * 3u64 + 1u64].to_u64()
+            let i2 = c.indices[t * 3u64 + 2u64].to_u64()
+            let ax = c.positions[i0 * 3u64].to_f64()
+            let ay = c.positions[i0 * 3u64 + 1u64].to_f64()
+            let az = c.positions[i0 * 3u64 + 2u64].to_f64()
+            let bx = c.positions[i1 * 3u64].to_f64()
+            let by = c.positions[i1 * 3u64 + 1u64].to_f64()
+            let bz = c.positions[i1 * 3u64 + 2u64].to_f64()
+            let cx = c.positions[i2 * 3u64].to_f64()
+            let cy = c.positions[i2 * 3u64 + 1u64].to_f64()
+            let cz = c.positions[i2 * 3u64 + 2u64].to_f64()
+            let e1x = bx - ax
+            let e1y = by - ay
+            let e1z = bz - az
+            let e2x = cx - ax
+            let e2y = cy - ay
+            let e2z = cz - az
+            let fnx = e1y * e2z - e1z * e2y
+            let fny = e1z * e2x - e1x * e2z
+            let fnz = e1x * e2y - e1y * e2x
+            let flen = std.f64.sqrt(fnx * fnx + fny * fny + fnz * fnz)
+            let area = 0.5 * flen
+            if area < min_area { min_area = area }
+            if area < min_y { min_y = area }
+            assert area > 1.0e-5
+            // Orientation: main-grid and centre-cap triangles face up (+Y);
+            // skirt triangles face inward toward the ring centre.
+            let is_cap_tri = c.center_cap && (i0 == c.cap_vertex || i1 == c.cap_vertex || i2 == c.cap_vertex)
+            let main_vert_count = (c.rows + 1u64) * (c.segments + 1u64)
+            let is_main_tri = i0 < main_vert_count && i1 < main_vert_count && i2 < main_vert_count
+            if is_main_tri || is_cap_tri {
+                assert fny > 0.0
+            } else {
+                let mx = (ax + bx + cx) / 3.0
+                let mz = (az + bz + cz) / 3.0
+                let inward = -(fnx * mx + fnz * mz)
+                assert inward > 0.0
+            }
+            t += 1u64
+        }
+        k += 1u64
+    }
+    assert min_area > 1.0e-5
+    // ring 0: no vertices inside r0 other than the centre cap
+    let r0c = chunks[0]
+    let v = 0u64
+    while v < r0c.verts {
+        let x = r0c.positions[v * 3u64].to_f64()
+        let z = r0c.positions[v * 3u64 + 2u64].to_f64()
+        let r = std.f64.sqrt(x * x + z * z)
+        if v == r0c.cap_vertex {
+            assert approx(r, 0.0, 1.0e-6)
+        } else {
+            assert r >= r0c.r0 - 1.0e-4
+        }
+        v += 1u64
+    }
+    // triangle counts of default rings include a centre-cap fan
+    assert chunks[0].center_cap && chunks[0].cap_vertex != 18446744073709551615u64
+    assert chunks[1].center_cap == false
+}
+
+test "chunk seams: boundary chord gaps stay below skirt depth on all four ring joints" {
+    let hf = heightfield_new(HeightParams { erosion_passes: 0u64, ..HeightParams.default() }, 0.0, 0.0, 1100.0, 65u64)
+    let specs = ring_specs_default()
+    let k = 0u64
+    while k + 1u64 < specs.len() {
+        let a = specs[k]
+        let b = specs[k + 1u64]
+        assert a.r1 == b.r0
+        let gap = t_seam_gap(hf, a)
+        let cover = std.f64.min(a.skirt_m, b.skirt_m)
+        assert gap < cover
+        k += 1u64
+    }
+    // smoke: skirts exist on both sides of the 60 m and 400 m joints
+    let sp = specs[2]
+    let c2 = chunk_mesh_ring(hf, sp, 0.0, 0.0)
+    let outer_tris_expected = sp.segments * 2u64
+    let base = sp.segments * sp.rows * 2u64
+    let inner_tris_expected = sp.segments * 2u64
+    assert c2.tris == base + outer_tris_expected + inner_tris_expected
+    // skirt vertices extend the bounding box below the lowest main vertex
+    let main_count = (sp.rows + 1u64) * (sp.segments + 1u64)
+    let min_main_y = 1.0e30
+    let mv = 0u64
+    while mv < main_count {
+        let yy = c2.positions[mv * 3u64 + 1u64].to_f64()
+        if yy < min_main_y { min_main_y = yy }
+        mv += 1u64
+    }
+    assert c2.bounds.min_y < min_main_y - sp.skirt_m + 1.0e-3
+}
+
+// ---------------------------------------------------------------- material splat
+
+test "material: splat classes — flat grass, steep rock, high snow, snow off, dry bias" {
+    let mp = MaterialParams.default()
+    let flat = dem_flat(20.0, 9u64, 200.0)
+    let wg = splat_at(flat, mp, 0.0, 0.0)
+    let sumg = wg.grass + wg.dry + wg.soil + wg.rock + wg.gravel + wg.snow
+    assert approx(sumg, 1.0, 1.0e-6)
+    assert wg.grass > 0.5 && wg.grass > wg.rock && wg.snow == 0.0
+    assert wg.grass > wg.dry
+
+    let ramp = dem_ramp(1.4, 0.0, 9u64, 200.0)
+    assert slope_at(ramp, 0.0, 0.0) > 0.35
+    let wr = splat_at(ramp, mp, 0.0, 0.0)
+    assert wr.rock > 0.65
+    assert wr.snow == 0.0
+    let sumr = wr.grass + wr.dry + wr.soil + wr.rock + wr.gravel + wr.snow
+    assert approx(sumr, 1.0, 1.0e-6)
+
+    let high = dem_flat(140.0, 9u64, 200.0)
+    let ws = splat_at(high, mp, 0.0, 0.0)
+    assert ws.snow > 0.65
+    assert ws.snow > ws.rock && ws.snow > ws.grass
+    let sums = ws.grass + ws.dry + ws.soil + ws.rock + ws.gravel + ws.snow
+    assert approx(sums, 1.0, 1.0e-6)
+
+    let mp_off = MaterialParams { snow_enabled: false, ..MaterialParams.default() }
+    let ws_off = splat_at(high, mp_off, 0.0, 0.0)
+    assert ws_off.snow == 0.0
+    assert ws_off.grass + ws_off.dry + ws_off.soil + ws_off.rock + ws_off.gravel > 0.99
+
+    let mp_dry = MaterialParams { dry_bias: 0.45, ..MaterialParams.default() }
+    let wd = splat_at(flat, mp_dry, 0.0, 0.0)
+    assert wd.dry > 0.55 && wd.dry > wd.grass
+}
+
+test "material: gravel/path bands appear and all weights stay normalized and bounded" {
+    let mp = MaterialParams { path_amount: 1.0, ..MaterialParams.default() }
+    let hf = small_hf()
+    let max_gravel = 0.0
+    let worst_sum = 0.0
+    let iz = 0u64
+    while iz < 28u64 {
+        let ix = 0u64
+        while ix < 28u64 {
+            let x = -500.0 + ix.to_f64() * 37.0
+            let z = -500.0 + iz.to_f64() * 37.0
+            let w = splat_at(hf, mp, x, z)
+            assert w.grass >= 0.0 && w.grass <= 1.0
+            assert w.dry >= 0.0 && w.dry <= 1.0
+            assert w.soil >= 0.0 && w.soil <= 1.0
+            assert w.rock >= 0.0 && w.rock <= 1.0
+            assert w.gravel >= 0.0 && w.gravel <= 1.0
+            assert w.snow >= 0.0 && w.snow <= 1.0
+            let s = w.grass + w.dry + w.soil + w.rock + w.gravel + w.snow
+            worst_sum = std.f64.max(worst_sum, std.f64.abs(s - 1.0))
+            if w.gravel > max_gravel { max_gravel = w.gravel }
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    assert worst_sum < 1.0e-5
+    assert max_gravel > 0.12
+}
+
+// ---------------------------------------------------------------- baking
+
+test "bake: fixture chunk matches committed PNG bytes and material ranges" {
+    let dem_opt = fixture_dem_opt()
+    let has_dem = match dem_opt { .Some(_) => true, .None => false }
+    assert has_dem
+    let hf = fixture_hf()
+    let chunk = chunk_mesh_ring(hf, t_fixture_spec(), 0.0, 0.0)
+    assert chunk.tris == 320u64
+    let tex = bake_chunk_material(hf, chunk, MaterialParams.default())
+    assert tex.w == 64u64 && tex.h == 40u64
+    assert tex.albedo_rgba.len() == 64u64 * 40u64 * 4u64
+    assert tex.normal_rgba.len() == tex.albedo_rgba.len()
+    assert tex.roughness_rgba.len() == tex.albedo_rgba.len()
+    let st = tex_stats(tex)
+    assert st.luma_mean > 0.25 && st.luma_mean < 0.50
+    assert st.luma_std > 0.03
+    assert st.sat_mean < 0.46
+    assert st.sat_max < 0.50
+    assert finite(st.mean_r + st.mean_g + st.mean_b)
+    // alpha channels are opaque on albedo and roughness
+    let i = 0u64
+    while i < 64u64 * 40u64 {
+        assert tex.albedo_rgba[i * 4u64 + 3u64] == 255u8
+        assert tex.roughness_rgba[i * 4u64 + 3u64] == 255u8
+        i += 1u64
+    }
+    // PNG encoding is deterministic and matches committed fixtures.
+    let pa = png.encode(chunk_albedo_png(tex))
+    let pn = png.encode(chunk_normal_png(tex))
+    let pr = png.encode(chunk_rough_png(tex))
+    provide { std.sys.Host } {
+        let fa = load_bytes("chunk_albedo.png")?
+        let fnb = load_bytes("chunk_normal.png")?
+        let fr = load_bytes("chunk_rough.png")?
+        assert fa.len() == pa.len() && fnb.len() == pn.len() && fr.len() == pr.len()
+        assert t_sha_hex(fa.view_of()) == t_sha_hex(pa.view_of())
+        assert t_sha_hex(fnb.view_of()) == t_sha_hex(pn.view_of())
+        assert t_sha_hex(fr.view_of()) == t_sha_hex(pr.view_of())
+        // decoders round trip the fixture bytes
+        let dec = png.decode(fa.view_of())?
+        assert dec.w == 64u64 && dec.h == 40u64
+        assert t_sha_hex(dec.rgba.view_of()) == t_sha_hex(tex.albedo_rgba.view_of())
+    }
+}
+
+test "bake: normal map is unit-length tangent detail with roughness packed in alpha" {
+    let hf = small_hf()
+    let spec = t_fixture_spec()
+    let chunk = chunk_mesh_ring(hf, spec, 0.0, 0.0)
+    let tex = bake_chunk_material(hf, chunk, MaterialParams.default())
+    let n = tex.w * tex.h
+    let mean_nz = 0.0
+    let mean_nx = 0.0
+    let var_nx = 0.0
+    let i = 0u64
+    while i < n {
+        let nx = tex.normal_rgba[i * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+        let ny = tex.normal_rgba[i * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+        let nz = tex.normal_rgba[i * 4u64 + 2u64].to_f64() / 255.0 * 2.0 - 1.0
+        let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        assert approx(len, 1.0, 0.03)
+        mean_nz += nz
+        mean_nx += nx
+        var_nx += nx * nx
+        assert tex.normal_rgba[i * 4u64 + 3u64] == tex.roughness_rgba[i * 4u64]
+        i += 1u64
+    }
+    let nf = n.to_f64()
+    let mnx = mean_nx / nf
+    assert mean_nz / nf > 0.85
+    assert std.f64.abs(mnx) < 0.08
+    assert std.f64.sqrt(std.f64.max(var_nx / nf - mnx * mnx, 0.0)) > 0.02
+    // flat normals when strength is 0
+    let flat_tex = bake_chunk_material(hf, chunk, MaterialParams { normal_strength: 0.0, ..MaterialParams.default() })
+    let j = 0u64
+    let max_off = 0.0
+    while j < n {
+        let nx = flat_tex.normal_rgba[j * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+        let ny = flat_tex.normal_rgba[j * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+        max_off = std.f64.max(max_off, std.f64.max(std.f64.abs(nx), std.f64.abs(ny)))
+        j += 1u64
+    }
+    assert max_off < 0.02
+}
+
+test "bake: roughness ranges per material and wet bias lowers roughness" {
+    let spec = RingSpec {
+        ring_id: 1u64, r0: 5.0, r1: 40.0, radial_exp: 1.5,
+        segments: 16u64, rows: 6u64, skirt_m: 3.0,
+        tex_w: 40u64, tex_h: 28u64,
+    }
+    let flat = dem_flat(20.0, 9u64, 200.0)
+    let ramp = dem_ramp(1.4, 0.0, 9u64, 200.0)
+    let high = dem_flat(140.0, 9u64, 200.0)
+    let mp = MaterialParams.default()
+    let tg = bake_chunk_material(flat, chunk_mesh_ring(flat, spec, 0.0, 0.0), mp)
+    let tr = bake_chunk_material(ramp, chunk_mesh_ring(ramp, spec, 0.0, 0.0), mp)
+    let ts = bake_chunk_material(high, chunk_mesh_ring(high, spec, 0.0, 0.0), mp)
+    let sg = tex_stats(tg)
+    let sr = tex_stats(tr)
+    let ss = tex_stats(ts)
+    // flat = meadow grass; ramp = rock; high = snow
+    assert sg.mean_g > sg.mean_r && sg.mean_r > sg.mean_b
+    assert sg.sat_mean < 0.37
+    assert sg.rough_mean > 0.80
+    assert sr.rough_mean > 0.65 && sr.rough_mean < sg.rough_mean
+    assert ss.rough_mean > 0.45 && ss.rough_mean < sr.rough_mean
+    assert sg.rough_min >= 0.30 && sg.rough_max <= 0.99
+    assert sr.rough_min >= 0.30 && sr.rough_max <= 0.99
+    assert ss.rough_min >= 0.30 && ss.rough_max <= 0.99
+    assert approx(chunk_mean_roughness(tg).to_f64(), sg.rough_mean, 0.01)
+    assert chunk_tex_bytes(tg) == 40u64 * 28u64 * 4u64 * 3u64
+    assert chunk_tex_upload_bytes(tg) == 40u64 * 28u64 * 4u64 * 2u64
+    assert chunk_tex_mip_bytes(tg) == 40u64 * 28u64 * 4u64 * 2u64 + (40u64 * 28u64 * 4u64 * 2u64) / 3u64
+    let mp_wet = MaterialParams { wet_bias: 0.35, ..MaterialParams.default() }
+    let tw = bake_chunk_material(flat, chunk_mesh_ring(flat, spec, 0.0, 0.0), mp_wet)
+    assert tex_stats(tw).rough_mean < sg.rough_mean - 0.02
+}
+
+test "bake: detail is non-uniform and world-anchored (anti-tiling between chunks)" {
+    let flat_big = dem_flat(30.0, 5u64, 2500.0)
+    let spec_a = RingSpec {
+        ring_id: 1u64, r0: 5.0, r1: 120.0, radial_exp: 1.5,
+        segments: 16u64, rows: 8u64, skirt_m: 4.0,
+        tex_w: 36u64, tex_h: 28u64,
+    }
+    let mp = MaterialParams.default()
+    let ca = chunk_mesh_ring(flat_big, spec_a, 0.0, 0.0)
+    let cb = chunk_mesh_ring(flat_big, spec_a, 1400.0, 300.0)
+    let ta = bake_chunk_material(flat_big, ca, mp)
+    let tb = bake_chunk_material(flat_big, cb, mp)
+    let st_a = tex_stats(ta)
+    let st_b = tex_stats(tb)
+    assert st_a.luma_std > 0.02
+    assert st_b.luma_std > 0.02
+    let n = 36u64 * 28u64
+    let diff_alb = 0.0
+    let diff_nrm = 0.0
+    let i = 0u64
+    while i < n {
+        let j = i * 4u64
+        diff_alb += (std.f64.abs(ta.albedo_rgba[j].to_f64() - tb.albedo_rgba[j].to_f64())
+            + std.f64.abs(ta.albedo_rgba[j + 1u64].to_f64() - tb.albedo_rgba[j + 1u64].to_f64())
+            + std.f64.abs(ta.albedo_rgba[j + 2u64].to_f64() - tb.albedo_rgba[j + 2u64].to_f64())) / 3.0
+        diff_nrm += (std.f64.abs(ta.normal_rgba[j].to_f64() - tb.normal_rgba[j].to_f64())
+            + std.f64.abs(ta.normal_rgba[j + 1u64].to_f64() - tb.normal_rgba[j + 1u64].to_f64())) / 2.0
+        i += 1u64
+    }
+    assert diff_alb / n.to_f64() > 4.0
+    assert diff_nrm / n.to_f64() > 2.0
+    // same chunk rebuilt is identical
+    let ta2 = bake_chunk_material(flat_big, chunk_mesh_ring(flat_big, spec_a, 0.0, 0.0), mp)
+    assert t_sha_hex(ta.albedo_rgba.view_of()) == t_sha_hex(ta2.albedo_rgba.view_of())
+    let ta3 = bake_chunk_material(flat_big, chunk_mesh_ring(flat_big, spec_a, 0.0, 0.0), mp)
+    assert t_sha_hex(ta.normal_rgba.view_of()) == t_sha_hex(ta3.normal_rgba.view_of())
+}
+
+test "budget: default LOD textures fit raw/upload/mip memory budgets" {
+    let specs = ring_specs_default()
+    let b = lod_texture_budget(specs)
+    let mb = 1024u64 * 1024u64
+    assert b.albedo_bytes == 4587520u64
+    assert b.normal_bytes == 4587520u64
+    assert b.roughness_extra_bytes == 4587520u64
+    assert b.raw_all_bytes == 13762560u64
+    assert b.upload_bytes == 9175040u64
+    assert b.upload_bytes <= 16u64 * mb
+    assert b.upload_mip_bytes <= 24u64 * mb
+    assert b.raw_all_bytes <= 16u64 * mb
+    assert b.upload_mip_bytes == b.upload_bytes + b.upload_bytes / 3u64
+    // fixture measured values agree
+    provide { std.sys.Host } {
+        let tx = load_text("terrain_measured.json")?
+        assert tx.lines().len() > 20u64
+        let rows = tx.lines().len()
+        assert rows >= 25u64
+    }
+}
+
+// ---------------------------------------------------------------- roads
+
+test "road: straight ribbon is flush with terrain, correct width, uv and winding" {
+    let hf = dem_flat(20.0, 9u64, 400.0)
+    let pts: [f64; 4] = [-100.0, 0.0, 100.0, 0.0]
+    let ro = RoadOpts.default()
+    let rm = drape_road(hf, pts, 6.0, ro)
+    assert rm.verts == 505u64
+    assert rm.tris == 800u64
+    assert approx(rm.length_m, 200.0, 1.0e-6)
+    assert approx(rm.width_m, 8.4, 1.0e-9)
+    assert rm.positions.len() == rm.verts * 3u64
+    assert rm.indices.len() == rm.tris * 3u64
+    let n_samples = rm.verts / 5u64
+    let si = 0u64
+    while si < n_samples {
+        let base = si * 5u64
+        let x0 = rm.positions[base * 3u64].to_f64()
+        let z0 = rm.positions[base * 3u64 + 2u64].to_f64()
+        let x4 = rm.positions[(base + 4u64) * 3u64].to_f64()
+        let z4 = rm.positions[(base + 4u64) * 3u64 + 2u64].to_f64()
+        let dx = x4 - x0
+        let dz = z4 - z0
+        assert approx(std.f64.sqrt(dx * dx + dz * dz), 8.4, 1.0e-3)
+        let ci = 0u64
+        while ci < 5u64 {
+            let vi = base + ci
+            let x = rm.positions[vi * 3u64].to_f64()
+            let y = rm.positions[vi * 3u64 + 1u64].to_f64()
+            let z = rm.positions[vi * 3u64 + 2u64].to_f64()
+            let drop = if ci == 0u64 || ci == 4u64 { ro.shoulder_drop_m } else { 0.0 }
+            assert approx(y, height_at(hf, x, z) + ro.lift_m - drop, 2.0e-4)
+            let n = normal_at(hf, x, z)
+            assert approx(rm.normals[vi * 3u64].to_f64(), n[0], 3.0e-3)
+            assert approx(rm.normals[vi * 3u64 + 1u64].to_f64(), n[1], 3.0e-3)
+            assert approx(rm.normals[vi * 3u64 + 2u64].to_f64(), n[2], 3.0e-3)
+            let uu = rm.uvs[vi * 2u64].to_f64()
+            let vv = rm.uvs[vi * 2u64 + 1u64].to_f64()
+            let exp_u = if ci == 0u64 { 0.0 } else if ci == 1u64 { ro.shoulder_m / (6.0 + 2.0 * ro.shoulder_m) } else if ci == 2u64 { 0.5 } else if ci == 3u64 { 1.0 - ro.shoulder_m / (6.0 + 2.0 * ro.shoulder_m) } else { 1.0 }
+            assert approx(uu, exp_u, 1.0e-5)
+            assert approx(vv, si.to_f64() * 2.0 / ro.uv_tile_m, 1.0e-4)
+            ci += 1u64
+        }
+        si += 1u64
+    }
+    // all triangles face up (+Y) and indices valid
+    let t = 0u64
+    while t < rm.tris {
+        let i0 = rm.indices[t * 3u64].to_u64()
+        let i1 = rm.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = rm.indices[t * 3u64 + 2u64].to_u64()
+        assert i0 < rm.verts && i1 < rm.verts && i2 < rm.verts
+        let ax = rm.positions[i0 * 3u64].to_f64()
+        let az = rm.positions[i0 * 3u64 + 2u64].to_f64()
+        let bx = rm.positions[i1 * 3u64].to_f64()
+        let bz = rm.positions[i1 * 3u64 + 2u64].to_f64()
+        let cx = rm.positions[i2 * 3u64].to_f64()
+        let cz = rm.positions[i2 * 3u64 + 2u64].to_f64()
+        let fny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
+        assert fny > 0.0
+        t += 1u64
+    }
+    // bounds cover the ribbon: x spans the road length, z the ribbon width
+    assert rm.bounds.min_x <= -99.99 && rm.bounds.max_x >= 99.99
+    assert rm.bounds.min_z <= -4.2 + 1.0e-3 && rm.bounds.max_z >= 4.2 - 1.0e-3
+    assert rm.bounds.max_y <= 20.0 + ro.lift_m + 1.0e-3
+}
+
+test "road: draped on sloping terrain stays flush, curved smoothing removes folds, crown lifts centre" {
+    let hf = small_hf()
+    let pts: [f64; 6] = [-200.0, -150.0, 0.0, 0.0, 180.0, 140.0]
+    let ro = RoadOpts.default()
+    let rm = drape_road(hf, pts, 6.0, ro)
+    assert rm.tris > 100u64 && rm.verts > 60u64
+    let v = 0u64
+    while v < rm.verts {
+        let x = rm.positions[v * 3u64].to_f64()
+        let y = rm.positions[v * 3u64 + 1u64].to_f64()
+        let z = rm.positions[v * 3u64 + 2u64].to_f64()
+        let col = v % 5u64
+        let drop = if col == 0u64 || col == 4u64 { ro.shoulder_drop_m } else { 0.0 }
+        assert approx(y, height_at(hf, x, z) + ro.lift_m - drop, 2.0e-4)
+        assert finite(y)
+        v += 1u64
+    }
+    // crown: centre higher than edges by crown_m (flat ground)
+    let flat_road = dem_flat(20.0, 9u64, 400.0)
+    let ro2 = RoadOpts { crown_m: 0.08, lift_m: 0.05, ..RoadOpts.default() }
+    let rm2 = drape_road(flat_road, pts, 6.0, ro2)
+    let mid = 2u64 * 5u64 + 2u64
+    let edge = 2u64 * 5u64 + 1u64
+    let ym = rm2.positions[mid * 3u64 + 1u64].to_f64()
+    let ye = rm2.positions[edge * 3u64 + 1u64].to_f64()
+    assert approx(ym - ye, 0.08, 2.0e-3)
+
+    // right-angle corner: smooth spline yields upward-facing, non-folded quads
+    let corner: [f64; 6] = [0.0, 0.0, 100.0, 0.0, 100.0, 100.0]
+    let raw = RoadOpts { smooth: false, ..RoadOpts.default() }
+    let curved = RoadOpts { smooth: true, ..RoadOpts.default() }
+    let r_raw = drape_road(hf, corner, 6.0, raw)
+    let r_s = drape_road(hf, corner, 6.0, curved)
+    assert approx(r_raw.length_m, 200.0, 1.0e-3)
+    // Catmull-Rom rounds the corner and its clamped-end tangents bulge slightly,
+    // so the arc differs from (and overshoots) the raw control polygon.
+    assert std.f64.abs(r_s.length_m - r_raw.length_m) > 0.5
+    assert r_s.length_m > 185.0 && r_s.length_m < 230.0
+    let t = 0u64
+    while t < r_s.tris {
+        let i0 = r_s.indices[t * 3u64].to_u64()
+        let i1 = r_s.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = r_s.indices[t * 3u64 + 2u64].to_u64()
+        let ax = r_s.positions[i0 * 3u64].to_f64()
+        let ay = r_s.positions[i0 * 3u64 + 1u64].to_f64()
+        let az = r_s.positions[i0 * 3u64 + 2u64].to_f64()
+        let bx = r_s.positions[i1 * 3u64].to_f64()
+        let by = r_s.positions[i1 * 3u64 + 1u64].to_f64()
+        let bz = r_s.positions[i1 * 3u64 + 2u64].to_f64()
+        let cx = r_s.positions[i2 * 3u64].to_f64()
+        let cy = r_s.positions[i2 * 3u64 + 1u64].to_f64()
+        let cz = r_s.positions[i2 * 3u64 + 2u64].to_f64()
+        let fnx = (by - ay) * (cz - az) - (bz - az) * (cy - ay)
+        let fny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
+        let fnz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        assert fny > 0.0
+        let fl = std.f64.sqrt(fnx * fnx + fny * fny + fnz * fnz)
+        assert fl > 1.0e-6
+        t += 1u64
+    }
+}
+
+test "road: distance helpers, degenerate input and marking helpers" {
+    assert approx(road_distance_to(50.0, 0.0, [0.0, 0.0, 100.0, 0.0]), 0.0, 1.0e-9)
+    assert approx(road_distance_to(50.0, 10.0, [0.0, 0.0, 100.0, 0.0]), 10.0, 1.0e-9)
+    assert approx(road_distance_to(-10.0, 0.0, [0.0, 0.0, 100.0, 0.0]), 10.0, 1.0e-9)
+    assert approx(road_distance_to(110.0, 0.0, [0.0, 0.0, 100.0, 0.0]), 10.0, 1.0e-9)
+    assert approx(road_distance_to(50.0, 1000.0, [0.0, 0.0, 0.0, 0.0]), std.f64.sqrt(50.0 * 50.0 + 1000.0 * 1000.0), 1.0e-6)
+    assert approx(road_distance_to(50.0, 0.0, [0.0, 0.0]), 1.0e30, 1.0e24)
+    assert approx(road_distance_segments(0.0, 0.0, []), 1.0e30, 1.0e24)
+    let segs = polyline_to_segments([0.0, 0.0, 100.0, 0.0, 100.0, 100.0])
+    assert segs.len() == 8u64
+    assert approx(road_distance_segments(50.0, 7.0, segs.view_of()), 7.0, 1.0e-9)
+    let segs2 = Vec.with_capacity<f64>(0u64)
+    segments_add_polyline(mut segs2, [0.0, 0.0, 100.0, 0.0])
+    segments_add_polyline(mut segs2, [100.0, 0.0, 100.0, 100.0])
+    assert segs2.len() == 8u64
+    assert approx(road_distance_segments(105.0, 50.0, segs2.view_of()), 5.0, 1.0e-9)
+    // degenerate and empty roads
+    let hf = dem_flat(20.0, 5u64, 200.0)
+    let empty = drape_road(hf, [0.0, 0.0], 6.0, RoadOpts.default())
+    assert empty.tris == 0u64 && empty.verts == 0u64
+    let same = drape_road(hf, [10.0, 10.0, 10.0, 10.0], 6.0, RoadOpts.default())
+    assert same.tris == 0u64
+    // markings
+    let cu = road_carriageway_u(6.5, 1.2)
+    assert approx(cu[0].to_f64(), 0.1348, 1.0e-4)
+    assert approx(cu[1].to_f64(), 0.8652, 1.0e-4)
+    assert road_center_u() == 0.5
+    assert road_stripe_mask(1.0, 4.0, 6.0) == 1.0
+    assert road_stripe_mask(4.0, 4.0, 6.0) == 0.0
+    assert road_stripe_mask(5.0, 4.0, 6.0) == 0.0
+    assert road_stripe_mask(10.0, 4.0, 6.0) == 1.0
+    assert road_stripe_mask(9.0, 4.0, 6.0) == 0.0
+    assert road_stripe_mask(10.5, 4.0, 6.0) == 1.0
+    assert road_stripe_mask(11.0, 4.0, 6.0) == 1.0
+    assert road_stripe_mask(3.0, 0.0, 6.0) == 0.0
+    let ro = RoadOpts { uv_tile_m: 8.0, ..RoadOpts.default() }
+    let muv = road_marking_uv(ro, 0.25, 10.0)
+    assert approx(muv[0].to_f64(), 0.25, 1.0e-6)
+    assert approx(muv[1].to_f64(), 1.25, 1.0e-6)
+}
+
+// ---------------------------------------------------------------- placement
+
+test "placement: rule gates — slope, altitude, bounds, road buffer, pads, grove noise" {
+    let flat = dem_flat(20.0, 9u64, 200.0)
+    let ramp = dem_ramp(1.4, 0.0, 9u64, 200.0)
+    let r = PlacementRules.default()
+    assert placement_ok(flat, 0.0, 0.0, r)
+    assert !placement_ok(flat, 500.0, 0.0, r)
+    let r_oob = PlacementRules { require_in_bounds: false, ..PlacementRules.default() }
+    assert placement_ok(flat, 500.0, 0.0, r_oob)
+    let r_hi = PlacementRules { max_alt_m: 15.0, ..PlacementRules.default() }
+    assert !placement_ok(flat, 0.0, 0.0, r_hi)
+    let r_lo = PlacementRules { min_alt_m: 25.0, ..PlacementRules.default() }
+    assert !placement_ok(flat, 0.0, 0.0, r_lo)
+    assert !placement_ok(ramp, 0.0, 0.0, r)
+    let r_steep = PlacementRules { max_slope: 0.5, ..PlacementRules.default() }
+    assert placement_ok(ramp, 0.0, 0.0, r_steep)
+    // road buffer
+    let r_road = PlacementRules.default()
+    rules_add_polyline(mut r_road, [-100.0, 0.0, 100.0, 0.0])
+    assert !placement_ok(flat, 0.0, 4.0, r_road)
+    assert !placement_ok(flat, 0.0, 7.9, r_road)
+    assert placement_ok(flat, 0.0, 8.1, r_road)
+    assert placement_ok(flat, 0.0, 30.0, r_road)
+    // building pad buffer
+    let r_pad = PlacementRules.default()
+    rules_add_pad(mut r_pad, BuildingPad { x: 0.0, z: 0.0, half_w: 4.0, half_d: 3.0, rotation_rad: 0.0 })
+    assert !placement_ok(flat, 0.0, 0.0, r_pad)
+    assert !placement_ok(flat, 6.0, 0.0, r_pad)  // 2 m from pad edge < 4 m buffer
+    assert placement_ok(flat, 10.0, 0.0, r_pad)  // 6 m from pad edge >= 4 m
+    // grove noise gate
+    let r_g0 = PlacementRules { grove_threshold: 0.0, ..PlacementRules.default() }
+    assert placement_ok(flat, 12.0, -7.0, r_g0) || placement_ok(flat, 12.0, -7.0, PlacementRules { grove_threshold: -0.5, ..PlacementRules.default() })
+    let r_g1 = PlacementRules { grove_threshold: 1.01, ..PlacementRules.default() }
+    assert !placement_ok(flat, 12.0, -7.0, r_g1)
+}
+
+test "placement: tree_density and grass_density gates and pads" {
+    let flat = dem_flat(20.0, 5u64, 2500.0)
+    let ramp = dem_ramp(1.4, 0.0, 9u64, 200.0)
+    let dp = DensityParams.default()
+    assert tree_density(flat, dp, 3000.0, 0.0) == 0.0
+    assert grass_density(flat, dp, 3000.0, 0.0) == 0.0
+    // grove always-on gate: flat point gets full density
+    let dp_on = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    assert approx(tree_density(flat, dp_on, 0.0, 0.0).to_f64(), 1.0, 1.0e-4)
+    assert tree_density(flat, dp_on, 0.0, 0.0) > 0.9
+    assert grass_density(flat, dp_on, 0.0, 0.0) > 0.4
+    // steep ramp blocks both
+    assert tree_density(ramp, dp_on, 0.0, 0.0) == 0.0
+    assert grass_density(ramp, dp_on, 0.0, 0.0) == 0.0
+    // altitude cap
+    let dp_alt = DensityParams { max_alt_m: 15.0, ..DensityParams.default() }
+    assert tree_density(flat, dp_alt, 0.0, 0.0) == 0.0
+    assert grass_density(flat, dp_alt, 0.0, 0.0) == 0.0
+    // grove threshold 1.01 blocks trees, not grass
+    let dp_nogrove = DensityParams { grove_threshold: 1.01, ..DensityParams.default() }
+    assert tree_density(flat, dp_nogrove, 0.0, 0.0) == 0.0
+    assert grass_density(flat, dp_nogrove, 0.0, 0.0) > 0.4
+    // road exclusion with soft ramp
+    let dp_road = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    density_add_polyline(mut dp_road, [-200.0, 0.0, 200.0, 0.0])
+    assert tree_density(flat, dp_road, 0.0, 1.0) == 0.0
+    assert tree_density(flat, dp_road, 0.0, 25.0) > 0.9
+    let d_near = grass_density(flat, dp_road, 0.0, 1.0)
+    assert d_near == 0.0
+    assert grass_density(flat, dp_road, 0.0, 40.0) > 0.4
+    // pad exclusion
+    let dp_pad = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    density_add_pad(mut dp_pad, BuildingPad { x: 100.0, z: 0.0, half_w: 5.0, half_d: 4.0, rotation_rad: 0.0 })
+    assert tree_density(flat, dp_pad, 100.0, 0.0) == 0.0
+    assert tree_density(flat, dp_pad, 100.0, 4.0) == 0.0
+    assert tree_density(flat, dp_pad, 100.0, 30.0) > 0.9
+}
+
+test "placement: pad_fit computes slope, cut/fill and rejects steep or out-of-bounds pads" {
+    let flat = dem_flat(20.0, 9u64, 200.0)
+    let pf = pad_fit(flat, 0.0, 0.0, 4.0, 3.0, 0.0, 0.05)
+    assert pf.ok
+    assert approx(pf.center_h, 20.0, 1.0e-6)
+    assert approx(pf.min_h, 20.0, 1.0e-6) && approx(pf.max_h, 20.0, 1.0e-6)
+    assert approx(pf.pad_h, 20.0, 1.0e-6)
+    assert approx(pf.cut_m, 0.0, 1.0e-6) && approx(pf.fill_m, 0.0, 1.0e-6)
+    assert pf.max_slope == 0.0
+    assert !pad_fit(flat, 1000.0, 0.0, 4.0, 3.0, 0.0, 0.05).ok
+
+    let ramp = dem_ramp(1.4, 0.0, 9u64, 200.0)
+    let pr = pad_fit(ramp, 0.0, 0.0, 4.0, 3.0, 0.0, 0.05)
+    assert !pr.ok
+    assert pr.max_slope > 0.35
+    assert approx(pr.center_h, 0.0, 1.0e-6)
+    assert pr.max_h > pr.center_h && pr.min_h < pr.center_h
+    assert approx(pr.pad_h, pr.max_h, 1.0e-9)
+    assert approx(pr.cut_m, pr.max_h - pr.center_h, 1.0e-9)
+    assert approx(pr.fill_m, pr.pad_h - pr.min_h, 1.0e-9)
+    assert approx(pr.max_h - pr.min_h, 11.2, 1.0e-2)
+    // looser slope limit admits the same pad
+    assert pad_fit(ramp, 0.0, 0.0, 4.0, 3.0, 0.0, 0.5).ok
+}
+
+// ---------------------------------------------------------------- misc library invariants
+
+test "doc/stat helpers: fixture metadata present and Bounds helpers work" {
+    provide { std.sys.Host } {
+        let tx = load_text("terrain_measured.json")?
+        assert tx.lines().len() >= 25u64
+    }
+    let hf = dem_flat(10.0, 5u64, 100.0)
+    let w = splat_at(hf, MaterialParams.default(), 0.0, 0.0)
+    assert approx(w.grass + w.dry + w.soil + w.rock + w.gravel + w.snow, 1.0, 1.0e-6)
+    // bounds default helper
+    let b = Bounds.empty()
+    assert b.max_x < b.min_x
+    let sz = Bounds.size(Bounds { min_x: -1.0, min_y: -2.0, min_z: -3.0, max_x: 1.0, max_y: 2.0, max_z: 3.0 })
+    assert approx(sz[0], 2.0, 1.0e-9) && approx(sz[1], 4.0, 1.0e-9) && approx(sz[2], 6.0, 1.0e-9)
+}

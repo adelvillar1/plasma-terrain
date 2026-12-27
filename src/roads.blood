@@ -1,0 +1,409 @@
+/// Road draping and distance helpers for `terrain`: resample a flat XZ
+/// polyline, sample `height_at` across a carriageway + shoulder cross-section
+/// so the ribbon sits flush on the heightfield (no floating), emit upward
+/// facing triangles with along-road UVs, and provide lane-stripe helpers plus
+/// polyline/segment distance queries for placement exclusion.
+namespace terrain
+
+/// Road ribbon options. Defaults: 6 m carriageway, 1.2 m shoulders each side,
+/// 2 m sampling step, flush crown (0 m), outer shoulder sunk 2 cm, 8 m UV tile.
+@derive(Copy)
+pub struct RoadOpts {
+    /// Shoulder width each side in metres.
+    pub shoulder_m: f64
+    /// Sampling step along the polyline in metres (clamped to >= 0.25).
+    pub step_m: f64
+    /// Centerline crown lift above terrain in metres (`0` = exactly flush).
+    pub crown_m: f64
+    /// Uniform lift added to every ribbon vertex (metres; default `0.0` =
+    /// exactly flush; use a few cm when rendering over a coarser terrain mesh
+    /// to avoid z-fighting).
+    pub lift_m: f64
+    /// Outer shoulder sink below terrain in metres (hides ribbon edges).
+    pub shoulder_drop_m: f64
+    /// Metres along the road per unit of `v` UV.
+    pub uv_tile_m: f64
+    /// Smooth the control polyline with a Catmull-Rom spline before sampling
+    /// (default `true`; turns sparse corners into continuous curves so the
+    /// ribbon does not fold at bends). `false` drapes straight segments.
+    pub smooth: bool
+}
+
+/// Default road options: 1.2 m shoulders, 2 m step, 0 crown, 0.02 m shoulder
+/// drop, 8 m UV tile.
+pub fn RoadOpts.default() -> RoadOpts {
+    RoadOpts {
+        shoulder_m: 1.2,
+        step_m: 2.0,
+        crown_m: 0.0,
+        lift_m: 0.0,
+        shoulder_drop_m: 0.02,
+        uv_tile_m: 8.0,
+        smooth: true,
+    }
+}
+
+/// Draped road ribbon mesh. Vertices are 5 columns across (outer shoulder L,
+/// road edge L, centre, road edge R, outer shoulder R); `u` runs 0..1 across,
+/// `v = along_distance / opts.uv_tile_m`. Empty (`verts == 0`) for degenerate
+/// polylines.
+pub struct RoadMesh {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u32>
+    pub tris: u64
+    pub verts: u64
+    /// Centreline arc length in metres.
+    pub length_m: f64
+    /// Total ribbon width (`width + 2 * shoulder_m`) in metres.
+    pub width_m: f64
+    /// World bounds of all ribbon vertices.
+    pub bounds: Bounds
+}
+
+/// Point-to-segment distance squared helper for a flat 2D segment.
+priv fn seg_dist(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let dx = bx - ax
+    let dz = bz - az
+    let l2 = dx * dx + dz * dz
+    let t = if l2 > 0.0 {
+        clamp_f64(((px - ax) * dx + (pz - az) * dz) / l2, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let qx = ax + dx * t
+    let qz = az + dz * t
+    let ex = px - qx
+    let ez = pz - qz
+    ex * ex + ez * ez
+}
+
+/// Minimum distance (metres) from `(x, z)` to a flat `[x0, z0, x1, z1, ...]`
+/// polyline. Returns `1e30` when the polyline has fewer than 2 points.
+pub fn road_distance_to(x: f64, z: f64, polyline_xz: [f64]) -> f64 {
+    let n = polyline_xz.len() / 2u64
+    if n < 2u64 { return 1.0e30 }
+    let best = 1.0e300
+    let i = 0u64
+    while i + 1u64 < n {
+        let ax = polyline_xz[i * 2u64]
+        let az = polyline_xz[i * 2u64 + 1u64]
+        let bx = polyline_xz[(i + 1u64) * 2u64]
+        let bz = polyline_xz[(i + 1u64) * 2u64 + 1u64]
+        let d2 = seg_dist(x, z, ax, az, bx, bz)
+        if d2 < best { best = d2 }
+        i += 1u64
+    }
+    std.f64.sqrt(best)
+}
+
+/// Minimum distance (metres) from `(x, z)` to a flat segment list
+/// `[ax, az, bx, bz, ...]` (4 numbers per segment). `1e30` when empty.
+pub fn road_distance_segments(x: f64, z: f64, segments_xz: [f64]) -> f64 {
+    let n = segments_xz.len() / 4u64
+    if n == 0u64 { return 1.0e30 }
+    let best = 1.0e300
+    let i = 0u64
+    while i < n {
+        let base = i * 4u64
+        let d2 = seg_dist(
+            x, z,
+            segments_xz[base], segments_xz[base + 1u64],
+            segments_xz[base + 2u64], segments_xz[base + 3u64],
+        )
+        if d2 < best { best = d2 }
+        i += 1u64
+    }
+    std.f64.sqrt(best)
+}
+
+/// Converts a flat `[x0, z0, ...]` polyline into a flat segment list
+/// `[ax, az, bx, bz, ...]` for `road_distance_segments` and placement rules.
+pub fn polyline_to_segments(polyline_xz: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(0u64)
+    let n = polyline_xz.len() / 2u64
+    if n < 2u64 { return out }
+    let i = 0u64
+    while i + 1u64 < n {
+        out.push(polyline_xz[i * 2u64])
+        out.push(polyline_xz[i * 2u64 + 1u64])
+        out.push(polyline_xz[(i + 1u64) * 2u64])
+        out.push(polyline_xz[(i + 1u64) * 2u64 + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+/// Appends the segments of `polyline_xz` to `segs` (in place).
+pub fn segments_add_polyline(mut segs: Vec<f64>, polyline_xz: [f64]) {
+    let n = polyline_xz.len() / 2u64
+    if n < 2u64 { return }
+    let i = 0u64
+    while i + 1u64 < n {
+        segs.push(polyline_xz[i * 2u64])
+        segs.push(polyline_xz[i * 2u64 + 1u64])
+        segs.push(polyline_xz[(i + 1u64) * 2u64])
+        segs.push(polyline_xz[(i + 1u64) * 2u64 + 1u64])
+        i += 1u64
+    }
+}
+
+/// Empty road mesh (degenerate polyline result).
+priv fn empty_road() -> RoadMesh {
+    RoadMesh {
+        positions: Vec.with_capacity<f32>(0u64),
+        normals: Vec.with_capacity<f32>(0u64),
+        uvs: Vec.with_capacity<f32>(0u64),
+        indices: Vec.with_capacity<u32>(0u64),
+        tris: 0u64,
+        verts: 0u64,
+        length_m: 0.0,
+        width_m: 0.0,
+        bounds: Bounds.empty(),
+    }
+}
+
+/// Uniform Catmull-Rom interpolation of one coordinate between p1 and p2.
+priv fn catmull1(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Position `(x, z, tx, tz)` at arc distance `d` along a flat polyline, with
+/// unit tangent along the segment containing `d`. Caller guarantees `d` is in
+/// `[0, length]`.
+priv fn polyline_at(polyline_xz: [f64], d: f64) -> (f64, f64, f64, f64) {
+    let n = polyline_xz.len() / 2u64
+    let remain = d
+    let i = 0u64
+    while i + 1u64 < n {
+        let ax = polyline_xz[i * 2u64]
+        let az = polyline_xz[i * 2u64 + 1u64]
+        let bx = polyline_xz[(i + 1u64) * 2u64]
+        let bz = polyline_xz[(i + 1u64) * 2u64 + 1u64]
+        let dx = bx - ax
+        let dz = bz - az
+        let len = std.f64.sqrt(dx * dx + dz * dz)
+        if len > 1.0e-9 {
+            if remain <= len || i + 2u64 >= n {
+                let t = clamp_f64(remain / len, 0.0, 1.0)
+                return (ax + dx * t, az + dz * t, dx / len, dz / len)
+            }
+            remain -= len
+        }
+        i += 1u64
+    }
+    let lx = polyline_xz[(n - 1u64) * 2u64]
+    let lz = polyline_xz[(n - 1u64) * 2u64 + 1u64]
+    (lx, lz, 0.0, 1.0)
+}
+
+/// Drapes a road ribbon along `polyline_xz` (flat `[x0, z0, x1, z1, ...]`) on
+/// `hf`. `width_m` is the carriageway width (clamped to >= 0.2 m); `opts`
+/// adds shoulders, step, crown, shoulder drop and UV tiling. Every vertex
+/// height is `height_at(hf, wx, wz)` plus `crown_m * (1 - (o/hw)^2)` on the
+/// carriageway and minus `shoulder_drop_m` on the outer shoulders, so with
+/// the default `crown_m = 0` road vertices sit exactly on the terrain (flush,
+/// no floating). Upward (CCW from +Y) triangle winding; normals from
+/// `normal_at`; `u` across `[0, 1]`, `v` along in `uv_tile_m` units.
+pub fn drape_road(
+    hf: Heightfield,
+    polyline_xz: [f64],
+    width_m: f64,
+    opts: RoadOpts,
+) -> RoadMesh {
+    let np = polyline_xz.len() / 2u64
+    if np < 2u64 { return empty_road() }
+    let step = if opts.step_m > 0.25 { opts.step_m } else { 0.25 }
+    // Optionally densify with a Catmull-Rom spline through the control points
+    // so sparse polylines become smooth curves (no folded cross-sections at
+    // sharp corners).
+    let dense = Vec.with_capacity<f64>(0u64)
+    if opts.smooth && np >= 3u64 {
+        let k = 0u64
+        while k + 1u64 < np {
+            let i0 = if k == 0u64 { 0u64 } else { k - 1u64 }
+            let i3 = if k + 2u64 < np { k + 2u64 } else { np - 1u64 }
+            let x0 = polyline_xz[i0 * 2u64]
+            let z0 = polyline_xz[i0 * 2u64 + 1u64]
+            let x1 = polyline_xz[k * 2u64]
+            let z1 = polyline_xz[k * 2u64 + 1u64]
+            let x2 = polyline_xz[(k + 1u64) * 2u64]
+            let z2 = polyline_xz[(k + 1u64) * 2u64 + 1u64]
+            let x3 = polyline_xz[i3 * 2u64]
+            let z3 = polyline_xz[i3 * 2u64 + 1u64]
+            let sdx = x2 - x1
+            let sdz = z2 - z1
+            let seg = std.f64.sqrt(sdx * sdx + sdz * sdz)
+            let m0 = if seg <= 1.0e-9 { 1.0 } else { std.f64.ceil(seg / (step * 0.5)) }
+            let m = if m0 < 1.0 { 1u64 } else { m0.to_u64() }
+            let j = 0u64
+            while j < m {
+                let t = j.to_f64() / m.to_f64()
+                dense.push(catmull1(x0, x1, x2, x3, t))
+                dense.push(catmull1(z0, z1, z2, z3, t))
+                j += 1u64
+            }
+            k += 1u64
+        }
+        dense.push(polyline_xz[(np - 1u64) * 2u64])
+        dense.push(polyline_xz[(np - 1u64) * 2u64 + 1u64])
+    } else {
+        let k = 0u64
+        while k < np {
+            dense.push(polyline_xz[k * 2u64])
+            dense.push(polyline_xz[k * 2u64 + 1u64])
+            k += 1u64
+        }
+    }
+    let dn = dense.len() / 2u64
+    // Total arc length of the dense polyline (skips zero-length segments).
+    let total = 0.0
+    let k = 0u64
+    while k + 1u64 < dn {
+        let dx = dense[(k + 1u64) * 2u64] - dense[k * 2u64]
+        let dz = dense[(k + 1u64) * 2u64 + 1u64] - dense[k * 2u64 + 1u64]
+        total += std.f64.sqrt(dx * dx + dz * dz)
+        k += 1u64
+    }
+    if total <= 1.0e-6 { return empty_road() }
+
+    let hw = if width_m > 0.2 { width_m * 0.5 } else { 0.1 }
+    let sh = if opts.shoulder_m > 0.0 { opts.shoulder_m } else { 0.0 }
+    let half_total = hw + sh
+    let n_seg = std.f64.ceil(total / step).to_u64()
+    let n_samples = if n_seg < 1u64 { 2u64 } else { n_seg + 1u64 }
+    let uv_tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
+    // Evenly spaced centerline samples + smoothed central-difference tangents.
+    let s_xs = Vec.with_capacity<f64>(n_samples)
+    let s_zs = Vec.with_capacity<f64>(n_samples)
+    let si0 = 0u64
+    while si0 < n_samples {
+        let d0 = total * si0.to_f64() / (n_samples - 1u64).to_f64()
+        let (px0, pz0, _tx0, _tz0) = polyline_at(dense.view_of(), d0)
+        s_xs.push(px0)
+        s_zs.push(pz0)
+        si0 += 1u64
+    }
+    let positions = Vec.with_capacity<f32>(n_samples * 5u64 * 3u64)
+    let normals = Vec.with_capacity<f32>(n_samples * 5u64 * 3u64)
+    let uvs = Vec.with_capacity<f32>(n_samples * 5u64 * 2u64)
+    let indices = Vec.with_capacity<u32>((n_samples - 1u64) * 8u64 * 3u64)
+    let mut_b = Bounds.empty()
+    let offsets: [f64; 5] = [-half_total, -hw, 0.0, hw, half_total]
+
+    let si = 0u64
+    while si < n_samples {
+        let d = total * si.to_f64() / (n_samples - 1u64).to_f64()
+        let cx = s_xs[si]
+        let cz = s_zs[si]
+        let ip = if si == 0u64 { 0u64 } else { si - 1u64 }
+        let inx = if si + 1u64 >= n_samples { n_samples - 1u64 } else { si + 1u64 }
+        let tdx = s_xs[inx] - s_xs[ip]
+        let tdz = s_zs[inx] - s_zs[ip]
+        let tl = std.f64.sqrt(tdx * tdx + tdz * tdz)
+        let tx = if tl > 1.0e-9 { tdx / tl } else { 0.0 }
+        let tz = if tl > 1.0e-9 { tdz / tl } else { 1.0 }
+        // side vector = right of travel direction (heading +z => +x).
+        let sx = tz
+        let sz = -tx
+        let ci = 0u64
+        while ci < 5u64 {
+            let o = offsets[ci]
+            let wx = cx + sx * o
+            let wz = cz + sz * o
+            let base_h = height_at(hf, wx, wz)
+            let lift = if ci == 0u64 || ci == 4u64 {
+                opts.lift_m - opts.shoulder_drop_m
+            } else {
+                let q = o / hw
+                opts.lift_m + opts.crown_m * (1.0 - q * q)
+            }
+            let wy = base_h + lift
+            let n = normal_at(hf, wx, wz)
+            positions.push(wx.to_f32())
+            positions.push(wy.to_f32())
+            positions.push(wz.to_f32())
+            normals.push(n[0].to_f32())
+            normals.push(n[1].to_f32())
+            normals.push(n[2].to_f32())
+            uvs.push(((o + half_total) / (2.0 * half_total)).to_f32())
+            uvs.push((d / uv_tile).to_f32())
+            if wx < mut_b.min_x { mut_b.min_x = wx }
+            if wx > mut_b.max_x { mut_b.max_x = wx }
+            if wz < mut_b.min_z { mut_b.min_z = wz }
+            if wz > mut_b.max_z { mut_b.max_z = wz }
+            if wy < mut_b.min_y { mut_b.min_y = wy }
+            if wy > mut_b.max_y { mut_b.max_y = wy }
+            ci += 1u64
+        }
+        si += 1u64
+    }
+
+    let row = 0u64
+    while row + 1u64 < n_samples {
+        let a_row = row * 5u64
+        let b_row = (row + 1u64) * 5u64
+        let c = 0u64
+        while c < 4u64 {
+            let a0 = a_row + c
+            let a1 = a0 + 1u64
+            let b0 = b_row + c
+            let b1 = b0 + 1u64
+            indices.push(a0.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(a1.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(b1.to_u32())
+            indices.push(a1.to_u32())
+            c += 1u64
+        }
+        row += 1u64
+    }
+
+    let tris = (n_samples - 1u64) * 8u64
+    RoadMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: tris,
+        verts: n_samples * 5u64,
+        length_m: total,
+        width_m: 2.0 * half_total,
+        bounds: mut_b,
+    }
+}
+
+/// `u` interval `[u0, u1]` of the carriageway inside the 5-column road UV
+/// (`u` 0..1 spans outer shoulder left to outer shoulder right).
+pub fn road_carriageway_u(width_m: f64, shoulder_m: f64) -> [f32; 2] {
+    let hw = if width_m > 0.2 { width_m * 0.5 } else { 0.1 }
+    let sh = if shoulder_m > 0.0 { shoulder_m } else { 0.0 }
+    let half = hw + sh
+    [((sh) / (2.0 * half)).to_f32(), ((sh + 2.0 * hw) / (2.0 * half)).to_f32()]
+}
+
+/// `u` coordinate of the road centre line (always 0.5).
+pub fn road_center_u() -> f32 { 0.5 }
+
+/// Along-road dashed lane-stripe mask: 1 on dash, 0 in gap, period
+/// `dash_m + gap_m` in metres (`dist_along_m` from the road start).
+pub fn road_stripe_mask(dist_along_m: f64, dash_m: f64, gap_m: f64) -> f64 {
+    let d = std.f64.max(dash_m, 0.0)
+    let g = std.f64.max(gap_m, 0.0)
+    let period = d + g
+    if period <= 0.0 || d <= 0.0 { return 0.0 }
+    let m = std.f64.rem_euclid(dist_along_m, period)
+    if m < d { 1.0 } else { 0.0 }
+}
+
+/// Helper to map an across-road `u` and distance along the road (metres) to
+/// the `(u, v)` pair used by road UVs (`v = dist / opts.uv_tile_m`).
+pub fn road_marking_uv(opts: RoadOpts, across_u: f64, dist_along_m: f64) -> [f32; 2] {
+    let tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
+    [across_u.to_f32(), (dist_along_m / tile).to_f32()]
+}

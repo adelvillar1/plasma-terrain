@@ -1,0 +1,446 @@
+/// Chunked LOD polar ring meshes for `terrain`: five default rings around a
+/// centre (micro 0.5–16 m, detail 16–60 m, near 60–400 m, mid 400–900 m, far
+/// 900–2500 m) with world-anchored polar UVs, smooth heightfield normals,
+/// centre-cap fan (no polar pinch), and inward-facing skirt aprons at every
+/// ring boundary so adjacent LOD rings overlap instead of cracking.
+///
+/// Winding: front faces are counter-clockwise seen from above (+Y) so the
+/// meshes render with gpu3d's default `cull_back = true`. Skirts are vertical
+/// aprons hanging `skirt_m` below the boundary row, wound to face the ring
+/// centre (where the observer sits).
+namespace terrain
+
+// ---------------------------------------------------------------- bounds
+
+/// Axis-aligned world-space bounds.
+@derive(Copy, Eq)
+pub struct Bounds {
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+/// Empty/inverted bounds (min = +MAX, max = -MAX) for unioning.
+pub fn Bounds.empty() -> Bounds {
+    let big = 1.0e300
+    Bounds {
+        min_x: big, min_y: big, min_z: big,
+        max_x: -big, max_y: -big, max_z: -big,
+    }
+}
+
+/// Extent along each axis as `(dx, dy, dz)`.
+pub fn Bounds.size(b: Bounds) -> [f64; 3] {
+    [b.max_x - b.min_x, b.max_y - b.min_y, b.max_z - b.min_z]
+}
+
+// ---------------------------------------------------------------- ring spec
+
+/// One polar LOD ring / chunk. `radial_exp` shapes the radial distribution
+/// (`r = r0 + (r1 - r0) * v^radial_exp`; 2 clusters rows/texels near the
+/// centre, 1 is linear). `skirt_m` is the skirt apron drop below each
+/// boundary row; `tex_w`/`tex_h` are the baked material texture dimensions.
+@derive(Copy, Eq)
+pub struct RingSpec {
+    pub ring_id: u64
+    pub r0: f64
+    pub r1: f64
+    pub radial_exp: f64
+    pub segments: u64
+    pub rows: u64
+    pub skirt_m: f64
+    pub tex_w: u64
+    pub tex_h: u64
+}
+
+/// Default five-ring LOD ladder around the observer: micro 0.5–16 m (1024x512
+/// texture for near-field ground detail), detail 16–60 m, near 60–400 m, mid
+/// 400–900 m, far 900–2500 m. Totals: 38,656 base grid tris + centre-cap (160)
+/// + skirt aprons (2,880, outer + inner rings) = 41,696 tris; baked textures
+/// 4.375 MiB per map, 8.75 MiB albedo + normal raw (11.67 MiB with mips),
+/// 13.125 MiB raw with the separate roughness map.
+pub fn ring_specs_default() -> Vec<RingSpec> {
+    let v = Vec.with_capacity<RingSpec>(5u64)
+    v.push(RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 512u64 })
+    v.push(RingSpec { ring_id: 1u64, r0: 16.0, r1: 60.0, radial_exp: 1.4, segments: 192u64, rows: 18u64, skirt_m: 8.0, tex_w: 1024u64, tex_h: 256u64 })
+    v.push(RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 256u64 })
+    v.push(RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 160u64, rows: 20u64, skirt_m: 22.0, tex_w: 512u64, tex_h: 128u64 })
+    v.push(RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 112u64, rows: 8u64, skirt_m: 36.0, tex_w: 512u64, tex_h: 64u64 })
+    v
+}
+
+/// Radial distance (metres) at radial parameter `v` in `[0, 1]` for `spec`.
+pub fn ring_radius(spec: RingSpec, v: f64) -> f64 {
+    let t = if v < 0.0 { 0.0 } else { if v > 1.0 { 1.0 } else { v } }
+    let pw = if spec.radial_exp == 1.0 {
+        t
+    } else if spec.radial_exp == 2.0 {
+        t * t
+    } else {
+        std.f64.pow(t, spec.radial_exp)
+    }
+    spec.r0 + (spec.r1 - spec.r0) * pw
+}
+
+/// World `(x, z)` for polar UV `(u, v)` around `(center_x, center_z)`:
+/// `x = cx + sin(2*pi*u) * r(v)`, `z = cz - cos(2*pi*u) * r(v)`.
+/// This is the same mapping the mesh builder and `bake_chunk_material` use.
+pub fn ring_world_xz(spec: RingSpec, center_x: f64, center_z: f64, u: f64, v: f64) -> (f64, f64) {
+    let th = u * 2.0 * std.f64.PI
+    let r = ring_radius(spec, v)
+    (center_x + std.f64.sin(th) * r, center_z - std.f64.cos(th) * r)
+}
+
+// ---------------------------------------------------------------- chunk mesh
+
+/// One built chunk mesh: interleaved xyz positions/normals, uv pairs, u32
+/// triangle indices, world bounds and ring metadata used by material baking.
+pub struct ChunkMesh {
+    /// Ring id from the `RingSpec` (0 micro, 1 detail, 2 near, 3 mid, 4 far by
+    /// default).
+    pub ring_id: u64
+    /// Vertex positions (x, y, z) in world metres, f32, length `verts * 3`.
+    pub positions: Vec<f32>
+    /// Vertex normals (x, y, z), unit length, length `verts * 3`.
+    pub normals: Vec<f32>
+    /// Texture coordinates (u, v), polar world-anchored, length `verts * 2`.
+    pub uvs: Vec<f32>
+    /// Triangle indices, length `tris * 3`.
+    pub indices: Vec<u32>
+    /// World-space bounds of all vertices (including skirts).
+    pub bounds: Bounds
+    /// Number of triangles.
+    pub tris: u64
+    /// Number of vertices.
+    pub verts: u64
+    /// Ring centre X (world).
+    pub center_x: f64
+    /// Ring centre Z (world).
+    pub center_z: f64
+    /// Inner radius of the ring (metres).
+    pub r0: f64
+    /// Outer radius of the ring (metres).
+    pub r1: f64
+    /// Radial distribution exponent (`ring_radius`).
+    pub radial_exp: f64
+    /// Angular segments.
+    pub segments: u64
+    /// Radial rows.
+    pub rows: u64
+    /// Skirt apron depth in metres.
+    pub skirt_m: f64
+    /// Baked material texture width for this chunk (from the `RingSpec`).
+    pub tex_w: u64
+    /// Baked material texture height for this chunk (from the `RingSpec`).
+    pub tex_h: u64
+    /// True when the ring carries a centre-cap triangle fan (`ring_id == 0`
+    /// by default) closing the inner radius to the ring centre.
+    pub center_cap: bool
+    /// Vertex index of the centre-cap vertex (`u64::MAX` when `!center_cap`).
+    pub cap_vertex: u64
+    /// First vertex index of the inner skirt row, or `u64::MAX` when the ring
+    /// has a centre cap instead of an inner skirt.
+    pub inner_skirt_first: u64,
+    /// First vertex index of the outer skirt row.
+    pub outer_skirt_first: u64,
+}
+
+/// Builds the polar ring mesh for `spec` around `(center_x, center_z)` from
+/// `hf`. Vertex heights and normals come from `height_at` / `normal_at`; UVs
+/// are `(u = angle / 2pi, v = radial param)`. A row of skirt vertices dropped
+/// `spec.skirt_m` below each boundary row (inward normals, same UV) seals LOD
+/// seams; ring 0 (`ring_id == 0`) gets a centre-cap fan instead of an inner
+/// skirt so there is no polar pinch or central hole.
+pub fn chunk_mesh_ring(
+    hf: Heightfield,
+    spec: RingSpec,
+    center_x: f64,
+    center_z: f64,
+) -> ChunkMesh {
+    let segs = if spec.segments < 3u64 { 3u64 } else { spec.segments }
+    let rows = if spec.rows < 1u64 { 1u64 } else { spec.rows }
+    let stride = segs + 1u64
+    let has_cap = spec.ring_id == 0u64
+    let main_rows = rows + 1u64
+    let main_verts = main_rows * stride
+    let inner_skirt_count = if has_cap { 0u64 } else { stride }
+    let outer_skirt_first = main_verts + inner_skirt_count
+    let cap_vertex = if has_cap { outer_skirt_first + stride } else { 18446744073709551615u64 }
+    let total_verts = outer_skirt_first + stride + (if has_cap { 1u64 } else { 0u64 })
+    let base_tris = segs * rows * 2u64
+    let skirt_tris = segs * 2u64 * (if has_cap { 1u64 } else { 2u64 })
+    let cap_tris = if has_cap { segs } else { 0u64 }
+    let total_tris = base_tris + skirt_tris + cap_tris
+    let positions = Vec.with_capacity<f32>(total_verts * 3u64)
+    let normals = Vec.with_capacity<f32>(total_verts * 3u64)
+    let uvs = Vec.with_capacity<f32>(total_verts * 2u64)
+    let indices = Vec.with_capacity<u32>(total_tris * 3u64)
+    let mut_b = Bounds.empty()
+
+    // Main grid rows.
+    let iy = 0u64
+    while iy < main_rows {
+        let vv = iy.to_f64() / rows.to_f64()
+        let r = ring_radius(spec, vv)
+        let ix = 0u64
+        while ix < stride {
+            let uu = ix.to_f64() / segs.to_f64()
+            let th = uu * 2.0 * std.f64.PI
+            let x = center_x + std.f64.sin(th) * r
+            let z = center_z - std.f64.cos(th) * r
+            push_vertex(mut positions, mut normals, mut uvs, mut mut_b, hf, x, z, uu, vv)
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+
+    // Inner skirt apron (rings without a centre cap).
+    if !has_cap {
+        let ix = 0u64
+        while ix < stride {
+            let uu = ix.to_f64() / segs.to_f64()
+            let th = uu * 2.0 * std.f64.PI
+            let r = ring_radius(spec, 0.0)
+            let x = center_x + std.f64.sin(th) * r
+            let z = center_z - std.f64.cos(th) * r
+            let y = height_at(hf, x, z) - spec.skirt_m
+            push_raw(mut positions, mut normals, mut uvs, mut mut_b, x, y, z, -std.f64.sin(th), 0.0, std.f64.cos(th), uu, 0.0)
+            ix += 1u64
+        }
+    }
+
+    // Outer skirt apron.
+    {
+        let ix = 0u64
+        while ix < stride {
+            let uu = ix.to_f64() / segs.to_f64()
+            let th = uu * 2.0 * std.f64.PI
+            let r = ring_radius(spec, 1.0)
+            let x = center_x + std.f64.sin(th) * r
+            let z = center_z - std.f64.cos(th) * r
+            let y = height_at(hf, x, z) - spec.skirt_m
+            push_raw(mut positions, mut normals, mut uvs, mut mut_b, x, y, z, -std.f64.sin(th), 0.0, std.f64.cos(th), uu, 1.0)
+            ix += 1u64
+        }
+    }
+
+    // Centre-cap vertex.
+    if has_cap {
+        let y = height_at(hf, center_x, center_z)
+        let n = normal_at(hf, center_x, center_z)
+        positions.push(center_x.to_f32())
+        positions.push(y.to_f32())
+        positions.push(center_z.to_f32())
+        normals.push(n[0].to_f32())
+        normals.push(n[1].to_f32())
+        normals.push(n[2].to_f32())
+        uvs.push(0.0)
+        uvs.push(0.0)
+        if center_x < mut_b.min_x { mut_b.min_x = center_x }
+        if center_x > mut_b.max_x { mut_b.max_x = center_x }
+        if center_z < mut_b.min_z { mut_b.min_z = center_z }
+        if center_z > mut_b.max_z { mut_b.max_z = center_z }
+        if y < mut_b.min_y { mut_b.min_y = y }
+        if y > mut_b.max_y { mut_b.max_y = y }
+    }
+
+    // Main grid triangles (CCW from above).
+    let y = 0u64
+    while y < rows {
+        let x = 0u64
+        while x < segs {
+            let a = y * stride + x
+            let b = a + 1u64
+            let c = a + stride
+            let d = c + 1u64
+            push_tri(mut indices, a, b, c)
+            push_tri(mut indices, b, d, c)
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Inner skirt triangles (face ring centre).
+    if !has_cap {
+        let skirt_first = main_verts
+        let x = 0u64
+        while x < segs {
+            let p0 = x
+            let p1 = x + 1u64
+            let s0 = skirt_first + x
+            let s1 = skirt_first + x + 1u64
+            push_tri(mut indices, p0, s0, p1)
+            push_tri(mut indices, p1, s0, s1)
+            x += 1u64
+        }
+    }
+
+    // Outer skirt triangles (face ring centre).
+    {
+        let last_row = rows * stride
+        let x = 0u64
+        while x < segs {
+            let p0 = last_row + x
+            let p1 = last_row + x + 1u64
+            let s0 = outer_skirt_first + x
+            let s1 = outer_skirt_first + x + 1u64
+            push_tri(mut indices, p0, s0, p1)
+            push_tri(mut indices, p1, s0, s1)
+            x += 1u64
+        }
+    }
+
+    // Centre-cap fan (CCW from above): (centre, P1, P0).
+    if has_cap {
+        let x = 0u64
+        while x < segs {
+            let p0 = x
+            let p1 = x + 1u64
+            push_tri(mut indices, cap_vertex, p1, p0)
+            x += 1u64
+        }
+    }
+
+    ChunkMesh {
+        ring_id: spec.ring_id,
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        bounds: mut_b,
+        tris: total_tris,
+        verts: total_verts,
+        center_x: center_x,
+        center_z: center_z,
+        r0: spec.r0,
+        r1: spec.r1,
+        radial_exp: spec.radial_exp,
+        segments: segs,
+        rows: rows,
+        skirt_m: spec.skirt_m,
+        tex_w: spec.tex_w,
+        tex_h: spec.tex_h,
+        center_cap: has_cap,
+        cap_vertex: cap_vertex,
+        inner_skirt_first: if has_cap { 18446744073709551615u64 } else { main_verts },
+        outer_skirt_first: outer_skirt_first,
+    }
+}
+
+priv fn push_vertex(
+    mut positions: Vec<f32>,
+    mut normals: Vec<f32>,
+    mut uvs: Vec<f32>,
+    mut b: Bounds,
+    hf: Heightfield,
+    x: f64,
+    z: f64,
+    u: f64,
+    v: f64,
+) {
+    let y = height_at(hf, x, z)
+    let n = normal_at(hf, x, z)
+    push_raw(mut positions, mut normals, mut uvs, mut b, x, y, z, n[0], n[1], n[2], u, v)
+}
+
+priv fn push_raw(
+    mut positions: Vec<f32>,
+    mut normals: Vec<f32>,
+    mut uvs: Vec<f32>,
+    mut b: Bounds,
+    x: f64,
+    y: f64,
+    z: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    u: f64,
+    v: f64,
+) {
+    positions.push(x.to_f32())
+    positions.push(y.to_f32())
+    positions.push(z.to_f32())
+    normals.push(nx.to_f32())
+    normals.push(ny.to_f32())
+    normals.push(nz.to_f32())
+    uvs.push(u.to_f32())
+    uvs.push(v.to_f32())
+    if x < b.min_x { b.min_x = x }
+    if x > b.max_x { b.max_x = x }
+    if z < b.min_z { b.min_z = z }
+    if z > b.max_z { b.max_z = z }
+    if y < b.min_y { b.min_y = y }
+    if y > b.max_y { b.max_y = y }
+}
+
+priv fn push_tri(mut indices: Vec<u32>, a: u64, b: u64, c: u64) {
+    indices.push(a.to_u32())
+    indices.push(b.to_u32())
+    indices.push(c.to_u32())
+}
+
+/// Builds the default ring ladder around `(center_x, center_z)` (one
+/// `ChunkMesh` per `ring_specs_default()` entry, in order detail/near/mid/far).
+pub fn chunk_meshes(hf: Heightfield, center_x: f64, center_z: f64) -> Vec<ChunkMesh> {
+    let specs = ring_specs_default()
+    let out = Vec.with_capacity<ChunkMesh>(specs.len())
+    for i in 0..specs.len() {
+        out.push(chunk_mesh_ring(hf, specs[i], center_x, center_z))
+    }
+    out
+}
+
+/// Sum of triangles over `chunks`.
+pub fn chunks_tris(chunks: Vec<ChunkMesh>) -> u64 {
+    let t = 0u64
+    for i in 0..chunks.len() {
+        t += chunks[i].tris
+    }
+    t
+}
+
+/// Sum of vertices over `chunks`.
+pub fn chunks_verts(chunks: Vec<ChunkMesh>) -> u64 {
+    let v = 0u64
+    for i in 0..chunks.len() {
+        v += chunks[i].verts
+    }
+    v
+}
+
+// ---------------------------------------------------------------- texture budget
+
+/// Raw/mip texture memory estimate for a ring ladder (RGBA8 maps).
+/// `albedo_bytes + normal_bytes` is what gpu3d v0.12 needs for material v2
+/// (roughness is packed into the normal map alpha byte); `roughness_extra_bytes`
+/// is the separate roughness map when a consumer uploads it too.
+@derive(Copy, Eq)
+pub struct TexBudget {
+    pub albedo_bytes: u64
+    pub normal_bytes: u64
+    pub roughness_extra_bytes: u64
+    pub raw_all_bytes: u64
+    pub upload_bytes: u64
+    pub upload_mip_bytes: u64
+}
+
+/// Texture memory budget for `specs` (raw RGBA8 sizes; mips add 1/3).
+pub fn lod_texture_budget(specs: Vec<RingSpec>) -> TexBudget {
+    let px = 0u64
+    for i in 0..specs.len() {
+        px += specs[i].tex_w * specs[i].tex_h
+    }
+    let one_map = px * 4u64
+    let upload = one_map * 2u64
+    TexBudget {
+        albedo_bytes: one_map,
+        normal_bytes: one_map,
+        roughness_extra_bytes: one_map,
+        raw_all_bytes: one_map * 3u64,
+        upload_bytes: upload,
+        upload_mip_bytes: upload + upload / 3u64,
+    }
+}

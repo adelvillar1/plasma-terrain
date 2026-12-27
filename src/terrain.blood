@@ -1,0 +1,561 @@
+/// terrain — procedural terrain library (L1 pure; deps geom, png).
+///
+/// Heightfield: seeded multi-octave fBm + ridged multifractal + domain warp +
+/// terrace filter + grid thermal erosion, stored as an f32 height grid with
+/// bilinear `height_at`, `gradient_at`, `normal_at`, `slope_at` and
+/// `slope_deg_at` queries. Also `heightfield_from_dem` for app-supplied
+/// elevation arrays.
+///
+/// Meshes, per-chunk baked splat materials, road draping and placement helpers
+/// live in sibling files under the same `terrain` namespace. Pure and total:
+/// no services, no failures, no I/O.
+namespace terrain
+
+// ---------------------------------------------------------------- hashing / noise
+
+/// SplitMix-style 64-bit integer hash of three inputs.
+pub fn hash_u64(a: u64, b: u64, c: u64) -> u64 {
+    let x = a.wrapping_mul(0x9E3779B97F4A7C15u64)
+        ^ b.wrapping_mul(0xC2B2AE3D27D4EB4Fu64)
+        ^ c.wrapping_mul(0x165667B19E3779F9u64)
+    let x1 = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let x2 = (x1 ^ (x1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    x2 ^ (x2 >> 31u64)
+}
+
+/// Derives an independent stream seed from `seed` and stream id `stream`.
+pub fn seed_stream(seed: u64, stream: u64) -> u64 {
+    hash_u64(seed, stream, 0x243F6A8885A308D3u64)
+}
+
+/// Lattice hash at integer cell `(ix, iz)` mapped to `[0, 1)`.
+pub fn hash2i(ix: i64, iz: i64, seed: u64) -> f64 {
+    let a = std.i64.cast_unsigned(ix)
+    let b = std.i64.cast_unsigned(iz)
+    let h = a.wrapping_mul(0x9E3779B97F4A7C15u64)
+        ^ b.wrapping_mul(0xC2B2AE3D27D4EB4Fu64)
+        ^ seed.wrapping_mul(0x165667B19E3779F9u64)
+    let h1 = (h ^ (h >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let h2 = (h1 ^ (h1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    let h3 = h2 ^ (h2 >> 31u64)
+    (h3 >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// 2D value noise in `[0, 1)` with quintic fade (C2 continuous, deterministic).
+pub fn noise2(seed: u64, x: f64, z: f64) -> f64 {
+    let fx = std.f64.floor(x)
+    let fz = std.f64.floor(z)
+    let ix = fx.to_i64()
+    let iz = fz.to_i64()
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0)
+    let uz = tz * tz * tz * (tz * (tz * 6.0 - 15.0) + 10.0)
+    let a = hash2i(ix, iz, seed)
+    let b = hash2i(ix + 1i64, iz, seed)
+    let c = hash2i(ix, iz + 1i64, seed)
+    let d = hash2i(ix + 1i64, iz + 1i64, seed)
+    let ab = a + (b - a) * ux
+    let cd = c + (d - c) * ux
+    ab + (cd - ab) * uz
+}
+
+/// Multi-octave fBm (lacunarity 2.03, gain 0.5) normalized to roughly `[0, 1]`.
+/// `octaves` clamps to `1..=12`.
+pub fn fbm2(seed: u64, x: f64, z: f64, octaves: u64) -> f64 {
+    let oct = if octaves < 1u64 { 1u64 } else { if octaves > 12u64 { 12u64 } else { octaves } }
+    let sum = 0.0
+    let amp = 1.0
+    let norm = 0.0
+    let fx = x
+    let fz = z
+    let i = 0u64
+    while i < oct {
+        sum += noise2(seed_stream(seed, i), fx, fz) * amp
+        norm += amp
+        fx *= 2.03
+        fz *= 2.03
+        amp *= 0.5
+        i += 1u64
+    }
+    sum / norm
+}
+
+/// Ridged multifractal in `[0, 1]`: octaves of `(1 - |2n - 1|)^2` weighted by
+/// the previous octave's ridge strength, producing sharp ridge crests.
+pub fn ridged2(seed: u64, x: f64, z: f64, octaves: u64) -> f64 {
+    let oct = if octaves < 1u64 { 1u64 } else { if octaves > 12u64 { 12u64 } else { octaves } }
+    let sum = 0.0
+    let amp = 1.0
+    let norm = 0.0
+    let weight = 1.0
+    let fx = x
+    let fz = z
+    let i = 0u64
+    while i < oct {
+        let n = noise2(seed_stream(seed, i + 100u64), fx, fz)
+        let rr = 1.0 - std.f64.abs(2.0 * n - 1.0)
+        let r2 = rr * rr
+        sum += r2 * weight * amp
+        norm += weight * amp
+        let w = rr * 1.7
+        weight = if w < 0.2 { 0.2 } else { if w > 1.0 { 1.0 } else { w } }
+        fx *= 2.07
+        fz *= 2.07
+        amp *= 0.5
+        i += 1u64
+    }
+    if norm <= 0.0 { 0.0 } else { sum / norm }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if !(x >= 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+/// Clamps `x` into `[lo, hi]`; NaN maps to `lo`.
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { lo } else if x > hi { hi } else { x }
+}
+
+/// Hermite smoothstep between `edge0` and `edge1`; zero-width edges return
+/// the step at `edge0`; NaN maps to 0.
+pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge1 == edge0 {
+        if x >= edge1 { 1.0 } else { 0.0 }
+    } else {
+        let t = clamp01((x - edge0) / (edge1 - edge0))
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+// ---------------------------------------------------------------- height params
+
+/// Parameters for the procedural height generator. All fields are public so
+/// callers can tweak individual terms; `HeightParams.default()` is the tuned
+/// preset used by fixtures and the render sheet.
+@derive(Copy)
+pub struct HeightParams {
+    /// Generator seed; different seeds select different landforms.
+    pub seed: u64
+    /// Base landform frequency in cycles per metre (0.0007 => ~1.4 km waves).
+    pub base_freq: f64
+    /// fBm/ridged octave count (clamped to `1..=12` when sampled).
+    pub octaves: u64
+    /// Peak-to-trough landform amplitude in metres.
+    pub amplitude_m: f64
+    /// Ridged multifractal weight in `[0, 1]` (0 = rolling fBm only).
+    pub ridge_mix: f64
+    /// Number of vertical terrace steps across the relief (`0` = off).
+    pub terrace_steps: u64
+    /// Terrace blend weight in `[0, 1]`.
+    pub terrace_mix: f64
+    /// Thermal-erosion passes over the height grid (`0` = off).
+    pub erosion_passes: u64
+    /// Talus slope (tan of angle of repose) for thermal erosion.
+    pub talus_slope: f64
+    /// Low-frequency domain warp displacement in metres.
+    pub warp_m: f64
+    /// Fine rolling-hill amplitude in metres (adds smaller hills, no ridges).
+    pub detail_m: f64
+}
+
+/// Tuned default height preset: rolling hills, ridged crests, soft terraces and
+/// three thermal-erosion passes at a ~29 degree talus.
+pub fn HeightParams.default() -> HeightParams {
+    HeightParams {
+        seed: 7u64,
+        base_freq: 0.00080,
+        octaves: 5u64,
+        amplitude_m: 168.0,
+        ridge_mix: 0.62,
+        terrace_steps: 14u64,
+        terrace_mix: 0.22,
+        erosion_passes: 3u64,
+        talus_slope: 0.56,
+        warp_m: 200.0,
+        detail_m: 16.0,
+    }
+}
+
+/// Continuous analytic height at world `(x, z)` in metres (no grid, no
+/// erosion grid pass; grid-eroded result is what `heightfield_new` stores).
+/// Deterministic in `params`; never fails.
+pub fn height_raw(params: HeightParams, x: f64, z: f64) -> f64 {
+    let f = params.base_freq
+    let s = params.seed
+    let wx = x + (fbm2(seed_stream(s, 11u64), x * f * 0.63, z * f * 0.63, 3u64) - 0.5) * params.warp_m
+    let wz = z + (fbm2(seed_stream(s, 12u64), x * f * 0.63 + 5.2, z * f * 0.63 - 3.1, 3u64) - 0.5) * params.warp_m
+    let big = fbm2(seed_stream(s, 1u64), wx * f, wz * f, params.octaves)
+    let rid = ridged2(seed_stream(s, 2u64), wx * f * 1.7 + 3.0, wz * f * 1.7 - 7.0, params.octaves)
+    let hills = fbm2(seed_stream(s, 3u64), x * f * 7.5, z * f * 7.5, 3u64)
+    let rw = clamp01(params.ridge_mix)
+    let base = (big - 0.5) * 2.0
+    let ridge_term = (rid - 0.34) * 2.0 * rw * 1.15
+    let mut_h = (base * (1.0 - 0.45 * rw) + ridge_term) * params.amplitude_m
+    let h0 = mut_h + (hills - 0.5) * params.detail_m
+    let h = h0
+    if params.terrace_steps > 0u64 && params.terrace_mix > 0.0 {
+        let span = params.amplitude_m * 2.4
+        let n01 = h / span + 0.5
+        let steps = params.terrace_steps.to_f64()
+        let q = n01 * steps
+        let k = std.f64.floor(q)
+        let fr = q - k
+        let fs = fr * fr * (3.0 - 2.0 * fr)
+        let ht = ((k + fs) / steps - 0.5) * span
+        h = h + (ht - h) * clamp01(params.terrace_mix)
+    }
+    h
+}
+
+// ---------------------------------------------------------------- heightfield
+
+/// A regular grid of f32 heights over `[origin - half, origin + half]` in X/Z.
+/// Row-major with Z as the outer index: `heights[iz * grid_n + ix]`.
+pub struct Heightfield {
+    /// Generator parameters (metadata; also seeds material/placement defaults).
+    pub params: HeightParams
+    /// World X of the grid centre.
+    pub origin_x: f64
+    /// World Z of the grid centre.
+    pub origin_z: f64
+    /// Half-size of the square grid in metres (grid spans 2x this).
+    pub half_extent_m: f64
+    /// Samples per side (`>= 2`).
+    pub grid_n: u64
+    /// Spacing between samples in metres.
+    pub cell_m: f64
+    /// f32 heights, length `grid_n * grid_n`, row-major (Z outer).
+    pub heights: Vec<f32>
+    /// Minimum stored height in metres.
+    pub min_h: f64
+    /// Maximum stored height in metres.
+    pub max_h: f64
+}
+
+/// Builds a heightfield from `params`: fills a `grid_n x grid_n` grid with
+/// `height_raw` and applies `params.erosion_passes` grid thermal-erosion passes
+/// (material transported downhill between 4-neighbours when the per-cell drop
+/// exceeds `talus_slope * cell_m`). `grid_n` clamps to `>= 2`; non-positive
+/// `half_extent_m` clamps to 1 m. Deterministic: same params + arguments give
+/// identical `heights` bytes.
+pub fn heightfield_new(
+    params: HeightParams,
+    origin_x: f64,
+    origin_z: f64,
+    half_extent_m: f64,
+    grid_n: u64,
+) -> Heightfield {
+    let n = if grid_n < 2u64 { 2u64 } else { grid_n }
+    let half = if half_extent_m > 0.0 { half_extent_m } else { 1.0 }
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let x0 = origin_x - half
+    let z0 = origin_z - half
+    let samples = n * n
+    let g = Vec.with_capacity<f64>(samples)
+    let iz = 0u64
+    while iz < n {
+        let z = z0 + iz.to_f64() * cell
+        let ix = 0u64
+        while ix < n {
+            let x = x0 + ix.to_f64() * cell
+            g.push(height_raw(params, x, z))
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    if params.erosion_passes > 0u64 {
+        thermal_erode(mut g, n, cell, params.erosion_passes, params.talus_slope)
+    }
+    let heights = Vec.with_capacity<f32>(samples)
+    let min_h = std.f64.INFINITY
+    let max_h = std.f64.NEG_INFINITY
+    let k = 0u64
+    while k < samples {
+        let v = g[k]
+        let vf = v.to_f32()
+        heights.push(vf)
+        let d = vf.to_f64()
+        if d < min_h { min_h = d }
+        if d > max_h { max_h = d }
+        k += 1u64
+    }
+    let mn = if min_h == std.f64.INFINITY { 0.0 } else { min_h }
+    let mx = if max_h == std.f64.NEG_INFINITY { 0.0 } else { max_h }
+    Heightfield {
+        params: params,
+        origin_x: origin_x,
+        origin_z: origin_z,
+        half_extent_m: half,
+        grid_n: n,
+        cell_m: cell,
+        heights: heights,
+        min_h: mn,
+        max_h: mx,
+    }
+}
+
+/// Jacobi-style thermal erosion on an `n x n` f64 grid: material moves from a
+/// cell to any 4-neighbour whose drop exceeds `talus_slope * cell_m`. The
+/// transported fraction is half the excess per lower neighbour (max 4), so
+/// steep faces relax toward the talus angle without oscillation.
+priv fn thermal_erode(mut g: Vec<f64>, n: u64, cell: f64, passes: u64, talus_slope: f64) {
+    let talus = if talus_slope > 0.0 { talus_slope } else { 0.55 }
+    let step = talus * cell
+    let samples = n * n
+    let delta = Vec.with_capacity<f64>(samples)
+    let z = 0u64
+    while z < samples {
+        delta.push(0.0)
+        z += 1u64
+    }
+    let p = 0u64
+    while p < passes {
+        let i = 0u64
+        while i < samples {
+            delta[i] = 0.0
+            i += 1u64
+        }
+        let iz = 0u64
+        while iz < n {
+            let ix = 0u64
+            while ix < n {
+                let idx = iz * n + ix
+                if ix + 1u64 < n {
+                    avalanche_pair(g.view_of(), mut delta, idx, idx + 1u64, step)
+                }
+                if iz + 1u64 < n {
+                    avalanche_pair(g.view_of(), mut delta, idx, idx + n, step)
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        let k = 0u64
+        while k < samples {
+            g[k] = g[k] + delta[k]
+            k += 1u64
+        }
+        p += 1u64
+    }
+}
+
+/// Moves material between `a` and `b` when their drop exceeds `step`.
+priv fn avalanche_pair(
+    g: [f64],
+    mut delta: Vec<f64>,
+    a: u64,
+    b: u64,
+    step: f64,
+) {
+    let ha = g[a]
+    let hb = g[b]
+    let diff = ha - hb
+    if diff > step {
+        let excess = (diff - step) * 0.5
+        delta[a] = delta[a] - excess
+        delta[b] = delta[b] + excess
+    } else if -diff > step {
+        let excess = (-diff - step) * 0.5
+        delta[b] = delta[b] - excess
+        delta[a] = delta[a] + excess
+    }
+}
+
+/// Builds a `Heightfield` from a caller-supplied height array (`grid_n * grid_n`
+/// row-major f32 heights, Z outer index). Returns `.None` when `grid_n < 2`,
+/// `heights.len() != grid_n * grid_n`, or `half_extent_m <= 0`. Stored params
+/// are the default preset with seed 0 (queries read only the grid). Intended
+/// for app fixtures / real DEM patches.
+pub fn heightfield_from_dem(
+    move heights: Vec<f32>,
+    origin_x: f64,
+    origin_z: f64,
+    half_extent_m: f64,
+    grid_n: u64,
+) -> Option<Heightfield> {
+    if grid_n < 2u64 || half_extent_m <= 0.0 || heights.len() != grid_n * grid_n {
+        return .None
+    }
+    let cell = (2.0 * half_extent_m) / (grid_n - 1u64).to_f64()
+    let min_h = std.f64.INFINITY
+    let max_h = std.f64.NEG_INFINITY
+    let k = 0u64
+    while k < heights.len() {
+        let d = heights[k].to_f64()
+        if std.f64.is_finite(d) {
+            if d < min_h { min_h = d }
+            if d > max_h { max_h = d }
+        }
+        k += 1u64
+    }
+    let mn = if min_h == std.f64.INFINITY { 0.0 } else { min_h }
+    let mx = if max_h == std.f64.NEG_INFINITY { 0.0 } else { max_h }
+    let def = HeightParams.default()
+    let hp = HeightParams { seed: 0u64, ..def }
+    .Some(Heightfield {
+        params: hp,
+        origin_x: origin_x,
+        origin_z: origin_z,
+        half_extent_m: half_extent_m,
+        grid_n: grid_n,
+        cell_m: cell,
+        heights: heights,
+        min_h: mn,
+        max_h: mx,
+    })
+}
+
+/// True when world `(x, z)` lies inside the heightfield's grid bounds.
+pub fn heightfield_contains(hf: Heightfield, x: f64, z: f64) -> bool {
+    x >= hf.origin_x - hf.half_extent_m && x <= hf.origin_x + hf.half_extent_m
+        && z >= hf.origin_z - hf.half_extent_m && z <= hf.origin_z + hf.half_extent_m
+}
+
+/// Bilinear height at world `(x, z)` in metres. Exact at grid vertices,
+/// continuous across cell edges, clamped to the border value outside the grid.
+/// NaN coordinates map to the minimum grid corner.
+pub fn height_at(hf: Heightfield, x: f64, z: f64) -> f64 {
+    let n = hf.grid_n
+    if n < 2u64 || hf.heights.len() != n * n {
+        return 0.0
+    }
+    let cell = hf.cell_m
+    let max_edge = (n - 1u64).to_f64()
+    let fx = clamp_f64((x - (hf.origin_x - hf.half_extent_m)) / cell, 0.0, max_edge)
+    let fz = clamp_f64((z - (hf.origin_z - hf.half_extent_m)) / cell, 0.0, max_edge)
+    let xf = std.f64.floor(fx)
+    let zf = std.f64.floor(fz)
+    let ix = if xf.to_i64() < 0i64 { 0u64 } else {
+        let u = xf.to_i64()
+        if u >= (n - 1u64).to_i64() { n - 2u64 } else { u.to_u64() }
+    }
+    let iz = if zf.to_i64() < 0i64 { 0u64 } else {
+        let u = zf.to_i64()
+        if u >= (n - 1u64).to_i64() { n - 2u64 } else { u.to_u64() }
+    }
+    let tx = if xf.to_i64() >= (n - 1u64).to_i64() { 1.0 } else { fx - xf }
+    let tz = if zf.to_i64() >= (n - 1u64).to_i64() { 1.0 } else { fz - zf }
+    let h00 = hf.heights[iz * n + ix].to_f64()
+    let h10 = hf.heights[iz * n + ix + 1u64].to_f64()
+    let h01 = hf.heights[(iz + 1u64) * n + ix].to_f64()
+    let h11 = hf.heights[(iz + 1u64) * n + ix + 1u64].to_f64()
+    let hx0 = h00 + (h10 - h00) * tx
+    let hx1 = h01 + (h11 - h01) * tx
+    hx0 + (hx1 - hx0) * tz
+}
+
+/// Clamped grid read used by the smooth (Catmull-Rom) height and gradient.
+priv fn grid_height(hf: Heightfield, ix: i64, iz: i64) -> f64 {
+    let n = hf.grid_n.to_i64()
+    let cx = if ix < 0i64 { 0i64 } else { if ix >= n { n - 1i64 } else { ix } }
+    let cz = if iz < 0i64 { 0i64 } else { if iz >= n { n - 1i64 } else { iz } }
+    hf.heights[(cz.to_u64() * hf.grid_n + cx.to_u64())].to_f64()
+}
+
+/// Catmull-Rom bicubic height value and analytic gradient at `(x, z)`:
+/// returns `(h, dh/dx, dh/dz)`. C1 continuous across grid cells, clamped at
+/// the grid border. This is the field `height_smooth`, `gradient_at`,
+/// `normal_at`, `slope_at` and the material baker use; `height_at` is the
+/// bilinear field used for vertex heights.
+priv fn bicubic_at(hf: Heightfield, x: f64, z: f64) -> (f64, f64, f64) {
+    let n = hf.grid_n
+    if n < 2u64 || hf.heights.len() != n * n || hf.cell_m <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let cell = hf.cell_m
+    let max_edge = (n - 1u64).to_f64()
+    let fx = clamp_f64((x - (hf.origin_x - hf.half_extent_m)) / cell, 0.0, max_edge)
+    let fz = clamp_f64((z - (hf.origin_z - hf.half_extent_m)) / cell, 0.0, max_edge)
+    let xf = std.f64.floor(fx)
+    let zf = std.f64.floor(fz)
+    let ix0 = if xf.to_i64() >= (n - 1u64).to_i64() { n - 2u64 } else { xf.to_u64() }
+    let iz0 = if zf.to_i64() >= (n - 1u64).to_i64() { n - 2u64 } else { zf.to_u64() }
+    let u = if xf.to_i64() >= (n - 1u64).to_i64() { 1.0 } else { fx - xf }
+    let v = if zf.to_i64() >= (n - 1u64).to_i64() { 1.0 } else { fz - zf }
+    let u2 = u * u
+    let u3 = u2 * u
+    let v2 = v * v
+    let v3 = v2 * v
+    let wx: [f64; 4] = [
+        -0.5 * u3 + u2 - 0.5 * u,
+        1.5 * u3 - 2.5 * u2 + 1.0,
+        -1.5 * u3 + 2.0 * u2 + 0.5 * u,
+        0.5 * u3 - 0.5 * u2,
+    ]
+    let dwx: [f64; 4] = [
+        -1.5 * u2 + 2.0 * u - 0.5,
+        4.5 * u2 - 5.0 * u,
+        -4.5 * u2 + 4.0 * u + 0.5,
+        1.5 * u2 - u,
+    ]
+    let wz: [f64; 4] = [
+        -0.5 * v3 + v2 - 0.5 * v,
+        1.5 * v3 - 2.5 * v2 + 1.0,
+        -1.5 * v3 + 2.0 * v2 + 0.5 * v,
+        0.5 * v3 - 0.5 * v2,
+    ]
+    let dwz: [f64; 4] = [
+        -1.5 * v2 + 2.0 * v - 0.5,
+        4.5 * v2 - 5.0 * v,
+        -4.5 * v2 + 4.0 * v + 0.5,
+        1.5 * v2 - v,
+    ]
+    let val = 0.0
+    let dx = 0.0
+    let dz = 0.0
+    let j = 0u64
+    while j < 4u64 {
+        let iz = iz0.to_i64() + j.to_i64() - 1i64
+        let i = 0u64
+        while i < 4u64 {
+            let ix = ix0.to_i64() + i.to_i64() - 1i64
+            let h = grid_height(hf, ix, iz)
+            let wxi = wx[i]
+            val += wxi * wz[j] * h
+            dx += dwx[i] * wz[j] * h
+            dz += wxi * dwz[j] * h
+            i += 1u64
+        }
+        j += 1u64
+    }
+    (val, dx / cell, dz / cell)
+}
+
+/// Smooth (Catmull-Rom bicubic, C1) height at `(x, z)`: the surface whose
+/// gradient drives `normal_at`/`slope_at` and material baking. Use `height_at`
+/// (bilinear) for placement and mesh vertices; both coincide at grid vertices.
+pub fn height_smooth(hf: Heightfield, x: f64, z: f64) -> f64 {
+    let (v, _, _) = bicubic_at(hf, x, z)
+    v
+}
+
+/// Height gradient `(dh/dx, dh/dz)` at world `(x, z)` as the analytic gradient
+/// of the smooth bicubic surface (`height_smooth`). Continuous across grid
+/// cells; clamps to zero beyond the grid border.
+pub fn gradient_at(hf: Heightfield, x: f64, z: f64) -> (f64, f64) {
+    let (_, gx, gz) = bicubic_at(hf, x, z)
+    (gx, gz)
+}
+
+/// Unit surface normal at `(x, z)` (Y-up): `normalize(-dh/dx, 1, -dh/dz)`.
+pub fn normal_at(hf: Heightfield, x: f64, z: f64) -> [f64; 3] {
+    let (gx, gz) = gradient_at(hf, x, z)
+    let l = std.f64.sqrt(gx * gx + 1.0 + gz * gz)
+    if !(l > 0.0) { return [0.0, 1.0, 0.0] }
+    [-gx / l, 1.0 / l, -gz / l]
+}
+
+/// Steepness metric `1 - n.y` in `[0, 1]` (0 flat, 1 vertical; ~0.13 at 30
+/// degrees, ~0.29 at 45 degrees). Used by splat and placement thresholds.
+pub fn slope_at(hf: Heightfield, x: f64, z: f64) -> f64 {
+    let n = normal_at(hf, x, z)
+    1.0 - n[1]
+}
+
+/// Slope angle in degrees (`atan(|gradient|)`), 0 flat, 90 vertical.
+pub fn slope_deg_at(hf: Heightfield, x: f64, z: f64) -> f64 {
+    let (gx, gz) = gradient_at(hf, x, z)
+    let t = std.f64.sqrt(gx * gx + gz * gz)
+    std.f64.atan(t) * (180.0 / std.f64.PI)
+}

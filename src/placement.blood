@@ -1,0 +1,306 @@
+/// Placement helpers for `terrain`: point rules (`placement_ok`), tree/grass
+/// density maps (`tree_density`, `grass_density`) combining slope, altitude,
+/// road/pad buffers and grove noise, and `pad_fit` for building seats (footprint
+/// height range, cut/fill, plinth). Pure and total; usable for trees, buildings
+/// and ground cover without touching meshes or textures.
+namespace terrain
+
+/// A building footprint pad used as an exclusion zone for scatter placement
+/// and as a local rect in `pad_fit`.
+@derive(Copy)
+pub struct BuildingPad {
+    /// Centre X in world metres.
+    pub x: f64
+    /// Centre Z in world metres.
+    pub z: f64
+    /// Half-width along the pad's local X in metres.
+    pub half_w: f64
+    /// Half-depth along the pad's local Z in metres.
+    pub half_d: f64
+    /// Rotation of the pad's local frame about +Y in radians.
+    pub rotation_rad: f64
+}
+
+/// Point placement rules for `placement_ok`. Defaults: slope (1 - n.y)
+/// `<= 0.18`, unlimited altitude, 8 m road buffer, 4 m building-pad buffer,
+/// grove noise disabled, must lie inside the heightfield bounds.
+pub struct PlacementRules {
+    pub max_slope: f64
+    pub min_alt_m: f64
+    pub max_alt_m: f64
+    pub road_buffer_m: f64
+    pub building_buffer_m: f64
+    /// Grove noise threshold; `< 0` disables the grove-noise gate.
+    pub grove_threshold: f64
+    pub grove_freq: f64
+    pub seed: u64
+    pub require_in_bounds: bool
+    /// Flat road-segment list `[ax, az, bx, bz, ...]`.
+    pub roads_xz: Vec<f64>
+    pub pads: Vec<BuildingPad>
+}
+
+/// Default `PlacementRules` (see field documentation).
+pub fn PlacementRules.default() -> PlacementRules {
+    PlacementRules {
+        max_slope: 0.18,
+        min_alt_m: -1.0e9,
+        max_alt_m: 1.0e9,
+        road_buffer_m: 8.0,
+        building_buffer_m: 4.0,
+        grove_threshold: -1.0,
+        grove_freq: 0.015,
+        seed: 1u64,
+        require_in_bounds: true,
+        roads_xz: Vec.with_capacity<f64>(0u64),
+        pads: Vec.with_capacity<BuildingPad>(0u64),
+    }
+}
+
+/// Appends the segments of `polyline_xz` to `rules.roads_xz` (in place).
+pub fn rules_add_polyline(mut rules: PlacementRules, polyline_xz: [f64]) {
+    segments_add_polyline(mut rules.roads_xz, polyline_xz)
+}
+
+/// Appends a building pad exclusion footprint to `rules.pads`.
+pub fn rules_add_pad(mut rules: PlacementRules, pad: BuildingPad) {
+    rules.pads.push(pad)
+}
+
+/// Distance from `(x, z)` to a building pad's rectangle boundary (0 inside).
+priv fn pad_distance(pad: BuildingPad, x: f64, z: f64) -> f64 {
+    let dx = x - pad.x
+    let dz = z - pad.z
+    let c = std.f64.cos(pad.rotation_rad)
+    let s = std.f64.sin(pad.rotation_rad)
+    let lx = dx * c + dz * s
+    let lz = -dx * s + dz * c
+    let ex = std.f64.max(std.f64.abs(lx) - pad.half_w, 0.0)
+    let ez = std.f64.max(std.f64.abs(lz) - pad.half_d, 0.0)
+    std.f64.sqrt(ex * ex + ez * ez)
+}
+
+/// Minimum distance to any pad in `pads`; `1e30` when none.
+pub fn pads_distance(x: f64, z: f64, pads: Vec<BuildingPad>) -> f64 {
+    if pads.len() == 0u64 { return 1.0e30 }
+    let best = 1.0e300
+    for i in 0..pads.len() {
+        let d = pad_distance(pads[i], x, z)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// True when `(x, z)` satisfies every rule: inside bounds (when
+/// `require_in_bounds`), `slope_at <= max_slope`, altitude within
+/// `[min_alt_m, max_alt_m]`, at least `road_buffer_m` from any road segment,
+/// at least `building_buffer_m` from every pad, and (when `grove_threshold >= 0`)
+/// the grove noise `fbm2` at `(x * grove_freq, z * grove_freq)` is at least
+/// `grove_threshold`.
+pub fn placement_ok(hf: Heightfield, x: f64, z: f64, rules: PlacementRules) -> bool {
+    if rules.require_in_bounds && !heightfield_contains(hf, x, z) { return false }
+    if slope_at(hf, x, z) > rules.max_slope { return false }
+    let h = height_at(hf, x, z)
+    if h < rules.min_alt_m || h > rules.max_alt_m { return false }
+    if rules.roads_xz.len() >= 4u64 {
+        if road_distance_segments(x, z, rules.roads_xz.view_of()) < rules.road_buffer_m { return false }
+    }
+    for i in 0..rules.pads.len() {
+        if pad_distance(rules.pads[i], x, z) < rules.building_buffer_m { return false }
+    }
+    if rules.grove_threshold >= 0.0 {
+        let freq = if rules.grove_freq > 0.0 { rules.grove_freq } else { 0.015 }
+        let g = fbm2(seed_stream(rules.seed, 3u64), x * freq, z * freq, 3u64)
+        if g < rules.grove_threshold { return false }
+    }
+    true
+}
+
+/// Parameters for density maps (`tree_density`, `grass_density`). Trees use
+/// the grove gate (clumped stands); grass uses a gentler slope limit and no
+/// grove gate. Add roads/pads with `density_add_polyline` / `density_add_pad`.
+pub struct DensityParams {
+    /// Slope (`1 - n.y`) where density reaches zero (fades from 0.7x).
+    pub max_slope: f64
+    pub min_alt_m: f64
+    pub max_alt_m: f64
+    /// Altitude feather width in metres on both ends.
+    pub alt_soft_m: f64
+    pub grove_freq: f64
+    pub grove_threshold: f64
+    pub grove_soft: f64
+    pub road_buffer_m: f64
+    pub road_soft_m: f64
+    pub pad_buffer_m: f64
+    pub pad_soft_m: f64
+    pub seed: u64
+    /// Flat road-segment list `[ax, az, bx, bz, ...]`.
+    pub roads_xz: Vec<f64>
+    pub pads: Vec<BuildingPad>
+}
+
+/// Default density params: tree slope limit 0.20, grove threshold 0.48 with
+/// 0.10 feather, 6 m road buffer (+14 m ramp), 3 m pad buffer (+8 m ramp).
+pub fn DensityParams.default() -> DensityParams {
+    DensityParams {
+        max_slope: 0.20,
+        min_alt_m: -1.0e9,
+        max_alt_m: 1.0e9,
+        alt_soft_m: 10.0,
+        grove_freq: 0.011,
+        grove_threshold: 0.48,
+        grove_soft: 0.10,
+        road_buffer_m: 6.0,
+        road_soft_m: 14.0,
+        pad_buffer_m: 3.0,
+        pad_soft_m: 8.0,
+        seed: 1u64,
+        roads_xz: Vec.with_capacity<f64>(0u64),
+        pads: Vec.with_capacity<BuildingPad>(0u64),
+    }
+}
+
+/// Appends the segments of `polyline_xz` to `params.roads_xz`.
+pub fn density_add_polyline(mut params: DensityParams, polyline_xz: [f64]) {
+    segments_add_polyline(mut params.roads_xz, polyline_xz)
+}
+
+/// Appends a building pad exclusion footprint to `params.pads`.
+pub fn density_add_pad(mut params: DensityParams, pad: BuildingPad) {
+    params.pads.push(pad)
+}
+
+priv fn alt_factor(h: f64, min_alt: f64, max_alt: f64, soft: f64) -> f64 {
+    let s = if soft > 0.0 { soft } else { 1.0 }
+    let lo = smoothstep(min_alt, min_alt + s, h)
+    let hi = 1.0 - smoothstep(max_alt - s, max_alt, h)
+    clamp_f64(lo * hi, 0.0, 1.0)
+}
+
+priv fn buffer_factor(dist: f64, buffer: f64, soft: f64) -> f64 {
+    if dist >= 1.0e29 { return 1.0 }
+    let s = if soft > 0.0 { soft } else { 1.0 }
+    smoothstep(buffer, buffer + s, dist)
+}
+
+/// Tree/vegetation density in `[0, 1]` at `(x, z)`: product of a slope fade
+/// (1 below 0.7 * `max_slope`, 0 at `max_slope`), altitude band fade, grove
+/// clump mask (`smoothstep` on low-frequency fBm), and road/pad exclusion
+/// ramps. Returns 0 outside the heightfield bounds. Fits app tree scatter:
+/// accept a random point when `rand < tree_density(...)`.
+pub fn tree_density(hf: Heightfield, params: DensityParams, x: f64, z: f64) -> f32 {
+    if !heightfield_contains(hf, x, z) { return 0.0 }
+    let slope = slope_at(hf, x, z)
+    let slope_f = 1.0 - smoothstep(params.max_slope * 0.7, params.max_slope, slope)
+    if slope_f <= 0.0 { return 0.0 }
+    let h = height_at(hf, x, z)
+    let alt_f = alt_factor(h, params.min_alt_m, params.max_alt_m, params.alt_soft_m)
+    if alt_f <= 0.0 { return 0.0 }
+    let freq = if params.grove_freq > 0.0 { params.grove_freq } else { 0.011 }
+    let gn = fbm2(seed_stream(params.seed, 3u64), x * freq, z * freq, 3u64)
+    let soft = if params.grove_soft > 0.0 { params.grove_soft } else { 0.05 }
+    let grove_f = smoothstep(params.grove_threshold, params.grove_threshold + soft, gn)
+    if grove_f <= 0.0 { return 0.0 }
+    let road_f = if params.roads_xz.len() >= 4u64 {
+        buffer_factor(road_distance_segments(x, z, params.roads_xz.view_of()), params.road_buffer_m, params.road_soft_m)
+    } else { 1.0 }
+    let pad_f = buffer_factor(pads_distance(x, z, params.pads), params.pad_buffer_m, params.pad_soft_m)
+    let d = slope_f * alt_f * grove_f * road_f * pad_f
+    clamp_f64(d, 0.0, 1.0).to_f32()
+}
+
+/// Ground-cover (grass/litter) density in `[0, 1]` at `(x, z)`: gentler slope
+/// fade (zero at `1.15 * max_slope`), altitude band fade, patchy low-frequency
+/// noise (`0.5 + 0.5 * fbm`), and road/pad exclusion ramps. No grove gate —
+/// grass can grow between tree stands. Returns 0 outside the heightfield.
+pub fn grass_density(hf: Heightfield, params: DensityParams, x: f64, z: f64) -> f32 {
+    if !heightfield_contains(hf, x, z) { return 0.0 }
+    let slope = slope_at(hf, x, z)
+    let slope_f = 1.0 - smoothstep(params.max_slope * 0.75, params.max_slope * 1.15, slope)
+    if slope_f <= 0.0 { return 0.0 }
+    let h = height_at(hf, x, z)
+    let alt_f = alt_factor(h, params.min_alt_m, params.max_alt_m, params.alt_soft_m)
+    if alt_f <= 0.0 { return 0.0 }
+    let freq = if params.grove_freq > 0.0 { params.grove_freq } else { 0.011 }
+    let patch_n = fbm2(seed_stream(params.seed, 4u64), x * freq * 2.7, z * freq * 2.7, 2u64)
+    let patch_f = 0.5 + 0.5 * patch_n
+    let road_f = if params.roads_xz.len() >= 4u64 {
+        buffer_factor(road_distance_segments(x, z, params.roads_xz.view_of()), params.road_buffer_m * 0.6, params.road_soft_m)
+    } else { 1.0 }
+    let pad_f = buffer_factor(pads_distance(x, z, params.pads), params.pad_buffer_m, params.pad_soft_m)
+    let d = slope_f * alt_f * patch_f * road_f * pad_f
+    clamp_f64(d, 0.0, 1.0).to_f32()
+}
+
+/// Result of `pad_fit`: footprint height stats and a suggested flat pad.
+@derive(Copy)
+pub struct PadFit {
+    /// True when `max_slope <= slope_limit` and the pad centre is in bounds.
+    pub ok: bool
+    /// Terrain height at the pad centre.
+    pub center_h: f64
+    /// Lowest sampled footprint height.
+    pub min_h: f64
+    /// Highest sampled footprint height.
+    pub max_h: f64
+    /// Suggested flat pad elevation (`max_h`: cut into the hill, no fill above
+    /// the highest corner).
+    pub pad_h: f64
+    /// Depth cut at the pad centre relative to `pad_h` (`max_h - center_h`).
+    pub cut_m: f64
+    /// Plinth/fill height at the lowest corner (`pad_h - min_h`).
+    pub fill_m: f64
+    /// Steepest `slope_at` sampled inside the footprint.
+    pub max_slope: f64
+}
+
+/// Evaluates a building footprint `(x, z, half_w, half_d, rotation_rad)` on
+/// `hf` at a 3x3 sample grid (corners, edge midpoints, centre). Returns the
+/// height range, steepest slope, and a cut-only pad elevation with its cut
+/// and plinth/fill heights. `ok` is false when the centre is outside the
+/// heightfield or `max_slope > slope_limit`.
+pub fn pad_fit(
+    hf: Heightfield,
+    x: f64,
+    z: f64,
+    half_w: f64,
+    half_d: f64,
+    rotation_rad: f64,
+    slope_limit: f64,
+) -> PadFit {
+    let c = std.f64.cos(rotation_rad)
+    let s = std.f64.sin(rotation_rad)
+    let min_h = 1.0e300
+    let max_h = -1.0e300
+    let max_sl = 0.0
+    let center_h = height_at(hf, x, z)
+    let ih = -1i64
+    while ih <= 1i64 {
+        let iw = -1i64
+        while iw <= 1i64 {
+            let lx = iw.to_f64() * half_w
+            let lz = ih.to_f64() * half_d
+            let wx = x + lx * c - lz * s
+            let wz = z + lx * s + lz * c
+            let h = height_at(hf, wx, wz)
+            let sl = slope_at(hf, wx, wz)
+            if h < min_h { min_h = h }
+            if h > max_h { max_h = h }
+            if sl > max_sl { max_sl = sl }
+            iw += 1i64
+        }
+        ih += 1i64
+    }
+    let pad_h = max_h
+    let ok = heightfield_contains(hf, x, z) && max_sl <= slope_limit && half_w >= 0.0 && half_d >= 0.0
+    PadFit {
+        ok: ok,
+        center_h: center_h,
+        min_h: min_h,
+        max_h: max_h,
+        pad_h: pad_h,
+        cut_m: max_h - center_h,
+        fill_m: pad_h - min_h,
+        max_slope: max_sl,
+    }
+}

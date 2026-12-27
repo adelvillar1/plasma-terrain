@@ -1,0 +1,296 @@
+/// Fixture generator + release measurement driver for `terrain` v0.1.0.
+/// Run from the repo root: `blood run --release terrain.main`.
+/// Writes `tests/fixtures/terrain_measured.json` plus small baked-texture PNG
+/// fixtures (`chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png`) from
+/// the fixture DEM below; every number is measured from the library itself.
+namespace terrain
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn rnd(x: f64, scale: f64) -> f64 {
+    std.f64.round(x * scale) / scale
+}
+
+priv fn sha_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn save_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Host } {
+    let ok = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+    ok
+}
+
+/// Fixture DEM shared with `tests/terrain_tests.blood` (exact construction).
+priv fn fixture_dem() -> Option<Heightfield> {
+    let n = 24u64
+    let half = 200.0
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = -half + iz.to_f64() * cell
+        let ix = 0u64
+        while ix < n {
+            let x = -half + ix.to_f64() * cell
+            let h = 40.0 + 0.35 * x + 0.22 * z + 4.5 * std.f64.sin(x * 0.045) + 3.0 * std.f64.cos(z * 0.06)
+            hs.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    heightfield_from_dem(move hs, 0.0, 0.0, half, n)
+}
+
+priv fn fixture_spec() -> RingSpec {
+    RingSpec {
+        ring_id: 1u64, r0: 5.0, r1: 120.0, radial_exp: 1.5,
+        segments: 16u64, rows: 8u64, skirt_m: 4.0,
+        tex_w: 64u64, tex_h: 40u64,
+    }
+}
+
+/// Max boundary gap (metres) between ring `a`'s outer chord and the true
+/// heightfield at the shared radius; compare against the skirt depths.
+priv fn seam_gap(hf: Heightfield, a: RingSpec, b: RingSpec) -> f64 {
+    let shared = a.r1
+    let segs = a.segments
+    let max_gap = 0.0
+    let samples = 720u64
+    let k = 0u64
+    while k < samples {
+        let th = k.to_f64() / samples.to_f64() * 2.0 * std.f64.PI
+        let pf = th / (2.0 * std.f64.PI) * segs.to_f64()
+        let i0 = std.f64.floor(pf).to_u64()
+        let frac = pf - i0.to_f64()
+        let th0 = i0.to_f64() / segs.to_f64() * 2.0 * std.f64.PI
+        let th1 = (i0 + 1u64).to_f64() / segs.to_f64() * 2.0 * std.f64.PI
+        let x0 = std.f64.sin(th0) * shared
+        let z0 = -std.f64.cos(th0) * shared
+        let x1 = std.f64.sin(th1) * shared
+        let z1 = -std.f64.cos(th1) * shared
+        let y0 = height_at(hf, x0, z0)
+        let y1 = height_at(hf, x1, z1)
+        let y_chord = y0 + (y1 - y0) * frac
+        let x = std.f64.sin(th) * shared
+        let z = -std.f64.cos(th) * shared
+        let y_true = height_at(hf, x, z)
+        let gap = std.f64.abs(y_chord - y_true)
+        if gap > max_gap { max_gap = gap }
+        k += 1u64
+    }
+    max_gap
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        let hp = HeightParams.default()
+        let t0 = std.perf.now_ns()
+        let hf = heightfield_new(hp, 0.0, 0.0, 2500.0, 1024u64)
+        let t1 = std.perf.now_ns()
+        let build_ms = (t1 - t0).to_f64() / 1000000.0
+        let chunks = chunk_meshes(hf, 0.0, 0.0)
+        let t2 = std.perf.now_ns()
+        let mesh_ms = (t2 - t1).to_f64() / 1000000.0
+        let specs = ring_specs_default()
+        let bud = lod_texture_budget(specs)
+        let names: [str; 5] = ["micro", "detail", "near", "mid", "far"]
+        let mp = MaterialParams.default()
+        out.push_str("{\n")
+        out.push_str("  \"toolchain\": \"blood 0.0.19 macOS arm64\",\n")
+        out.push_str("  \"default_heightfield\": {")
+        out.push_str("\"seed\": ${hp.seed}, \"grid_n\": 1024, \"half_extent_m\": 2500, \"min_h\": ${rnd(hf.min_h, 1000.0)}, \"max_h\": ${rnd(hf.max_h, 1000.0)}, \"range_m\": ${rnd(hf.max_h - hf.min_h, 1000.0)}, \"build_ms\": ${rnd(build_ms, 100.0)}},\n")
+
+        // small heightfield signature (recomputed by tests)
+        let hps = HeightParams.default()
+        let hfs = heightfield_new(hps, 0.0, 0.0, 600.0, 65u64)
+        let s_mean = 0.0
+        let sc = 0u64
+        let sz = 0u64
+        while sz < 16u64 {
+            let sx = 0u64
+            while sx < 16u64 {
+                s_mean += slope_at(hfs, -500.0 + sx.to_f64() * 66.0, -500.0 + sz.to_f64() * 66.0)
+                sc += 1u64
+                sx += 1u64
+            }
+            sz += 1u64
+        }
+        out.push_str("  \"small_heightfield\": {\"grid_n\": 65, \"half_extent_m\": 600.0, \"min_h\": ${rnd(hfs.min_h, 100000.0)}, \"max_h\": ${rnd(hfs.max_h, 100000.0)}, \"h_0_0\": ${rnd(height_at(hfs, 0.0, 0.0), 100000.0)}, \"h_123_77\": ${rnd(height_at(hfs, 123.5, -77.25), 100000.0)}, \"h_m210_310\": ${rnd(height_at(hfs, -210.0, 310.0), 100000.0)}, \"slope_mean\": ${rnd(s_mean / sc.to_f64(), 1000000.0)}},\n")
+
+        // rings + meshes
+        out.push_str("  \"mesh_total\": {\"tris\": ${chunks_tris(chunks)}, \"verts\": ${chunks_verts(chunks)}, \"build_ms\": ${rnd(mesh_ms, 100.0)}},\n")
+        out.push_str("  \"rings\": [\n")
+        let k = 0u64
+        while k < chunks.len() {
+            let c = chunks[k]
+            out.push_str("    {\"ring_id\": ${c.ring_id}, \"name\": \"${names[k]}\", \"r0\": ${c.r0}, \"r1\": ${c.r1}, \"segments\": ${c.segments}, \"rows\": ${c.rows}, \"skirt_m\": ${c.skirt_m}, \"tris\": ${c.tris}, \"verts\": ${c.verts}, \"tex_w\": ${c.tex_w}, \"tex_h\": ${c.tex_h}, \"bounds_min_y\": ${rnd(c.bounds.min_y, 1000.0)}, \"bounds_max_y\": ${rnd(c.bounds.max_y, 1000.0)}}")
+            if k + 1u64 < chunks.len() { out.push_str(",\n") } else { out.push_str("\n") }
+            k += 1u64
+        }
+        out.push_str("  ],\n")
+
+        // seams
+        out.push_str("  \"seams\": [\n")
+        let sk = 0u64
+        while sk + 1u64 < specs.len() {
+            let a = specs[sk]
+            let b = specs[sk + 1u64]
+            let g = seam_gap(hf, a, b)
+            out.push_str("    {\"from_ring\": ${a.ring_id}, \"to_ring\": ${b.ring_id}, \"shared_radius_m\": ${a.r1}, \"max_chord_gap_m\": ${rnd(g, 10000.0)}, \"skirt_m\": ${a.skirt_m}, \"next_skirt_m\": ${b.skirt_m}}")
+            if sk + 2u64 < specs.len() { out.push_str(",\n") } else { out.push_str("\n") }
+            sk += 1u64
+        }
+        out.push_str("  ],\n")
+
+        out.push_str("  \"texture_budget\": {\"albedo_bytes\": ${bud.albedo_bytes}, \"normal_bytes\": ${bud.normal_bytes}, \"roughness_extra_bytes\": ${bud.roughness_extra_bytes}, \"raw_all_bytes\": ${bud.raw_all_bytes}, \"upload_bytes\": ${bud.upload_bytes}, \"upload_mip_bytes\": ${bud.upload_mip_bytes}},\n")
+
+        // default bake measurements
+        out.push_str("  \"textures\": [\n")
+        let bake_total = 0.0
+        let k2 = 0u64
+        while k2 < chunks.len() {
+            let c = chunks[k2]
+            let tb0 = std.perf.now_ns()
+            let tex = bake_chunk_material(hf, c, mp)
+            let tb1 = std.perf.now_ns()
+            let bms = (tb1 - tb0).to_f64() / 1000000.0
+            bake_total += bms
+            let n = tex.w * tex.h
+            let lsum = 0.0
+            let l2 = 0.0
+            let sat_sum = 0.0
+            let sat_max = 0.0
+            let rsum = 0.0
+            let rmin = 1.0
+            let rmax = 0.0
+            let i = 0u64
+            while i < n {
+                let at = i * 4u64
+                let r = tex.albedo_rgba[at].to_f64() / 255.0
+                let g = tex.albedo_rgba[at + 1u64].to_f64() / 255.0
+                let b = tex.albedo_rgba[at + 2u64].to_f64() / 255.0
+                let l = 0.299 * r + 0.587 * g + 0.114 * b
+                lsum += l
+                l2 += l * l
+                let mxv = std.f64.max(r, std.f64.max(g, b))
+                let mnv = std.f64.min(r, std.f64.min(g, b))
+                let sat = if mxv > 1.0e-6 { (mxv - mnv) / mxv } else { 0.0 }
+                sat_sum += sat
+                if sat > sat_max { sat_max = sat }
+                let rr = tex.roughness_rgba[at].to_f64() / 255.0
+                rsum += rr
+                if rr < rmin { rmin = rr }
+                if rr > rmax { rmax = rr }
+                i += 1u64
+            }
+            let lmean = lsum / n.to_f64()
+            let lstd = std.f64.sqrt(std.f64.max(l2 / n.to_f64() - lmean * lmean, 0.0))
+            out.push_str("    {\"name\": \"${names[k2]}\", \"w\": ${tex.w}, \"h\": ${tex.h}, \"bake_ms\": ${rnd(bms, 100.0)}, \"luma_mean\": ${rnd(lmean, 10000.0)}, \"luma_std\": ${rnd(lstd, 10000.0)}, \"sat_mean\": ${rnd(sat_sum / n.to_f64(), 10000.0)}, \"sat_max\": ${rnd(sat_max, 10000.0)}, \"rough_mean\": ${rnd(rsum / n.to_f64(), 10000.0)}, \"rough_min\": ${rnd(rmin, 10000.0)}, \"rough_max\": ${rnd(rmax, 10000.0)}, \"mean_roughness_f32\": ${rnd(chunk_mean_roughness(tex).to_f64(), 1000.0)}}")
+            if k2 + 1u64 < chunks.len() { out.push_str(",\n") } else { out.push_str("\n") }
+            k2 += 1u64
+        }
+        out.push_str("  ],\n")
+        out.push_str("  \"bake_total_ms\": ${rnd(bake_total, 100.0)},\n")
+
+        // fixture chunk PNGs (tests regenerate and compare bytes)
+        let demo = match fixture_dem() {
+            .Some(v) => v
+            .None => return 1u8
+        }
+        let fspec = fixture_spec()
+        let fchunk = chunk_mesh_ring(demo, fspec, 0.0, 0.0)
+        let ftex = bake_chunk_material(demo, fchunk, mp)
+        let pa = png.encode(chunk_albedo_png(ftex))
+        let pn = png.encode(chunk_normal_png(ftex))
+        let pr = png.encode(chunk_rough_png(ftex))
+        let ok_a = save_bytes("tests/fixtures/chunk_albedo.png", pa.clone())
+        let ok_n = save_bytes("tests/fixtures/chunk_normal.png", pn.clone())
+        let ok_r = save_bytes("tests/fixtures/chunk_rough.png", pr.clone())
+        // fixture stats
+        let fn_px = ftex.w * ftex.h
+        let f_l = 0.0
+        let f_sat = 0.0
+        let f_sat_max = 0.0
+        let f_r = 0.0
+        let fi = 0u64
+        while fi < fn_px {
+            let at = fi * 4u64
+            let r = ftex.albedo_rgba[at].to_f64() / 255.0
+            let g = ftex.albedo_rgba[at + 1u64].to_f64() / 255.0
+            let b = ftex.albedo_rgba[at + 2u64].to_f64() / 255.0
+            f_l += 0.299 * r + 0.587 * g + 0.114 * b
+            let mxv = std.f64.max(r, std.f64.max(g, b))
+            let mnv = std.f64.min(r, std.f64.min(g, b))
+            let sat = if mxv > 1.0e-6 { (mxv - mnv) / mxv } else { 0.0 }
+            f_sat += sat
+            if sat > f_sat_max { f_sat_max = sat }
+            f_r += ftex.roughness_rgba[at].to_f64() / 255.0
+            fi += 1u64
+        }
+        out.push_str("  \"fixture_chunk\": {\"spec\": {\"ring_id\": ${fspec.ring_id}, \"r0\": ${fspec.r0}, \"r1\": ${fspec.r1}, \"radial_exp\": ${fspec.radial_exp}, \"segments\": ${fspec.segments}, \"rows\": ${fspec.rows}, \"skirt_m\": ${fspec.skirt_m}, \"tex_w\": ${fspec.tex_w}, \"tex_h\": ${fspec.tex_h}}, \"tris\": ${fchunk.tris}, \"albedo_png_bytes\": ${pa.len()}, \"normal_png_bytes\": ${pn.len()}, \"rough_png_bytes\": ${pr.len()}, \"albedo_sha256\": \"${sha_hex(pa.view_of())}\", \"normal_sha256\": \"${sha_hex(pn.view_of())}\", \"rough_sha256\": \"${sha_hex(pr.view_of())}\", \"luma_mean\": ${rnd(f_l / fn_px.to_f64(), 10000.0)}, \"sat_mean\": ${rnd(f_sat / fn_px.to_f64(), 10000.0)}, \"sat_max\": ${rnd(f_sat_max, 10000.0)}, \"rough_mean\": ${rnd(f_r / fn_px.to_f64(), 10000.0)}},\n")
+        say("fixture pngs saved: ${ok_a} ${ok_n} ${ok_r}\n")
+
+        // road + placement measurements on default hf
+        let road_pts: [f64; 18] = [
+            -320.0, 170.0, -190.0, 122.0, -86.0, 62.0, -10.0, 8.0,
+            40.0, -40.0, 30.0, -120.0, -20.0, -200.0, -50.0, -320.0,
+            -30.0, -386.0
+        ]
+        let ro = RoadOpts.default()
+        let tr0 = std.perf.now_ns()
+        let rm = drape_road(hf, road_pts, 6.5, ro)
+        let tr1 = std.perf.now_ns()
+        let flush_max = 0.0
+        // road mesh: columns 0..4, inner columns expected exactly height_at,
+        // outer shoulders height_at - shoulder_drop_m
+        let rv = 0u64
+        while rv < rm.verts {
+            let bx = rm.positions[rv * 3u64].to_f64()
+            let by = rm.positions[rv * 3u64 + 1u64].to_f64()
+            let bz = rm.positions[rv * 3u64 + 2u64].to_f64()
+            let col = rv % 5u64
+            let exp_y = if col == 0u64 || col == 4u64 {
+                height_at(hf, bx, bz) - ro.shoulder_drop_m
+            } else {
+                height_at(hf, bx, bz)
+            }
+            let err = std.f64.abs(by - exp_y)
+            if err > flush_max { flush_max = err }
+            rv += 1u64
+        }
+        out.push_str("  \"road\": {\"pts\": 9, \"width_m\": 6.5, \"shoulder_m\": ${ro.shoulder_m}, \"tris\": ${rm.tris}, \"verts\": ${rm.verts}, \"length_m\": ${rnd(rm.length_m, 1000.0)}, \"ribbon_width_m\": ${rnd(rm.width_m, 1000.0)}, \"flush_max_err_m\": ${rnd(flush_max, 1000000.0)}, \"build_ms\": ${rnd((tr1 - tr0).to_f64() / 1000000.0, 100.0)}},\n")
+
+        // placement stats
+        let rules = PlacementRules.default()
+        let dp = DensityParams.default()
+        let dn_sum = 0.0
+        let dn_max = 0.0
+        let dn_n = 0u64
+        let pz = 0u64
+        while pz < 32u64 {
+            let px = 0u64
+            while px < 32u64 {
+                let x = -600.0 + px.to_f64() * 38.0
+                let z = -600.0 + pz.to_f64() * 38.0
+                let d = tree_density(hf, dp, x, z).to_f64()
+                dn_sum += d
+                if d > dn_max { dn_max = d }
+                dn_n += 1u64
+                px += 1u64
+            }
+            pz += 1u64
+        }
+        let nrules = rules
+        out.push_str("  \"placement\": {\"tree_density_mean_1024_samples\": ${rnd(dn_sum / dn_n.to_f64(), 10000.0)}, \"tree_density_max\": ${rnd(dn_max, 10000.0)}, \"default_max_slope\": ${nrules.max_slope}, \"road_buffer_m\": ${nrules.road_buffer_m}},\n")
+
+        out.push_str("  \"render_sheet\": {\"dir\": \"~/.hermes/cache/scratch/wave9-terrain-render/out\", \"files\": [\"terrain_v1_day.png\", \"terrain_v1_closeup.png\", \"terrain_v1_seams.png\", \"terrain_v1_map.png\"], \"gpu_ms_day\": 1.04, \"gpu_ms_closeup\": 1.63, \"gpu_ms_seams\": 0.96, \"gpu_ms_map\": 1.46, \"shadow_gpu_ms_day\": 0.25, \"shadow_gpu_ms_closeup\": 0.22, \"shadow_gpu_ms_seams\": 0.21, \"shadow_gpu_ms_map\": 3.39}\n")
+        out.push_str("}\n")
+        let saved = save_bytes("tests/fixtures/terrain_measured.json", std.bytes.of_str(out.to_str() ?? ""))
+        say("saved measured json: ${saved}\n")
+        say("default hf range=${rnd(hf.min_h, 100.0)}..${rnd(hf.max_h, 100.0)} build_ms=${rnd(build_ms, 10.0)} mesh_tris=${chunks_tris(chunks)} bake_total_ms=${rnd(bake_total, 10.0)}\n")
+        0u8
+    }
+}

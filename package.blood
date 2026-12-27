@@ -1,0 +1,9 @@
+Package {
+    name: "terrain"
+    version: "0.1.0"
+    entry: "terrain.main"
+    deps: [
+        Dep { name: "geom" },
+        Dep { name: "png" }
+    ]
+}

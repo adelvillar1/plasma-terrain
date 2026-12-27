@@ -1,0 +1,515 @@
+/// Per-chunk material baking for `terrain`: slope/height/noise splat weights
+/// (muted grass, dry grass, soil, rock/scree with strata and cracks,
+/// gravel/path bands, altitude snow), per-material micro albedo detail,
+/// tangent-space normal map with multi-scale micro relief, and per-material
+/// roughness with lower wet spots. Pure pixel code, deterministic; PNG
+/// encoding goes through the pure `png` library.
+namespace terrain
+
+// ---------------------------------------------------------------- params
+
+/// Material baking parameters. `MaterialParams.default()` is the tuned day
+/// preset; all fields are public.
+@derive(Copy)
+pub struct MaterialParams {
+    /// Material noise seed (combined with `hf.params.seed`).
+    pub seed: u64
+    /// Enable altitude snow (default true).
+    pub snow_enabled: bool
+    /// Snow-line altitude in metres (`hf` height space).
+    pub snow_alt_m: f64
+    /// Snow transition softness in metres.
+    pub snow_soft_m: f64
+    /// Steepness (`slope_at`) where rock starts.
+    pub rock_slope: f64
+    /// Steepness feather width above `rock_slope`.
+    pub rock_soft: f64
+    /// Bias added to the dry-grass noise threshold (positive = drier).
+    pub dry_bias: f64
+    /// Strength of sinuous gravel/path bands (`0` = off).
+    pub path_amount: f64
+    /// Normal map XY strength multiplier (`0` = flat normals).
+    pub normal_strength: f64
+    /// Bias added to the wetness threshold (positive = wetter/lower roughness).
+    pub wet_bias: f64
+    /// Multiplier on micro-relief height for the normal map.
+    pub detail_m: f64
+}
+
+/// Tuned default material params: muted meadow grass with dry patches, rock
+/// above `slope_at ~0.17`, snow above 112 m, thin gravel bands, wet spots.
+pub fn MaterialParams.default() -> MaterialParams {
+    MaterialParams {
+        seed: 11u64,
+        snow_enabled: true,
+        snow_alt_m: 112.0,
+        snow_soft_m: 6.0,
+        rock_slope: 0.17,
+        rock_soft: 0.022,
+        dry_bias: 0.0,
+        path_amount: 0.45,
+        normal_strength: 1.0,
+        wet_bias: 0.0,
+        detail_m: 1.0,
+    }
+}
+
+// ---------------------------------------------------------------- splat weights
+
+/// Normalized material weights at one point (sum = 1). Dominant weight names
+/// the surface class.
+@derive(Copy)
+pub struct SplatWeights {
+    pub grass: f64
+    pub dry: f64
+    pub soil: f64
+    pub rock: f64
+    pub gravel: f64
+    pub snow: f64
+}
+
+/// Material weights at world `(x, z)`: rock by slope (with noise breakup and
+/// high-altitude outcrops), snow by altitude minus slope, dry grass by
+/// low-frequency regional noise, soil breaks, sinuous gravel bands, grass as
+/// the remainder. Deterministic; same function the baker uses per texel.
+pub fn splat_at(hf: Heightfield, params: MaterialParams, x: f64, z: f64) -> SplatWeights {
+    splat_sample(hf, params, x, z).w
+}
+
+/// All splat fields and helper noise values shared by the albedo, normal and
+/// roughness passes (computed once per texel in `bake_chunk_material`).
+priv struct SplatSample {
+    w: SplatWeights
+    seed: u64
+    h: f64
+    slope: f64
+    alt01: f64
+    macro: f64
+    region_n: f64
+    breakup: f64
+    fine: f64
+    micro: f64
+    tuft: f64
+    speck: f64
+    grain: f64
+    pebble: f64
+    strata: f64
+    seam: f64
+    crack: f64
+    wet: f64
+}
+
+priv fn splat_sample(hf: Heightfield, params: MaterialParams, x: f64, z: f64) -> SplatSample {
+    let s = hash_u64(params.seed, hf.params.seed, 0x7E44A1u64)
+    let h = height_at(hf, x, z)
+    let n = normal_at(hf, x, z)
+    let slope = 1.0 - n[1]
+    let range = if hf.max_h > hf.min_h { hf.max_h - hf.min_h } else { 1.0 }
+    let alt01 = clamp_f64((h - hf.min_h) / range, 0.0, 1.0)
+
+    let macro = fbm2(seed_stream(s, 1u64), x * 0.0033, z * 0.0033, 3u64)
+    let region_n = fbm2(seed_stream(s, 2u64), x * 0.011, z * 0.011, 3u64)
+    let breakup = fbm2(seed_stream(s, 3u64), x * 0.041, z * 0.041, 2u64)
+    let fine = fbm2(seed_stream(s, 4u64), x * 0.21, z * 0.21, 2u64)
+    let micro = fbm2(seed_stream(s, 5u64), x * 1.15, z * 1.15, 2u64)
+    let tuft = fbm2(seed_stream(s, 14u64), x * 3.1, z * 3.1, 2u64)
+    let speck = noise2(seed_stream(s, 15u64), x * 7.4, z * 7.4)
+    let grain = noise2(seed_stream(s, 6u64), x * 4.3, z * 4.3)
+    let pebble = smoothstep(0.52, 0.80, noise2(seed_stream(s, 8u64), x * 2.4, z * 2.4))
+
+    // Rock strata bands follow world height with noise wobble; each band has
+    // an independent light/dark tone and a thin dark seam at its boundary.
+    let band = h * 0.33 + (region_n - 0.5) * 5.0 + (breakup - 0.5) * 1.6
+    let bi = std.f64.floor(band)
+    let bl = band - bi
+    let strata = hash2i(bi.to_i64(), 13i64, seed_stream(s, 9u64)) * 2.0 - 1.0
+    let seam = 1.0 - smoothstep(0.0, 0.14, std.f64.min(bl, 1.0 - bl))
+
+    // Thin crack network: narrow level sets of two value-noise fields.
+    let c1 = 1.0 - smoothstep(0.0, 0.020, std.f64.abs(noise2(seed_stream(s, 10u64), x * 0.11, z * 0.11) - 0.5))
+    let c2 = 1.0 - smoothstep(0.0, 0.016, std.f64.abs(noise2(seed_stream(s, 11u64), x * 0.29 + 4.0, z * 0.29 - 2.0) - 0.5))
+    let crack = clamp_f64(std.f64.max(c1 * 0.85, c2 * 0.55), 0.0, 1.0)
+
+    // Rock by steepness (noise-broken contour) plus high-altitude outcrops.
+    let rock_n = (breakup - 0.5) * 0.09 + (region_n - 0.5) * 0.05 + (fine - 0.5) * 0.03
+    let rock_s = smoothstep(params.rock_slope, params.rock_slope + params.rock_soft, slope + rock_n)
+    let hi_exp = smoothstep(params.snow_alt_m - 26.0, params.snow_alt_m - 6.0, h)
+        * 0.75 * smoothstep(0.52, 0.68, breakup)
+    let rock_w0 = clamp_f64(rock_s + hi_exp * (1.0 - rock_s), 0.0, 1.0)
+
+    // Snow by altitude, suppressed on steep faces and broken by noise.
+    let snow_arg = (h + (region_n - 0.5) * 22.0 + (breakup - 0.5) * 10.0 + (fine - 0.5) * 5.0
+        - slope * 90.0 - params.snow_alt_m) / std.f64.max(params.snow_soft_m, 1.0)
+    let snow_k = if params.snow_enabled { smoothstep(0.0, 1.0, snow_arg) } else { 0.0 }
+
+    // Dry grass: low-frequency regional patches with crisp broken edges.
+    let dry_n = 0.50 * region_n + 0.28 * breakup + 0.14 * macro + 0.10 * alt01
+        + (fine - 0.5) * 0.09 + params.dry_bias
+    let dry_k = smoothstep(0.565, 0.605, dry_n)
+    // Bare soil breaks inside ground cover.
+    let soil_k = smoothstep(0.61, 0.68, 0.55 * breakup + 0.45 * fine) * 0.75
+
+    // Sinuous gravel/path band along a level set of a low-frequency field;
+    // narrow, flat-ground only, and weighted toward dry ground so it reads as
+    // a worn dirt track rather than a rock ribbon.
+    let path_n = fbm2(seed_stream(s, 12u64), x * 0.0065 + 3.1, z * 0.0065 - 1.7, 3u64)
+    let path_band = 1.0 - smoothstep(0.003, 0.012, std.f64.abs(path_n - 0.5))
+    let gravel_w = clamp_f64(
+        path_band * params.path_amount * (0.45 + 0.55 * breakup)
+            * (1.0 - smoothstep(0.08, 0.16, slope)) * (0.40 + 0.60 * dry_k),
+        0.0, 1.0,
+    )
+
+    // Compose exclusive weights (sum 1 before snow).
+    let w_rock = clamp_f64(rock_w0 * (1.0 - gravel_w * 0.35), 0.0, 1.0)
+    let w_gravel = clamp_f64(gravel_w * (1.0 - w_rock), 0.0, 1.0)
+    let rem = clamp_f64(1.0 - w_rock - w_gravel, 0.0, 1.0)
+    let dk = dry_k * (1.0 - soil_k * 0.4)
+    let sk = soil_k * (1.0 - dry_k * 0.4)
+    let dsk = dk + sk
+    let inv_scale = if dsk > 1.0 { 1.0 / dsk } else { 1.0 }
+    let dkn = dk * inv_scale
+    let skn = sk * inv_scale
+    let w_dry = dkn * rem
+    let w_soil = skn * rem
+    let w_grass = rem * clamp_f64(1.0 - dkn - skn, 0.0, 1.0)
+
+    let ns = 1.0 - snow_k
+    let w = SplatWeights {
+        grass: w_grass * ns,
+        dry: w_dry * ns,
+        soil: w_soil * ns,
+        rock: w_rock * ns,
+        gravel: w_gravel * ns,
+        snow: snow_k,
+    }
+
+    let wet_n = 0.55 * region_n + 0.45 * fbm2(seed_stream(s, 13u64), x * 0.03, z * 0.03, 2u64)
+    let wet = smoothstep(0.60 - params.wet_bias, 0.72 - params.wet_bias, wet_n)
+        * (1.0 - smoothstep(0.035, 0.085, slope)) * ns
+
+    SplatSample {
+        w: w,
+        seed: s,
+        h: h,
+        slope: slope,
+        alt01: alt01,
+        macro: macro,
+        region_n: region_n,
+        breakup: breakup,
+        fine: fine,
+        micro: micro,
+        tuft: tuft,
+        speck: speck,
+        grain: grain,
+        pebble: pebble,
+        strata: strata,
+        seam: seam,
+        crack: crack,
+        wet: wet,
+    }
+}
+
+// ---------------------------------------------------------------- palette
+
+priv fn mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let k = clamp_f64(t, 0.0, 1.0)
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
+priv fn scale3(a: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] * f, a[1] * f, a[2] * f]
+}
+
+// Muted natural sRGB palette (0..1). Grass stays below ~0.36 saturation
+// ((max-min)/max) (near #5a6b45), dry grass ~0.29-0.32, rock/scree ~0.12-0.18,
+// soil ~0.28, snow ~0.05-0.07.
+priv fn g_deep() -> [f64; 3] { [0.262, 0.330, 0.212] }
+priv fn g_mid() -> [f64; 3] { [0.345, 0.414, 0.266] }
+priv fn g_olive() -> [f64; 3] { [0.410, 0.452, 0.316] }
+priv fn g_pale() -> [f64; 3] { [0.520, 0.518, 0.388] }
+priv fn d_dry() -> [f64; 3] { [0.563, 0.522, 0.386] }
+priv fn d_straw() -> [f64; 3] { [0.632, 0.590, 0.450] }
+priv fn soil_dark() -> [f64; 3] { [0.365, 0.318, 0.262] }
+priv fn soil_light() -> [f64; 3] { [0.462, 0.408, 0.332] }
+priv fn rock_dark() -> [f64; 3] { [0.290, 0.278, 0.259] }
+priv fn rock_light() -> [f64; 3] { [0.545, 0.520, 0.478] }
+priv fn strata_warm() -> [f64; 3] { [0.455, 0.396, 0.325] }
+priv fn strata_cool() -> [f64; 3] { [0.361, 0.365, 0.357] }
+priv fn scree() -> [f64; 3] { [0.573, 0.545, 0.494] }
+priv fn crack_dark() -> [f64; 3] { [0.196, 0.184, 0.169] }
+priv fn gravel_dark() -> [f64; 3] { [0.380, 0.355, 0.310] }
+priv fn gravel_light() -> [f64; 3] { [0.585, 0.560, 0.500] }
+priv fn snow_shade() -> [f64; 3] { [0.804, 0.831, 0.867] }
+priv fn snow_base() -> [f64; 3] { [0.878, 0.902, 0.929] }
+priv fn snow_hi() -> [f64; 3] { [0.945, 0.957, 0.969] }
+
+/// Albedo (sRGB 0..1) at a splat sample: per-material colour broken up by
+/// micro noise, strata, cracks and pebbles, blended by splat weights.
+priv fn albedo_at(smp: SplatSample) -> [f64; 3] {
+    let w = smp.w
+
+    // Grass: deep -> mid -> olive gradient, pale dry-green patches, tuft clumps.
+    let gm = clamp_f64(0.50 * smp.macro + 0.32 * smp.region_n + 0.30 * (smp.fine - 0.5) + 0.16 * (smp.micro - 0.5), 0.0, 1.0)
+    let g0 = mix3(g_deep(), g_mid(), smoothstep(0.18, 0.50, gm))
+    let g1 = mix3(g0, g_olive(), smoothstep(0.50, 0.85, gm))
+    let gd = smoothstep(0.54, 0.78, 0.6 * smp.region_n + 0.4 * smp.breakup) * 0.55
+    let g2 = mix3(g1, g_pale(), gd * (0.6 + 0.4 * smp.macro))
+    let gclump = (smp.micro - 0.5) * 0.30 + (smp.tuft - 0.5) * 0.26
+        + (smp.grain - 0.5) * 0.16 + (smp.speck - 0.5) * 0.14 + (smp.fine - 0.5) * 0.12
+    let grass = scale3(g2, 1.0 + gclump)
+
+    // Dry grass: straw mix with darker soil flecks.
+    let dm = clamp_f64(0.5 * smp.region_n + 0.35 * smp.breakup + 0.25 * (smp.fine - 0.5) + 0.5 * (smp.alt01 - 0.5), 0.0, 1.0)
+    let d0 = mix3(d_dry(), d_straw(), dm)
+    let d1 = mix3(d0, soil_dark(), smoothstep(0.60, 0.82, smp.breakup) * 0.45)
+    let dclump = (smp.micro - 0.5) * 0.18 + (smp.tuft - 0.5) * 0.16
+        + (smp.grain - 0.5) * 0.14 + (smp.speck - 0.5) * 0.12
+    let dry = scale3(d1, 1.0 + dclump)
+
+    // Soil: cloddy earth.
+    let sm = clamp_f64(0.45 * smp.fine + 0.35 * smp.micro + 0.20 * smp.breakup, 0.0, 1.0)
+    let s0 = mix3(soil_dark(), soil_light(), sm)
+    let sco = (smp.grain - 0.5) * 0.20 + (smp.tuft - 0.5) * 0.12 + (smp.speck - 0.5) * 0.15
+    let soil = scale3(s0, 1.0 + sco)
+
+    // Rock: strata bands, warm/cool tint, scree patches, grain, cracks + seams.
+    let strata_c = mix3(rock_dark(), rock_light(), clamp_f64(0.5 + 0.5 * smp.strata, 0.0, 1.0))
+    let tint = mix3(strata_warm(), strata_cool(), clamp_f64(smp.region_n * 0.9 + smp.macro * 0.3 - 0.1, 0.0, 1.0))
+    let r0 = mix3(strata_c, tint, 0.35)
+    let r1 = mix3(r0, scree(), smoothstep(0.52, 0.80, smp.breakup) * 0.40)
+    let rdetail = 1.0 + (smp.grain - 0.5) * 0.22 + (smp.fine - 0.5) * 0.16
+        + (smp.micro - 0.5) * 0.10 + (smp.tuft - 0.5) * 0.20 + (smp.speck - 0.5) * 0.15
+    let r2 = scale3(r1, rdetail)
+    let rock = mix3(r2, crack_dark(), clamp_f64(smp.crack * 0.50 + smp.seam * 0.22, 0.0, 0.85))
+
+    // Gravel: pebble mix + grain.
+    let gp = clamp_f64(0.55 * smp.pebble + 0.30 * smp.micro + 0.15 * smp.grain, 0.0, 1.0)
+    let gv0 = mix3(gravel_dark(), gravel_light(), gp)
+    let gravel = scale3(gv0, 1.0 + (smp.grain - 0.5) * 0.18 + (smp.micro - 0.5) * 0.10
+        + (smp.tuft - 0.5) * 0.14 + (smp.speck - 0.5) * 0.14)
+
+    // Snow: soft cool variation.
+    let sn = clamp_f64(0.5 * smp.macro + 0.3 * smp.region_n + 0.4 * (smp.fine - 0.5), 0.0, 1.0)
+    let s0n = mix3(snow_shade(), snow_base(), 0.4 + 0.6 * sn)
+    let snow = scale3(mix3(s0n, snow_hi(), smoothstep(0.55, 0.85, 0.6 * sn + 0.4 * smp.micro) * 0.45),
+        1.0 + (smp.tuft - 0.5) * 0.05 + (smp.speck - 0.5) * 0.035)
+
+    let r = w.grass * grass[0] + w.dry * dry[0] + w.soil * soil[0] + w.rock * rock[0] + w.gravel * gravel[0] + w.snow * snow[0]
+    let g = w.grass * grass[1] + w.dry * dry[1] + w.soil * soil[1] + w.rock * rock[1] + w.gravel * gravel[1] + w.snow * snow[1]
+    let b = w.grass * grass[2] + w.dry * dry[2] + w.soil * soil[2] + w.rock * rock[2] + w.gravel * gravel[2] + w.snow * snow[2]
+    let wet_dark = 1.0 - smp.wet * 0.16
+    [clamp_f64(r * wet_dark, 0.0, 1.0), clamp_f64(g * wet_dark, 0.0, 1.0), clamp_f64(b * wet_dark, 0.0, 1.0)]
+}
+
+/// Roughness (0..1) blended by weights: grass ~0.91, dry ~0.93, soil ~0.95,
+/// rock ~0.81, gravel ~0.87, snow ~0.60; wet spots subtract up to 0.34.
+priv fn roughness_at(smp: SplatSample) -> f64 {
+    let w = smp.w
+    let grass_r = clamp_f64(0.91 - smp.wet * 0.34 + (smp.grain - 0.5) * 0.05, 0.25, 0.98)
+    let dry_r = clamp_f64(0.93 - smp.wet * 0.26 + (smp.grain - 0.5) * 0.04, 0.25, 0.98)
+    let soil_r = clamp_f64(0.95 - smp.wet * 0.33 + (smp.grain - 0.5) * 0.04, 0.25, 0.98)
+    let rock_r = clamp_f64(0.81 - smp.wet * 0.15 + smp.strata * 0.035 - smp.crack * 0.04 + (smp.fine - 0.5) * 0.06, 0.25, 0.98)
+    let gravel_r = clamp_f64(0.87 - smp.wet * 0.20 + (smp.grain - 0.5) * 0.05, 0.25, 0.98)
+    let snow_r = clamp_f64(0.60 + (smp.grain - 0.5) * 0.04 + (smp.fine - 0.5) * 0.05, 0.32, 0.85)
+    clamp_f64(
+        w.grass * grass_r + w.dry * dry_r + w.soil * soil_r + w.rock * rock_r + w.gravel * gravel_r + w.snow * snow_r,
+        0.25,
+        0.98,
+    )
+}
+
+// ---------------------------------------------------------------- micro relief / normal
+
+/// Micro-relief height in metres at `(x, z)` for the materials active at this
+/// splat sample (weights fixed from the base sample so the finite-difference
+/// gradient carries that mix without recomputing splat weights). Grass tufts,
+/// soil clods, rock crags/strata/cracks, gravel pebbles, snow drifts.
+priv fn detail_h_at(smp: SplatSample, x: f64, z: f64, params: MaterialParams) -> f64 {
+    let s = smp.seed
+    let w = smp.w
+    let d = 0.0
+    if w.grass > 0.01 {
+        let hg = 0.095 * fbm2(seed_stream(s, 21u64), x * 0.85, z * 0.85, 3u64)
+            + 0.045 * noise2(seed_stream(s, 22u64), x * 2.7, z * 2.7)
+            + 0.012 * noise2(seed_stream(s, 35u64), x * 7.2, z * 7.2)
+        d += w.grass * hg
+    }
+    if w.dry > 0.01 {
+        let hd = 0.055 * fbm2(seed_stream(s, 23u64), x * 0.75, z * 0.75, 2u64)
+            + 0.030 * noise2(seed_stream(s, 22u64), x * 2.9, z * 2.9)
+            + 0.010 * noise2(seed_stream(s, 35u64), x * 7.2, z * 7.2)
+        d += w.dry * hd
+    }
+    if w.soil > 0.01 {
+        let hs = 0.050 * fbm2(seed_stream(s, 24u64), x * 0.95, z * 0.95, 2u64)
+            + 0.024 * noise2(seed_stream(s, 25u64), x * 3.3, z * 3.3)
+            + 0.010 * noise2(seed_stream(s, 36u64), x * 6.3, z * 6.3)
+        d += w.soil * hs
+    }
+    if w.rock > 0.01 {
+        let c1 = 1.0 - smoothstep(0.0, 0.022, std.f64.abs(noise2(seed_stream(s, 28u64), x * 0.11, z * 0.11) - 0.5))
+        let c2 = 1.0 - smoothstep(0.0, 0.018, std.f64.abs(noise2(seed_stream(s, 29u64), x * 0.50 + 7.0, z * 0.50 - 3.0) - 0.5))
+        let hr = 0.220 * fbm2(seed_stream(s, 26u64), x * 0.33, z * 0.33, 3u64)
+            + 0.075 * fbm2(seed_stream(s, 27u64), x * 1.35, z * 1.35, 2u64)
+            + 0.050 * noise2(seed_stream(s, 30u64), x * 3.1, z * 3.1)
+            + 0.020 * noise2(seed_stream(s, 37u64), x * 6.0, z * 6.0)
+            - c1 * 0.100 - c2 * 0.035
+        d += w.rock * hr
+    }
+    if w.gravel > 0.01 {
+        let hgv = 0.050 * noise2(seed_stream(s, 31u64), x * 2.5, z * 2.5)
+            + 0.035 * noise2(seed_stream(s, 32u64), x * 5.3, z * 5.3)
+            + 0.020 * noise2(seed_stream(s, 38u64), x * 6.2, z * 6.2)
+        d += w.gravel * hgv
+    }
+    if w.snow > 0.01 {
+        let hsn = 0.090 * fbm2(seed_stream(s, 33u64), x * 0.45, z * 0.45, 2u64)
+            + 0.028 * noise2(seed_stream(s, 34u64), x * 1.9, z * 1.9)
+            + 0.010 * noise2(seed_stream(s, 39u64), x * 4.2, z * 4.2)
+        d += w.snow * hsn
+    }
+    d * params.detail_m
+}
+
+// ---------------------------------------------------------------- chunk texture
+
+/// Baked material texture set for one chunk: `albedo_rgba` is sRGB RGBA (alpha
+/// 255), `normal_rgba` is linear RGBA with tangent-space normal in RGB
+/// (`n*0.5+0.5`, +X = +u, +Y = +v, +Z out) and **roughness packed in alpha**,
+/// `roughness_rgba` repeats roughness in R=G=B with alpha 255 for engines that
+/// prefer a separate map. All three are `w * h * 4` bytes.
+pub struct ChunkTex {
+    pub w: u64
+    pub h: u64
+    pub albedo_rgba: Vec<u8>
+    pub normal_rgba: Vec<u8>
+    pub roughness_rgba: Vec<u8>
+    pub mean_roughness: f32
+}
+
+/// Bakes the splat material for `chunk` (using `chunk.tex_w x chunk.tex_h`
+/// texels mapped through the chunk's polar ring mapping). Texel `(px, py)`
+/// samples world `(x, z)` at `u = (px + 0.5) / w`, `v = (py + 0.5) / h`.
+/// Albedo is sRGB, normal map is linear tangent-space micro detail (macro
+/// normals come from the mesh vertex normals), roughness in normal alpha and
+/// in `roughness_rgba`. Deterministic; pure.
+pub fn bake_chunk_material(
+    hf: Heightfield,
+    chunk: ChunkMesh,
+    params: MaterialParams,
+) -> ChunkTex {
+    let w = if chunk.tex_w < 4u64 { 4u64 } else { chunk.tex_w }
+    let h = if chunk.tex_h < 2u64 { 2u64 } else { chunk.tex_h }
+    let n = w * h
+    let albedo_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let normal_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let roughness_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let spec = RingSpec {
+        ring_id: chunk.ring_id,
+        r0: chunk.r0,
+        r1: chunk.r1,
+        radial_exp: chunk.radial_exp,
+        segments: chunk.segments,
+        rows: chunk.rows,
+        skirt_m: chunk.skirt_m,
+        tex_w: w,
+        tex_h: h,
+    }
+    let eps = 0.045
+    let rough_sum = 0.0
+    let py = 0u64
+    while py < h {
+        let v = (py.to_f64() + 0.5) / h.to_f64()
+        let px = 0u64
+        while px < w {
+            let u = (px.to_f64() + 0.5) / w.to_f64()
+            let (x, z) = ring_world_xz(spec, chunk.center_x, chunk.center_z, u, v)
+            let smp = splat_sample(hf, params, x, z)
+            let col = albedo_at(smp)
+            let rough = roughness_at(smp)
+            let rb = u8c(rough)
+            albedo_rgba.push(u8c(col[0]))
+            albedo_rgba.push(u8c(col[1]))
+            albedo_rgba.push(u8c(col[2]))
+            albedo_rgba.push(255u8)
+
+            // Tangent-space micro normal: finite differences of detail_h_at
+            // in world X/Z, projected onto the ring's (angle, radial) frame.
+            let d0 = detail_h_at(smp, x, z, params)
+            let ddx = (detail_h_at(smp, x + eps, z, params) - d0) / eps
+            let ddz = (detail_h_at(smp, x, z + eps, params) - d0) / eps
+            let th = u * 2.0 * std.f64.PI
+            let cth = std.f64.cos(th)
+            let sth = std.f64.sin(th)
+            let slope_t = ddx * cth + ddz * sth
+            let slope_b = ddx * sth - ddz * cth
+            let ntx = -slope_t * params.normal_strength
+            let nty = -slope_b * params.normal_strength
+            let len = std.f64.sqrt(ntx * ntx + nty * nty + 1.0)
+            normal_rgba.push(u8c(ntx / len * 0.5 + 0.5))
+            normal_rgba.push(u8c(nty / len * 0.5 + 0.5))
+            normal_rgba.push(u8c((1.0 / len) * 0.5 + 0.5))
+            normal_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(255u8)
+            rough_sum += rough
+            px += 1u64
+        }
+        py += 1u64
+    }
+    let mean = if n == 0u64 { 0.0 } else { rough_sum / n.to_f64() }
+    ChunkTex {
+        w: w,
+        h: h,
+        albedo_rgba: albedo_rgba,
+        normal_rgba: normal_rgba,
+        roughness_rgba: roughness_rgba,
+        mean_roughness: mean.to_f32(),
+    }
+}
+
+priv fn u8c(x: f64) -> u8 {
+    let v = clamp_f64(x, 0.0, 1.0)
+    (v * 255.0 + 0.5).to_u8()
+}
+
+/// PNG-ready image view of the baked albedo (`png.encode` it for fixtures).
+pub fn chunk_albedo_png(tex: ChunkTex) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.albedo_rgba.clone() }
+}
+
+/// PNG-ready image view of the baked tangent-space normal + roughness alpha.
+pub fn chunk_normal_png(tex: ChunkTex) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.normal_rgba.clone() }
+}
+
+/// PNG-ready image view of the separate roughness map (grayscale in RGB).
+pub fn chunk_rough_png(tex: ChunkTex) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.roughness_rgba.clone() }
+}
+
+/// Mean baked roughness (0..1) over the chunk; a handy scalar for gpu3d
+/// v0.12's per-draw `MeshOpts.roughness` when not sampling a roughness map.
+pub fn chunk_mean_roughness(tex: ChunkTex) -> f32 {
+    tex.mean_roughness
+}
+
+/// Raw bytes of all three maps (`w * h * 4 * 3`).
+pub fn chunk_tex_bytes(tex: ChunkTex) -> u64 {
+    tex.w * tex.h * 4u64 * 3u64
+}
+
+/// Raw bytes of the two maps gpu3d v0.12 needs (albedo + normal with packed
+/// roughness alpha): `w * h * 4 * 2`.
+pub fn chunk_tex_upload_bytes(tex: ChunkTex) -> u64 {
+    tex.w * tex.h * 4u64 * 2u64
+}
+
+/// Upload bytes plus a +33 % mip chain estimate.
+pub fn chunk_tex_mip_bytes(tex: ChunkTex) -> u64 {
+    let u = chunk_tex_upload_bytes(tex)
+    u + u / 3u64
+}
