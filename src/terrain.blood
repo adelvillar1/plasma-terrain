@@ -1,14 +1,18 @@
-/// terrain — procedural terrain library (L1 pure; deps geom, png).
+/// terrain — terrain library (L1 pure; deps geom, png).
 ///
-/// Heightfield: seeded multi-octave fBm + ridged multifractal + domain warp +
-/// terrace filter + grid thermal erosion, stored as an f32 height grid with
-/// bilinear `height_at`, `gradient_at`, `normal_at`, `slope_at` and
-/// `slope_deg_at` queries. Also `heightfield_from_dem` for app-supplied
-/// elevation arrays.
+/// Heightfield: primary path is the real-DEM grid (`DemGrid` in absolute
+/// metres -> `heightfield_from_dem_grid` bilinear upsample onto 1024² ±2500 m,
+/// with `base_elevation`/`relief_m` and optional ≤1 m micro-detail); the
+/// seeded multi-octave fBm + ridged multifractal + domain warp + terrace
+/// filter + grid thermal erosion generator (`heightfield_new`) stays as the
+/// fallback, and `heightfield_from_dem` remains the raw-array constructor.
+/// Queries: bilinear `height_at`, `gradient_at`, `normal_at`, `slope_at`,
+/// `slope_deg_at`, Catmull-Rom `height_smooth`.
 ///
-/// Meshes, per-chunk baked splat materials, road draping and placement helpers
-/// live in sibling files under the same `terrain` namespace. Pure and total:
-/// no services, no failures, no I/O.
+/// Meshes, per-chunk baked splat materials (albedo/normal/roughness/ORM),
+/// world-UV detail overlay, road draping, kerb/sidewalk ribbons and placement
+/// helpers live in sibling files under the same `terrain` namespace. Pure and
+/// total: no services, no failures, no I/O.
 namespace terrain
 
 // ---------------------------------------------------------------- hashing / noise

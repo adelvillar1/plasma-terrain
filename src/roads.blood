@@ -201,6 +201,67 @@ priv fn polyline_at(polyline_xz: [f64], d: f64) -> (f64, f64, f64, f64) {
     (lx, lz, 0.0, 1.0)
 }
 
+/// Densifies a flat control polyline with a uniform Catmull-Rom spline at
+/// roughly `step * 0.5` sample spacing. With `guard = true` every densified
+/// point is clamped to the local control segment's axis-aligned bounding box,
+/// which removes the uniform Catmull-Rom outward overshoot at sparse corners
+/// (KI-6 overshoot guard) while still passing through every control point.
+/// `drape_road` passes `guard = false` to keep its legacy shape; the kerb and
+/// sidewalk ribbons share the smoother with the guard on.
+priv fn catmull_densify(polyline_xz: [f64], step: f64, guard: bool) -> Vec<f64> {
+    let np = polyline_xz.len() / 2u64
+    let dense = Vec.with_capacity<f64>(0u64)
+    if np < 2u64 {
+        return dense
+    }
+    if np >= 3u64 {
+        let k = 0u64
+        while k + 1u64 < np {
+            let i0 = if k == 0u64 { 0u64 } else { k - 1u64 }
+            let i3 = if k + 2u64 < np { k + 2u64 } else { np - 1u64 }
+            let x0 = polyline_xz[i0 * 2u64]
+            let z0 = polyline_xz[i0 * 2u64 + 1u64]
+            let x1 = polyline_xz[k * 2u64]
+            let z1 = polyline_xz[k * 2u64 + 1u64]
+            let x2 = polyline_xz[(k + 1u64) * 2u64]
+            let z2 = polyline_xz[(k + 1u64) * 2u64 + 1u64]
+            let x3 = polyline_xz[i3 * 2u64]
+            let z3 = polyline_xz[i3 * 2u64 + 1u64]
+            let sdx = x2 - x1
+            let sdz = z2 - z1
+            let seg = std.f64.sqrt(sdx * sdx + sdz * sdz)
+            let m0 = if seg <= 1.0e-9 { 1.0 } else { std.f64.ceil(seg / (step * 0.5)) }
+            let m = if m0 < 1.0 { 1u64 } else { m0.to_u64() }
+            let lox = std.f64.min(x1, x2)
+            let hix = std.f64.max(x1, x2)
+            let loz = std.f64.min(z1, z2)
+            let hiz = std.f64.max(z1, z2)
+            let j = 0u64
+            while j < m {
+                let t = j.to_f64() / m.to_f64()
+                let px0 = catmull1(x0, x1, x2, x3, t)
+                let pz0 = catmull1(z0, z1, z2, z3, t)
+                let px = if guard { clamp_f64(px0, lox, hix) } else { px0 }
+                let pz = if guard { clamp_f64(pz0, loz, hiz) } else { pz0 }
+                dense.push(px)
+                dense.push(pz)
+                j += 1u64
+            }
+            k += 1u64
+        }
+        dense.push(polyline_xz[(np - 1u64) * 2u64])
+        dense.push(polyline_xz[(np - 1u64) * 2u64 + 1u64])
+    } else {
+        let k = 0u64
+        while k < np {
+            dense.push(polyline_xz[k * 2u64])
+            dense.push(polyline_xz[k * 2u64 + 1u64])
+            k += 1u64
+        }
+    }
+    dense
+}
+
 /// Drapes a road ribbon along `polyline_xz` (flat `[x0, z0, x1, z1, ...]`) on
 /// `hf`. `width_m` is the carriageway width (clamped to >= 0.2 m); `opts`
 /// adds shoulders, step, crown, shoulder drop and UV tiling. Every vertex
@@ -220,44 +281,18 @@ pub fn drape_road(
     let step = if opts.step_m > 0.25 { opts.step_m } else { 0.25 }
     // Optionally densify with a Catmull-Rom spline through the control points
     // so sparse polylines become smooth curves (no folded cross-sections at
-    // sharp corners).
-    let dense = Vec.with_capacity<f64>(0u64)
-    if opts.smooth && np >= 3u64 {
-        let k = 0u64
-        while k + 1u64 < np {
-            let i0 = if k == 0u64 { 0u64 } else { k - 1u64 }
-            let i3 = if k + 2u64 < np { k + 2u64 } else { np - 1u64 }
-            let x0 = polyline_xz[i0 * 2u64]
-            let z0 = polyline_xz[i0 * 2u64 + 1u64]
-            let x1 = polyline_xz[k * 2u64]
-            let z1 = polyline_xz[k * 2u64 + 1u64]
-            let x2 = polyline_xz[(k + 1u64) * 2u64]
-            let z2 = polyline_xz[(k + 1u64) * 2u64 + 1u64]
-            let x3 = polyline_xz[i3 * 2u64]
-            let z3 = polyline_xz[i3 * 2u64 + 1u64]
-            let sdx = x2 - x1
-            let sdz = z2 - z1
-            let seg = std.f64.sqrt(sdx * sdx + sdz * sdz)
-            let m0 = if seg <= 1.0e-9 { 1.0 } else { std.f64.ceil(seg / (step * 0.5)) }
-            let m = if m0 < 1.0 { 1u64 } else { m0.to_u64() }
-            let j = 0u64
-            while j < m {
-                let t = j.to_f64() / m.to_f64()
-                dense.push(catmull1(x0, x1, x2, x3, t))
-                dense.push(catmull1(z0, z1, z2, z3, t))
-                j += 1u64
-            }
-            k += 1u64
-        }
-        dense.push(polyline_xz[(np - 1u64) * 2u64])
-        dense.push(polyline_xz[(np - 1u64) * 2u64 + 1u64])
+    // sharp corners). Legacy bytes: no overshoot guard here (KI-6).
+    let dense = if opts.smooth {
+        catmull_densify(polyline_xz, step, false)
     } else {
+        let d0 = Vec.with_capacity<f64>(np * 2u64)
         let k = 0u64
         while k < np {
-            dense.push(polyline_xz[k * 2u64])
-            dense.push(polyline_xz[k * 2u64 + 1u64])
+            d0.push(polyline_xz[k * 2u64])
+            d0.push(polyline_xz[k * 2u64 + 1u64])
             k += 1u64
         }
+        d0
     }
     let dn = dense.len() / 2u64
     // Total arc length of the dense polyline (skips zero-length segments).
@@ -406,4 +441,386 @@ pub fn road_stripe_mask(dist_along_m: f64, dash_m: f64, gap_m: f64) -> f64 {
 pub fn road_marking_uv(opts: RoadOpts, across_u: f64, dist_along_m: f64) -> [f32; 2] {
     let tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
     [across_u.to_f32(), (dist_along_m / tile).to_f32()]
+}
+
+// ---------------------------------------------------------------- kerb + sidewalk ribbons
+
+/// Cross-section ribbon mesh (kerb prisms and sidewalk strips): interleaved
+/// xyz positions/normals, uv pairs, u32 triangle indices, world bounds, arc
+/// length and ribbon width. `tris == 0` / `verts == 0` for degenerate input.
+pub struct RibbonMesh {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u32>
+    pub tris: u64
+    pub verts: u64
+    /// Centerline arc length in metres.
+    pub length_m: f64
+    /// Ribbon cross-section width in metres.
+    pub width_m: f64
+    /// World bounds of all ribbon vertices.
+    pub bounds: Bounds
+}
+
+priv fn empty_ribbon() -> RibbonMesh {
+    RibbonMesh {
+        positions: Vec.with_capacity<f32>(0u64),
+        normals: Vec.with_capacity<f32>(0u64),
+        uvs: Vec.with_capacity<f32>(0u64),
+        indices: Vec.with_capacity<u32>(0u64),
+        tris: 0u64,
+        verts: 0u64,
+        length_m: 0.0,
+        width_m: 0.0,
+        bounds: Bounds.empty(),
+    }
+}
+
+/// Evenly resampled centerline with smoothed central-difference tangents
+/// (shared by the kerb/sidewalk ribbon builders; uses the guarded Catmull-Rom
+/// densifier so sparse corners do not overshoot).
+priv struct Centerline {
+    xs: Vec<f64>
+    zs: Vec<f64>
+    txs: Vec<f64>
+    tzs: Vec<f64>
+    total: f64
+    n: u64
+}
+
+priv fn sample_centerline(polyline_xz: [f64], step_m: f64) -> Centerline {
+    let xs = Vec.with_capacity<f64>(0u64)
+    let zs = Vec.with_capacity<f64>(0u64)
+    let txs = Vec.with_capacity<f64>(0u64)
+    let tzs = Vec.with_capacity<f64>(0u64)
+    let empty = Centerline { xs: xs, zs: zs, txs: txs, tzs: tzs, total: 0.0, n: 0u64 }
+    let np = polyline_xz.len() / 2u64
+    if np < 2u64 {
+        return empty
+    }
+    let step = if step_m > 0.25 { step_m } else { 0.25 }
+    let dense = catmull_densify(polyline_xz, step, true)
+    let dn = dense.len() / 2u64
+    let total = 0.0
+    let k = 0u64
+    while k + 1u64 < dn {
+        let dx = dense[(k + 1u64) * 2u64] - dense[k * 2u64]
+        let dz = dense[(k + 1u64) * 2u64 + 1u64] - dense[k * 2u64 + 1u64]
+        total += std.f64.sqrt(dx * dx + dz * dz)
+        k += 1u64
+    }
+    if total <= 1.0e-6 {
+        return empty
+    }
+    let n_seg = std.f64.ceil(total / step).to_u64()
+    let n_samples = if n_seg < 1u64 { 2u64 } else { n_seg + 1u64 }
+    let sx = Vec.with_capacity<f64>(n_samples)
+    let sz = Vec.with_capacity<f64>(n_samples)
+    let si = 0u64
+    while si < n_samples {
+        let d = total * si.to_f64() / (n_samples - 1u64).to_f64()
+        let (px, pz, _tx, _tz) = polyline_at(dense.view_of(), d)
+        sx.push(px)
+        sz.push(pz)
+        si += 1u64
+    }
+    let txv = Vec.with_capacity<f64>(n_samples)
+    let tzv = Vec.with_capacity<f64>(n_samples)
+    let sj = 0u64
+    while sj < n_samples {
+        let ip = if sj == 0u64 { 0u64 } else { sj - 1u64 }
+        let inx = if sj + 1u64 >= n_samples { n_samples - 1u64 } else { sj + 1u64 }
+        let dx = sx[inx] - sx[ip]
+        let dz = sz[inx] - sz[ip]
+        let tl = std.f64.sqrt(dx * dx + dz * dz)
+        let tx = if tl > 1.0e-9 { dx / tl } else { 0.0 }
+        let tz = if tl > 1.0e-9 { dz / tl } else { 1.0 }
+        txv.push(tx)
+        tzv.push(tz)
+        sj += 1u64
+    }
+    Centerline { xs: sx, zs: sz, txs: txv, tzs: tzv, total: total, n: n_samples }
+}
+
+/// Unit side vector for the ribbon convention (same as `drape_road`'s positive
+/// column offsets): heading tangent `(tx, tz)` gives side `(tz, -tx)`.
+/// Degenerate segments fall back to `(0, -1)`.
+priv fn side_of(tx: f64, tz: f64) -> (f64, f64) {
+    if tx * tx + tz * tz > 1.0e-18 {
+        (tz, -tx)
+    } else {
+        (0.0, -1.0)
+    }
+}
+
+/// Offsets a flat polyline `[x0, z0, x1, z1, ...]` sideways by `dist_m`
+/// metres, using miter joins at corners: the offset curve stays exactly
+/// `|dist_m|` from every segment (miter factor clamped to `1 / 0.35` so sharp
+/// spikes do not explode). Positive distance is toward the ribbon-side
+/// direction `(tz, -tx)` used by `drape_road` and the kerb/sidewalk helpers
+/// (heading +z offsets toward +x). NaN/zero-length inputs pass straight
+/// through; fewer than 2 points returns an empty vector. Deterministic.
+pub fn offset_polyline(polyline_xz: [f64], dist_m: f64) -> Vec<f64> {
+    let n = polyline_xz.len() / 2u64
+    let out = Vec.with_capacity<f64>(n * 2u64)
+    if n == 0u64 {
+        return out
+    }
+    if n == 1u64 || !std.f64.is_finite(dist_m) || dist_m == 0.0 {
+        let k = 0u64
+        while k < n {
+            out.push(polyline_xz[k * 2u64])
+            out.push(polyline_xz[k * 2u64 + 1u64])
+            k += 1u64
+        }
+        return out
+    }
+    let i = 0u64
+    while i < n {
+        let px = polyline_xz[i * 2u64]
+        let pz = polyline_xz[i * 2u64 + 1u64]
+        // Prev/next segment side normals.
+        let n1: (f64, f64) = if i == 0u64 {
+            let dx = polyline_xz[2u64] - px
+            let dz = polyline_xz[3u64] - pz
+            let l = std.f64.sqrt(dx * dx + dz * dz)
+            if l > 1.0e-9 { side_of(dx / l, dz / l) } else { (0.0, -1.0) }
+        } else {
+            let dx = px - polyline_xz[(i - 1u64) * 2u64]
+            let dz = pz - polyline_xz[(i - 1u64) * 2u64 + 1u64]
+            let l = std.f64.sqrt(dx * dx + dz * dz)
+            if l > 1.0e-9 { side_of(dx / l, dz / l) } else { (0.0, -1.0) }
+        }
+        let n2: (f64, f64) = if i + 1u64 >= n {
+            n1
+        } else {
+            let dx = polyline_xz[(i + 1u64) * 2u64] - px
+            let dz = polyline_xz[(i + 1u64) * 2u64 + 1u64] - pz
+            let l = std.f64.sqrt(dx * dx + dz * dz)
+            if l > 1.0e-9 { side_of(dx / l, dz / l) } else { n1 }
+        }
+        let mx = n1.0 + n2.0
+        let mz = n1.1 + n2.1
+        let ml = std.f64.sqrt(mx * mx + mz * mz)
+        let ux = if ml > 1.0e-9 { mx / ml } else { n1.0 }
+        let uz = if ml > 1.0e-9 { mz / ml } else { n1.1 }
+        let cos_half = ux * n1.0 + uz * n1.1
+        let clamp_dot = if cos_half < 0.35 { 0.35 } else { cos_half }
+        let scale = dist_m / clamp_dot
+        out.push(px + ux * scale)
+        out.push(pz + uz * scale)
+        i += 1u64
+    }
+    out
+}
+
+/// `u` tile length (metres) along the kerb ribbon length.
+pub const KERB_UV_TILE_M: f64 = 8.0
+
+/// Raised kerb ribbon along a road-edge polyline: an L-prism strip whose
+/// cross-section has 6 vertices (road-side bottom, road-side top, top inner,
+/// top outer, outer top, outer bottom) and 3 quads (inner vertical face, top
+/// face, outer vertical face) per centerline step. `width_m` clamps to the
+/// `0.15..=0.30` kerb range, `height_m` clamps to `0.02..=0.50`, and every
+/// vertex height is `height_at(hf, wx, wz) + lift_m` (+ `height_m` on the top
+/// faces, - 0.02 m on the buried bottoms) sampled through the shared guarded
+/// `drape_road` smoothing. `u = along / KERB_UV_TILE_M` (length runs along
+/// U), `v` = profile slot `0..1`; step 2 m, so 100 m = 50 segments = 300
+/// tris / 306 verts (plus one sample per end). Faces are outward-wound
+/// (inner face toward -side / the road, top +Y, outer face +side). Degenerate
+/// polylines return an empty ribbon.
+pub fn kerb_ribbon_mesh(
+    hf: Heightfield,
+    polyline_xz: [f64],
+    width_m: f64,
+    height_m: f64,
+    lift_m: f64,
+) -> RibbonMesh {
+    let w = clamp_f64(width_m, 0.15, 0.30)
+    let kh = clamp_f64(height_m, 0.02, 0.50)
+    let cl = sample_centerline(polyline_xz, 2.0)
+    if cl.n < 2u64 {
+        return empty_ribbon()
+    }
+    let cols = 6u64
+    let n = cl.n
+    let positions = Vec.with_capacity<f32>(n * cols * 3u64)
+    let normals = Vec.with_capacity<f32>(n * cols * 3u64)
+    let uvs = Vec.with_capacity<f32>(n * cols * 2u64)
+    let indices = Vec.with_capacity<u32>((n - 1u64) * 6u64 * 3u64)
+    let mut_b = Bounds.empty()
+    let si = 0u64
+    while si < n {
+        let d = cl.total * si.to_f64() / (n - 1u64).to_f64()
+        let cx = cl.xs[si]
+        let cz = cl.zs[si]
+        let tx = cl.txs[si]
+        let tz = cl.tzs[si]
+        let (sx, sz) = side_of(tx, tz)
+        let x0 = cx
+        let z0 = cz
+        let x1 = cx + sx * w
+        let z1 = cz + sz * w
+        let g0 = height_at(hf, x0, z0)
+        let g1 = height_at(hf, x1, z1)
+        let y_in_bot = g0 + lift_m - 0.02
+        let y_in_top = g0 + lift_m + kh
+        let y_out_top = g1 + lift_m + kh
+        let y_out_bot = g1 + lift_m - 0.02
+        let nin = normal_at(hf, x0, z0)
+        let nout = normal_at(hf, x1, z1)
+        let u = d / KERB_UV_TILE_M
+        // 6 profile vertices.
+        let px: [f64; 6] = [x0, x0, x0, x1, x1, x1]
+        let py: [f64; 6] = [y_in_bot, y_in_top, y_in_top, y_out_top, y_out_top, y_out_bot]
+        let pz: [f64; 6] = [z0, z0, z0, z1, z1, z1]
+        let nx: [f64; 6] = [-sx, -sx, nin[0], nout[0], sx, sx]
+        let ny: [f64; 6] = [0.0, 0.0, nin[1], nout[1], 0.0, 0.0]
+        let nz: [f64; 6] = [-sz, -sz, nin[2], nout[2], sz, sz]
+        let c = 0u64
+        while c < cols {
+            positions.push(px[c].to_f32())
+            positions.push(py[c].to_f32())
+            positions.push(pz[c].to_f32())
+            normals.push(nx[c].to_f32())
+            normals.push(ny[c].to_f32())
+            normals.push(nz[c].to_f32())
+            uvs.push(u.to_f32())
+            uvs.push((c.to_f64() / (cols - 1u64).to_f64()).to_f32())
+            if px[c] < mut_b.min_x { mut_b.min_x = px[c] }
+            if px[c] > mut_b.max_x { mut_b.max_x = px[c] }
+            if pz[c] < mut_b.min_z { mut_b.min_z = pz[c] }
+            if pz[c] > mut_b.max_z { mut_b.max_z = pz[c] }
+            if py[c] < mut_b.min_y { mut_b.min_y = py[c] }
+            if py[c] > mut_b.max_y { mut_b.max_y = py[c] }
+            c += 1u64
+        }
+        si += 1u64
+    }
+    let row = 0u64
+    while row + 1u64 < n {
+        let pairs: [u64; 3] = [0u64, 2u64, 4u64]
+        let pi = 0u64
+        while pi < 3u64 {
+            let c = pairs[pi]
+            let a0 = row * cols + c
+            let a1 = a0 + 1u64
+            let b0 = (row + 1u64) * cols + c
+            let b1 = b0 + 1u64
+            indices.push(a0.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(a1.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(b1.to_u32())
+            indices.push(a1.to_u32())
+            pi += 1u64
+        }
+        row += 1u64
+    }
+    RibbonMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: (n - 1u64) * 6u64,
+        verts: n * cols,
+        length_m: cl.total,
+        width_m: w,
+        bounds: mut_b,
+    }
+}
+
+/// Draped sidewalk strip beside a road: 3 columns per centerline step (curb
+/// edge at the polyline, crown at mid-width, outer edge), 2 quads / 4 tris per
+/// step. `width_m` clamps to the `1.7..=2.2` m sidewalk range; edge heights are
+/// `height_at(hf, wx, wz) + lift_m`, mid height adds `crown_m` (clamped
+/// `>= 0`). With `lift_m == height_m` of `kerb_ribbon_mesh` the curb edge joins
+/// the kerb top flush. `u` runs 0..1 across (0 curb edge, 0.5 crown, 1 outer),
+/// `v = along / 8 m`; step 2 m, so 100 m = 50 segments = 200 tris / 153 verts.
+/// Upward-wound, normals from `normal_at`. Empty for degenerate polylines.
+pub fn sidewalk_ribbon_mesh(
+    hf: Heightfield,
+    polyline_xz: [f64],
+    width_m: f64,
+    lift_m: f64,
+    crown_m: f64,
+) -> RibbonMesh {
+    let w = clamp_f64(width_m, 1.7, 2.2)
+    let crown = if crown_m > 0.0 { crown_m } else { 0.0 }
+    let cl = sample_centerline(polyline_xz, 2.0)
+    if cl.n < 2u64 {
+        return empty_ribbon()
+    }
+    let cols = 3u64
+    let n = cl.n
+    let positions = Vec.with_capacity<f32>(n * cols * 3u64)
+    let normals = Vec.with_capacity<f32>(n * cols * 3u64)
+    let uvs = Vec.with_capacity<f32>(n * cols * 2u64)
+    let indices = Vec.with_capacity<u32>((n - 1u64) * 4u64 * 3u64)
+    let mut_b = Bounds.empty()
+    let offsets: [f64; 3] = [0.0, w * 0.5, w]
+    let si = 0u64
+    while si < n {
+        let d = cl.total * si.to_f64() / (n - 1u64).to_f64()
+        let cx = cl.xs[si]
+        let cz = cl.zs[si]
+        let tx = cl.txs[si]
+        let tz = cl.tzs[si]
+        let (sx, sz) = side_of(tx, tz)
+        let c = 0u64
+        while c < cols {
+            let o = offsets[c]
+            let wx = cx + sx * o
+            let wz = cz + sz * o
+            let extra = if c == 1u64 { crown } else { 0.0 }
+            let wy = height_at(hf, wx, wz) + lift_m + extra
+            let nn = normal_at(hf, wx, wz)
+            positions.push(wx.to_f32())
+            positions.push(wy.to_f32())
+            positions.push(wz.to_f32())
+            normals.push(nn[0].to_f32())
+            normals.push(nn[1].to_f32())
+            normals.push(nn[2].to_f32())
+            uvs.push((c.to_f64() / 2.0).to_f32())
+            uvs.push((d / KERB_UV_TILE_M).to_f32())
+            if wx < mut_b.min_x { mut_b.min_x = wx }
+            if wx > mut_b.max_x { mut_b.max_x = wx }
+            if wz < mut_b.min_z { mut_b.min_z = wz }
+            if wz > mut_b.max_z { mut_b.max_z = wz }
+            if wy < mut_b.min_y { mut_b.min_y = wy }
+            if wy > mut_b.max_y { mut_b.max_y = wy }
+            c += 1u64
+        }
+        si += 1u64
+    }
+    let row = 0u64
+    while row + 1u64 < n {
+        let c = 0u64
+        while c + 1u64 < cols {
+            let a0 = row * cols + c
+            let a1 = a0 + 1u64
+            let b0 = (row + 1u64) * cols + c
+            let b1 = b0 + 1u64
+            indices.push(a0.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(a1.to_u32())
+            indices.push(b0.to_u32())
+            indices.push(b1.to_u32())
+            indices.push(a1.to_u32())
+            c += 1u64
+        }
+        row += 1u64
+    }
+    RibbonMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: (n - 1u64) * 4u64,
+        verts: n * cols,
+        length_m: cl.total,
+        width_m: w,
+        bounds: mut_b,
+    }
 }

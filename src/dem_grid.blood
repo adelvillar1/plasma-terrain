@@ -1,0 +1,221 @@
+/// DEM-grid heightfield path for `terrain` (Wave 10 / Decision 16): a plain
+/// f32 elevation grid in absolute metres (`DemGrid`) is bilinearly resampled
+/// onto the 1024² ±2500 m terrain grid. No decoder or georeferencing lives
+/// here — the consumer decodes terrarium/DEM tiles into a `DemGrid` and calls
+/// `heightfield_from_dem_grid`; heights stay absolute, and
+/// `base_elevation`/`relief_m` expose the observer's real elevation and the
+/// area relief. The procedural generator (`heightfield_new`) stays as the
+/// fallback path.
+namespace terrain
+
+/// Target side length of the resampled heightfield grid (1024²).
+pub const DEM_TARGET_GRID_N: u64 = 1024u64
+
+/// Half extent of the resampled heightfield in metres (±2500 m square).
+pub const DEM_TARGET_HALF_EXTENT_M: f64 = 2500.0
+
+/// Base wavelength (metres) of the optional sub-DEM micro-detail noise.
+pub const DEM_MICRO_WAVELENGTH_M: f64 = 110.0
+
+/// A caller-supplied regular elevation grid in **absolute metres**.
+/// `heights` is row-major with Z as the outer index (`heights[iz * w + ix]`).
+/// Node `(ix, iz)` sits at world `(origin_x + ix * cell_m, origin_z + iz * cell_m)`,
+/// so `origin_x`/`origin_z` are the world position of the grid's first node
+/// (its north-west corner under the +x east / +z south convention).
+pub struct DemGrid {
+    pub w: u64
+    pub h: u64
+    pub origin_x: f64
+    pub origin_z: f64
+    pub cell_m: f64
+    pub heights: Vec<f32>
+}
+
+/// True when `grid` has valid dimensions, positive finite cell size, a
+/// height count matching `w * h`, and only finite heights.
+pub fn dem_grid_valid(grid: DemGrid) -> bool {
+    if grid.w < 2u64 || grid.h < 2u64 || !(grid.cell_m > 0.0) {
+        return false
+    }
+    if !std.f64.is_finite(grid.cell_m) || !std.f64.is_finite(grid.origin_x) || !std.f64.is_finite(grid.origin_z) {
+        return false
+    }
+    if grid.heights.len() != grid.w * grid.h {
+        return false
+    }
+    let k = 0u64
+    while k < grid.heights.len() {
+        if !std.f32.is_finite(grid.heights[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Bilinear sample of `grid` at world `(x, z)`, clamped to the grid border.
+priv fn dem_grid_sample(grid: DemGrid, x: f64, z: f64) -> f64 {
+    let w = grid.w
+    let h = grid.h
+    let fx = clamp_f64((x - grid.origin_x) / grid.cell_m, 0.0, (w - 1u64).to_f64())
+    let fz = clamp_f64((z - grid.origin_z) / grid.cell_m, 0.0, (h - 1u64).to_f64())
+    let xf = std.f64.floor(fx)
+    let zf = std.f64.floor(fz)
+    let ix0 = if xf.to_i64() >= (w - 1u64).to_i64() { w - 2u64 } else { xf.to_u64() }
+    let iz0 = if zf.to_i64() >= (h - 1u64).to_i64() { h - 2u64 } else { zf.to_u64() }
+    let tx = if xf.to_i64() >= (w - 1u64).to_i64() { 1.0 } else { fx - xf }
+    let tz = if zf.to_i64() >= (h - 1u64).to_i64() { 1.0 } else { fz - zf }
+    let h00 = grid.heights[iz0 * w + ix0].to_f64()
+    let h10 = grid.heights[iz0 * w + ix0 + 1u64].to_f64()
+    let h01 = grid.heights[(iz0 + 1u64) * w + ix0].to_f64()
+    let h11 = grid.heights[(iz0 + 1u64) * w + ix0 + 1u64].to_f64()
+    let hx0 = h00 + (h10 - h00) * tx
+    let hx1 = h01 + (h11 - h01) * tx
+    hx0 + (hx1 - hx0) * tz
+}
+
+/// Minimal flat 2×2 heightfield used when a `DemGrid` is invalid.
+priv fn dem_flat_fallback() -> Heightfield {
+    let hs = Vec.with_capacity<f32>(4u64)
+    let i = 0u64
+    while i < 4u64 {
+        hs.push(0.0)
+        i += 1u64
+    }
+    match heightfield_from_dem(hs, 0.0, 0.0, 1.0, 2u64) {
+        .Some(v) => v,
+        .None => Heightfield {
+            params: HeightParams.default(),
+            origin_x: 0.0,
+            origin_z: 0.0,
+            half_extent_m: 1.0,
+            grid_n: 2u64,
+            cell_m: 2.0,
+            heights: Vec.with_capacity<f32>(0u64),
+            min_h: 0.0,
+            max_h: 0.0,
+        },
+    }
+}
+
+/// Builds the canonical 1024² ±2500 m `Heightfield` from a `DemGrid` by
+/// bilinear resampling onto the terrain grid (cell 4.8876 m). Heights are
+/// stored in **absolute metres** (no base subtraction): `base_elevation(hf)`
+/// is the real elevation at the grid centre. The target centre is the DEM
+/// grid's geometric centre (`origin + 0.5*(n-1)*cell`); deterministic and
+/// pure. Invalid grids (dimension mismatch, non-positive cell, non-finite
+/// height) return a flat 2×2 zero heightfield rather than inventing relief.
+pub fn heightfield_from_dem_grid(grid: DemGrid) -> Heightfield {
+    if !dem_grid_valid(grid) {
+        return dem_flat_fallback()
+    }
+    let n = DEM_TARGET_GRID_N
+    let half = DEM_TARGET_HALF_EXTENT_M
+    let centre_x = grid.origin_x + 0.5 * (grid.w - 1u64).to_f64() * grid.cell_m
+    let centre_z = grid.origin_z + 0.5 * (grid.h - 1u64).to_f64() * grid.cell_m
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let x0 = centre_x - half
+    let z0 = centre_z - half
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = z0 + iz.to_f64() * cell
+        let ix = 0u64
+        while ix < n {
+            let x = x0 + ix.to_f64() * cell
+            let h = dem_grid_sample(grid, x, z)
+            hs.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    match heightfield_from_dem(hs, centre_x, centre_z, half, n) {
+        .Some(v) => v,
+        .None => dem_flat_fallback(),
+    }
+}
+
+/// Zero-mean sub-DEM micro-detail noise in metres at `(x, z)`: 3-octave value
+/// fBm with a ~110 m base wavelength scaled to `±amplitude_m`. `amplitude_m <= 0`
+/// returns 0; positive amplitudes are clamped to 1.0 m (the DEM-faithful
+/// budget — real relief comes from the DEM, this only breaks up flat spots
+/// below DEM resolution).
+pub fn dem_micro_detail_at(seed: u64, x: f64, z: f64, amplitude_m: f64) -> f64 {
+    let amp = clamp_f64(amplitude_m, 0.0, 1.0)
+    if !(amp > 0.0) {
+        return 0.0
+    }
+    let n = fbm2(seed, x / DEM_MICRO_WAVELENGTH_M, z / DEM_MICRO_WAVELENGTH_M, 3u64)
+    (n - 0.5) * 2.0 * amp
+}
+
+/// Returns a copy of `hf` with optional sub-DEM micro-detail added at every
+/// grid node (`amp_m` clamped to `[0, 1]`, `0` = off and byte-identical
+/// heights). The noise is deterministic in `(seed, node world position)` and
+/// bounded by `±amp_m`, so the result stays within `amp_m` of the DEM
+/// heightfield everywhere (including between nodes, by bilinear convexity).
+pub fn dem_micro_detail(hf: Heightfield, amp_m: f64, seed: u64) -> Heightfield {
+    let n = hf.grid_n
+    let amp = clamp_f64(amp_m, 0.0, 1.0)
+    if n < 2u64 || hf.heights.len() != n * n {
+        return Heightfield {
+            params: hf.params,
+            origin_x: hf.origin_x,
+            origin_z: hf.origin_z,
+            half_extent_m: hf.half_extent_m,
+            grid_n: hf.grid_n,
+            cell_m: hf.cell_m,
+            heights: hf.heights.clone(),
+            min_h: hf.min_h,
+            max_h: hf.max_h,
+        }
+    }
+    let heights = Vec.with_capacity<f32>(n * n)
+    let min_h = std.f64.INFINITY
+    let max_h = std.f64.NEG_INFINITY
+    let x0 = hf.origin_x - hf.half_extent_m
+    let z0 = hf.origin_z - hf.half_extent_m
+    let iz = 0u64
+    while iz < n {
+        let z = z0 + iz.to_f64() * hf.cell_m
+        let ix = 0u64
+        while ix < n {
+            let x = x0 + ix.to_f64() * hf.cell_m
+            let k = iz * n + ix
+            let h = hf.heights[k].to_f64() + dem_micro_detail_at(seed, x, z, amp)
+            let hv = h.to_f32()
+            heights.push(hv)
+            let d = hv.to_f64()
+            if d < min_h { min_h = d }
+            if d > max_h { max_h = d }
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let mn = if min_h == std.f64.INFINITY { 0.0 } else { min_h }
+    let mx = if max_h == std.f64.NEG_INFINITY { 0.0 } else { max_h }
+    Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: n,
+        cell_m: hf.cell_m,
+        heights: heights,
+        min_h: mn,
+        max_h: mx,
+    }
+}
+
+/// Observer base elevation in metres: the heightfield height at its grid
+/// centre (`origin_x, origin_z`). With `heightfield_from_dem_grid` this is
+/// the real DEM elevation at the area's centre; the consumer computes world
+/// `y = ground_y + height_at(hf, x, z) - base_elevation(hf)`.
+pub fn base_elevation(hf: Heightfield) -> f64 {
+    height_at(hf, hf.origin_x, hf.origin_z)
+}
+
+/// Area relief as `(min_h, max_h)` in metres (absolute heights).
+pub fn relief_m(hf: Heightfield) -> (f64, f64) {
+    (hf.min_h, hf.max_h)
+}

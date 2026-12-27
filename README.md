@@ -1,28 +1,35 @@
 # terrain
 
-Use when you need deterministic procedural terrain as data for a 3D app:
-seeded fBm/ridged heightfields with analytic height/slope/normal queries,
-crack-free polar-ring chunked LOD meshes (5 rings, ~41.7k tris), per-chunk
-splat material baking (muted grass / dry grass / soil / rock / gravel /
-altitude snow with micro albedo, tangent normal detail and roughness), draped
-road ribbons with marking helpers, and placement/density helpers for trees,
-buildings and ground cover. Pure L1 library; no GPU, I/O, services or
-failures.
+Use when you need deterministic terrain as data for a 3D app: heightfields
+from a **real DEM grid in absolute metres** (`DemGrid` →
+`heightfield_from_dem_grid`, with `base_elevation`/`relief_m` and optional
+≤1 m micro-detail) or the seeded procedural fallback (fBm/ridged heightfields
+with analytic height/slope/normal queries), crack-free polar-ring chunked LOD
+meshes (5 rings, 105,376 tris), per-chunk splat material baking (muted grass /
+dry grass / soil / rock / gravel / altitude snow with micro albedo, tangent
+normal detail, roughness and **ORM** maps), a tileable 512² **detail-overlay**
+texture (gpu3d v0.13 slot 9, world-UV 32 m tile), draped road ribbons with
+marking helpers, **kerb / sidewalk ribbons + polyline offset** for road edges,
+and placement/density helpers for trees, buildings and ground cover. Pure L1
+library; no GPU, I/O, services or failures.
 
-Status: **v0.2.0** (Blood 0.0.19, macOS arm64). Pure library: no `needs`, no
+Status: **v0.3.0** (Blood 0.0.19, macOS arm64). Pure library: no `needs`, no
 failures, no I/O. Dependencies `geom` and `png` (`Dep { name: "geom" }`,
 `Dep { name: "png" }`; `png` is only used for `png.Image` return types —
-callers call `png.encode`). No app/sky vocabulary.
+callers call `png.encode`). No app/sky vocabulary, no `dem` dependency (plain
+f32 grid input).
 
 ## Contract
 
 Everything lives in `namespace terrain` across `src/terrain.blood` (noise +
-heightfield + queries), `src/mesh.blood` (polar ring LOD meshes), 
-`src/material.blood` (splat + baked chunk textures), `src/roads.blood` (draped
-roads + markings + road distance) and `src/placement.blood` (point rules,
-density maps, building pads). World units are metres, +Y up; X/Z are the ground
-plane. All outputs are deterministic for the given params/seed/arguments;
-fixtures pin the outputs (`tests/fixtures/NOTES.md`).
+heightfield + queries), `src/dem_grid.blood` (DEM-grid heightfield path),
+`src/mesh.blood` (polar ring LOD meshes), `src/material.blood` (splat + baked
+chunk textures + ORM + detail overlay), `src/roads.blood` (draped roads +
+markings + road distance + kerb/sidewalk ribbons + polyline offset) and
+`src/placement.blood` (point rules, density maps, building pads). World units
+are metres, +Y up; X/Z are the ground plane. All outputs are deterministic for
+the given params/seed/arguments; fixtures pin the outputs
+(`tests/fixtures/NOTES.md`).
 
 ### Noise and math helpers (`src/terrain.blood`)
 
@@ -97,6 +104,48 @@ mean 0.081 (`1 - n.y`), max 0.42. Small 65² ±600 m eroded signature is pinned
 in `tests/fixtures/terrain_measured.json` (`min -18.88158`, `max 175.0533`,
 `slope_mean 0.081118`).
 
+### DEM-grid heightfield path (`src/dem_grid.blood`, primary — Decision 16)
+
+Real elevation comes from the consumer's decoded terrarium/DEM tiles packed
+into a plain f32 grid — no decoder, georeferencing or `dem` dependency lives
+in this library.
+
+- `pub const DEM_TARGET_GRID_N: u64 = 1024`, `DEM_TARGET_HALF_EXTENT_M = 2500.0`,
+  `DEM_MICRO_WAVELENGTH_M = 110.0`.
+- `pub struct DemGrid { w, h, origin_x, origin_z, cell_m, heights: Vec<f32> }`
+  — absolute metres, row-major Z outer (`heights[iz * w + ix]`); node
+  `(ix, iz)` sits at `(origin_x + ix * cell_m, origin_z + iz * cell_m)`
+  (origin = first/north-west node).
+- `dem_grid_valid(grid) -> bool` — `w, h >= 2`, finite positive `cell_m`,
+  finite origins, `heights.len() == w * h`, all heights finite.
+- `heightfield_from_dem_grid(grid) -> Heightfield` — bilinearly resamples the
+  grid onto the canonical **1024² ±2500 m** terrain grid (cell 4.8876 m,
+  target centre = the DEM grid's geometric centre), heights stored in
+  **absolute metres**. Deterministic; invalid grids return a flat 2×2 zero
+  heightfield (never invents relief). Consumer seats world
+  `y = ground_y + height_at(hf, x, z) - base_elevation(hf)`.
+- `base_elevation(hf) -> f64` — height at the grid centre (`origin_x, origin_z`),
+  the observer's real elevation.
+- `relief_m(hf) -> (f64, f64)` — `(min_h, max_h)` in metres.
+- `dem_micro_detail_at(seed, x, z, amplitude_m) -> f64` — zero-mean 3-octave
+  value fBm at ~110 m wavelength, `±amplitude_m`, amp clamped `0..=1 m`.
+- `dem_micro_detail(hf, amp_m, seed) -> Heightfield` — returns a copy with
+  micro-detail added at every grid node (`amp_m` clamped `0..=1`, `0` = off
+  and byte-identical heights); bounded by `±amp_m` everywhere, deterministic
+  in `(seed, world node position)`.
+
+Fixtures (`tests/fixtures/dem/{chicago,golden}_z14_512.f32`, 1 MiB each,
+512² downsample of the real Mapzen z14 terrarium grids; provenance in
+`tests/fixtures/dem/NOTES.md`): Chicago (flat lakefront) relief **12.05 m**,
+base **181.303 m**, steep (`> 10°`) fraction 0.26 %; Golden CO (hills) relief
+**546.30 m**, base **1729.548 m**, steep fraction 44.8 %, max slope > 45°.
+Resampled `height_at` vs 250 fixture sample points: max error **0.015 m**
+Chicago / **0.130 m** Golden (tolerance `cell + 2 m` = 6.89 m output / 11.78 m
+fixture cell). Resample cost **~5.7 ms** per fixture (release). Micro-detail
+amp 1.0: mean abs 0.245 m / max 0.798 m. The procedural `heightfield_new`
+above remains the documented fallback when no DEM is available (and
+`heightfield_from_dem` the raw-array legacy constructor).
+
 ### Chunked LOD ring meshes (`src/mesh.blood`)
 
 `@derive(Copy, Eq) pub struct RingSpec { ring_id, r0, r1, radial_exp, segments, rows, skirt_m, tex_w, tex_h }`
@@ -111,15 +160,18 @@ texture dims `tex_w x tex_h`.
 | 0 | micro | 0.5–16 | 2.0 | 160 | 12 | 3 | 1024×1024 | 4,320 | 2,255 |
 | 1 | detail | 16–60 | 1.4 | 192 | 18 | 8 | 1024×1024 | 7,680 | 4,053 |
 | 2 | near | 60–400 | 1.5 | 176 | 56 | 14 | 1024×512 | 20,416 | 10,443 |
-| 3 | mid | 400–900 | 1.0 | 320 | 24 | 22 | 1024×256 | 16,640 | 8,667 |
-| 4 | far | 900–2500 | 1.0 | 384 | 18 | 36 | 512×128 | 15,360 | 8,085 |
-| — | **total** | — | — | — | — | — | — | **64,416** | **33,503** |
+| 3 | mid | 400–900 | 1.0 | 320 | 32 | 22 | 1024×256 | 21,760 | 11,235 |
+| 4 | far | 900–2500 | 1.0 | 512 | 48 | 36 | 1024×256 | 51,200 | 26,163 |
+| — | **total** | — | — | — | — | — | — | **105,376** | **54,149** |
 
-  Grid triangles: 59,648; centre-cap fan (ring 0): 160; skirts: 4,608
-  (ring 0 outer only + rings 1–4 inner and outer). Mesh build ~1.4 ms. v0.2.0
-  doubles the micro/detail/near texel resolution (1024² micro 0.5–16 m, 1024²
-  detail 16–60 m, 1024×512 near) and raises the far ring to 384 segments ×
-  18 rows for a smoother 0.9–2.5 km silhouette.
+  Grid triangles: 100,096; centre-cap fan (ring 0): 160; skirts: 5,120
+  (ring 0 outer only + rings 1–4 inner and outer). Mesh build ~2.9 ms. v0.3.0
+  raises the far ring to **512 segments × 48 rows** with a 1024×256 texture
+  (~11 m arc at the inner rim, ~34 m radial rows) and the mid ring to
+  320×32; shadow/rim silhouette probe: far-ring max rim chord height error
+  drops **15.52 → 10.36 m (−33 %)** on the default heightfield and **9.09 →
+  6.47 m (−29 %)** on the 65² test heightfield; seam chord gaps stay below
+  skirt depths (0.054 / 0.296 / 2.90 / 3.71 m).
 - `ring_radius(spec: RingSpec, v: f64) -> f64`,
   `ring_world_xz(spec: RingSpec, center_x: f64, center_z: f64, u: f64, v: f64) -> (f64, f64)`
   — the polar mapping shared by mesh and material baking
@@ -144,7 +196,7 @@ texture dims `tex_w x tex_h`.
 **Crack-free seams (documented mechanism):** adjacent ring boundaries share
 the same radius `r1 == next r0` but different angular segmentation, so chord
 heights differ from the true surface by up to `max_chord_gap_m` (measured
-0.05 / 0.30 / 2.90 / 7.93 m at radius 16 / 60 / 400 / 900 m). Every ring
+0.05 / 0.30 / 2.90 / 3.71 m at radius 16 / 60 / 400 / 900 m). Every ring
 drops a skirt apron (`skirt_m`: 3 / 8 / 14 / 22 / 36 m) clamped at the same
 boundary vertices, facing inward; every gap is covered by the *smaller* of the
 two skirt depths (always `gap < skirt` with 3.4× margin at radius 900 m and
@@ -168,11 +220,15 @@ fan (not a degenerate ring) to avoid polar pinching.
   snow by altitude minus slope with noise breakup; dry grass by low-frequency
   regional noise (crisp thresholded edge, `dry_bias`); soil breaks; thin
   flat-ground sinuous gravel/path bands; grass as the remainder.
-- `pub struct ChunkTex { w, h, albedo_rgba, normal_rgba, roughness_rgba, mean_roughness }`
+- `pub struct ChunkTex { w, h, albedo_rgba, normal_rgba, roughness_rgba, orm_rgba, mean_roughness }`
   — `w*h*4` bytes each: albedo sRGB RGBA (alpha 255); normal linear RGBA
   tangent-space micro-detail normal (`n*0.5+0.5`, +X=+u, +Y=+v, +Z out) with
   **roughness packed in alpha**; `roughness_rgba` repeats roughness in RGB
-  with alpha 255 for engines preferring a separate map.
+  with alpha 255 for engines preferring a separate map; **`orm_rgba` (v0.3.0)**
+  is the gpu3d v0.13 ORM map at the same dimensions: R = AO in `0.6..1.0`
+  (slope agent + rock crack/seam crevices + soil hollows; flat open ground
+  ~1.0, steep rock ~0.80), G = roughness (identical to the normal/roughness
+  maps), B = metal `0`, A = 255.
 - `bake_chunk_material(hf: Heightfield, chunk: ChunkMesh, params: MaterialParams) -> ChunkTex`
   — samples texel `(px,py)` at polar `u=(px+0.5)/w`, `v=(py+0.5)/h` via
   `ring_world_xz`. Albedo: lightened, desaturated natural palette (grass
@@ -187,28 +243,52 @@ fan (not a degenerate ring) to avoid polar pinching.
   chunks differ naturally (anti-tiling); same chunk re-bakes byte-identically.
 - `chunk_albedo_png(tex: ChunkTex) -> png.Image`,
   `chunk_normal_png(tex: ChunkTex) -> png.Image`,
-  `chunk_rough_png(tex: ChunkTex) -> png.Image` — PNG-ready images for
+  `chunk_rough_png(tex: ChunkTex) -> png.Image`,
+  `chunk_orm_png(tex: ChunkTex) -> png.Image` (v0.3.0) — PNG-ready images for
   `png.encode`.
 - `chunk_mean_roughness(tex: ChunkTex) -> f32` — mean baked roughness, handy
   as gpu3d's scalar `MeshOpts.roughness`.
-- `chunk_tex_bytes(tex) -> u64` (`w*h*4*3`),
-  `chunk_tex_upload_bytes(tex) -> u64` (`w*h*4*2` albedo+normal),
+- `chunk_tex_bytes(tex) -> u64` (`w*h*4*4`: albedo, normal, roughness, ORM),
+  `chunk_tex_upload_bytes(tex) -> u64` (`w*h*4*3`: albedo + normal + ORM),
   `chunk_tex_mip_bytes(tex) -> u64` (upload + 33 %).
 
-Measured default bake (release, macOS arm64): **~1061 ms total** for the five
-rings (micro 435 ms for 1024², detail 364 ms for 1024², near 161 ms for
-1024×512, mid 80 ms for 1024×256, far 21 ms for 512×128). Albedo stats: luma
+Measured default bake (release, macOS arm64): **~1,160 ms total** for the five
+rings with ORM (micro 1024² ~444 ms, detail 1024² ~370 ms, near 1024×512
+~166 ms, mid 1024×256 ~83 ms, far 1024×256 ~85 ms). Albedo stats: luma
 mean 0.37–0.48, std 0.06–0.18; saturation mean **0.210–0.226**, max
 ≤ 1.0 on isolated dark-speckle texels (muted mean, not saturated green); roughness mean 0.85–0.89,
-range 0.545–0.965. Fixture chunk (64×40 on the fixture DEM): luma mean 0.4116,
-sat mean 0.2681, sat max 0.50, rough mean 0.909.
+range 0.545–0.965. ORM class means (dominant-class texels, 40×28 probe chunk):
+grass n=1059 rough **0.9104** / AO **0.9999**; rock n=1120 rough **0.805** /
+AO **0.799**; snow n=1120 rough **0.5973** / AO **1.0**; metal always 0.
+Fixture chunk (64×40 on the fixture DEM): luma mean 0.4116, sat mean 0.2681,
+sat max 0.50, rough mean 0.909, AO mean 0.989 (min 0.886, max 1.0); the old
+albedo/normal/rough PNG fixtures keep **identical SHA-256** hashes, plus new
+`chunk_orm.png` (3,527 B, sha `b7d489ac…`).
 
-Texture budget (`lod_texture_budget(specs) -> TexBudget`):
-`albedo_bytes` 11,796,480 (11.25 MiB), `normal_bytes` 11,796,480,
-`roughness_extra_bytes` 11,796,480, `raw_all_bytes` 35,389,440 (33.75 MiB),
-`upload_bytes` (albedo + normal only) 23,592,960 (**22.5 MiB**),
-`upload_mip_bytes` 31,457,280 (**30 MiB**, +33 % mip estimate). Fits the
-v0.2 target (upload ≤ 24 MiB, upload + mips ≤ 32 MiB, raw ≤ 36 MiB).
+Texture budget (`lod_texture_budget(specs) -> TexBudget`): 3,145,728 texels
+per map (far ring raised to 1024×256): `albedo_bytes` 12,582,912 (**12.0 MiB**),
+`normal_bytes` 12.0 MiB, `orm_bytes` 12.0 MiB, `roughness_extra_bytes`
+12.0 MiB, `raw_all_bytes` 50,331,648 (48.0 MiB), `upload_bytes` (albedo +
+normal + ORM) 37,748,736 (**36.0 MiB**), `upload_mip_bytes` 50,331,648
+(**48.0 MiB**, +33 % mips), `detail_overlay_bytes` 1,048,576 (**1.0 MiB**),
+`upload_with_detail_bytes` 38,797,312 (37.0 MiB), `upload_with_detail_mip_bytes`
+51,729,749 (~49.3 MiB). Terrain v0.3 total base-level texture bytes = 36 MiB
+chunk maps + 1 MiB detail overlay (+ separate roughness map if used).
+
+### Detail overlay texture (`src/material.blood`, gpu3d v0.13 slot 9 luma mode)
+
+- `DETAIL_OVERLAY_SIZE = 512`, `DETAIL_OVERLAY_TILE_M = 32.0` — one repeat
+  covers 32 m of world XZ (gpu3d world-UV sampling, luma multiply).
+- `pub struct TexRgba { w, h, rgba }`.
+- `detail_overlay_texture(seed: u64) -> TexRgba` — **512² RGBA8** (1,048,576 B
+  = 1.0 MiB, +33 % with mips ≈ 1.33 MiB): periodic (tileable in both axes)
+  4-octave macro fBm (8-cell base) + micro grain (128- and 256-cell periodic
+  noise), grayscale luma in R=G=B (alpha 255), centred on 0.5 and clamped to
+  **0.25..0.75** (±0.25 around the neutral multiply). Deterministic in seed.
+  Seed 42 stats: mean 0.5048, std 0.0854, min 0.251, max 0.749; seam steps
+  match interior neighbour steps. Seed 7 fixture `detail_overlay.png`
+  (263,495 B, sha `55e59ad4…`, mean 0.5108, std 0.0823, min 0.251, max 0.749).
+- `detail_png(tex: TexRgba) -> png.Image` — PNG-ready view.
 
 ### Roads (`src/roads.blood`)
 
@@ -248,6 +328,51 @@ v0.2 target (upload ≤ 24 MiB, upload + mips ≤ 32 MiB, raw ≤ 36 MiB).
 Measured road on the default heightfield (9 control points, width 6.5,
 default opts): length 793.1 m, ribbon width 8.9 m, 3,176 tris, 1,990 verts,
 build 0.23 ms, flush max error 1.5e-5 m.
+
+### Kerb + sidewalk ribbons (`src/roads.blood`, v0.3.0)
+
+`pub struct RibbonMesh { positions, normals, uvs, indices, tris, verts, length_m, width_m, bounds }`
+— cross-section strip mesh for street furniture helpers (same field shape as
+`RoadMesh`). `KERB_UV_TILE_M = 8.0` (along-length UV tile).
+
+- `offset_polyline(polyline_xz: [f64], dist_m: f64) -> Vec<f64>` — miter-join
+  sideways offset of a flat polyline; every segment stays exactly `|dist_m|`
+  from the source (miter factor clamped at `1/0.35`; 90° corner offset point
+  `(105, -5)` for a 5 m offset of `[0,0 → 100,0 → 100,100]`). Positive distance
+  is the ribbon-side direction `side = (tz, -tx)` shared with `drape_road`
+  (heading +z offsets toward +x). Zero/NaN distance returns a copy; < 2 points
+  returns empty; offset(+d) then offset(-d) round-trips the corner polyline
+  exactly.
+- `kerb_ribbon_mesh(hf, polyline_xz, width_m, height_m, lift_m) -> RibbonMesh`
+  — raised **L-prism** kerb strip: 6 profile vertices / 3 quads per step
+  (inner vertical face toward the road, top, outer vertical face), crisp
+  face normals (`-side` / `normal_at` / `+side`), 6 tris per 2 m step →
+  **300 tris / 306 verts per 100 m**. `width_m` clamps to `0.15..=0.30 m`,
+  `height_m` to `0.02..=0.50 m`; every vertex height is
+  `height_at(hf, wx, wz) + lift_m` (+ `height_m` on top faces, −0.02 m on the
+  buried bottoms). **`u = distance_along / KERB_UV_TILE_M` runs along the
+  length** (u along length; v = profile slot 0..1). Uses the shared guarded
+  Catmull-Rom smoothing (same densifier as `drape_road`, with the KI-6
+  overshoot guard on) and outward/upward winding.
+- `sidewalk_ribbon_mesh(hf, polyline_xz, width_m, lift_m, crown_m) -> RibbonMesh`
+  — draped flat sidewalk strip: 3 columns per step (curb edge at the polyline,
+  crown at mid-width, outer edge), 2 quads / 4 tris per 2 m step → **200 tris
+  / 153 verts per 100 m**. `width_m` clamps to `1.7..=2.2 m`; edges are
+  `height_at + lift_m`, the centre adds `crown_m` (clamped `>= 0`). With
+  `lift_m == kerb height_m` and a kerb built on the same polyline, the curb
+  edge joins the kerb top flush (both at `ground + lift`). `u` across 0..1,
+  `v = along / 8 m`; normals from `normal_at`.
+
+Both ribbons step at 2 m (shared `RoadOpts.default().step_m`), use the same
+guarded densifier (`catmull_densify`; `drape_road` keeps its legacy unguarded
+path byte-identical), return an empty `RibbonMesh` (`tris == 0`) for
+degenerate polylines, are deterministic and keep all vertices on
+`height_at` within float rounding. Sparse 90° corner with the guard:
+length 200.0 m (no Catmull-Rom overshoot, unlike unguarded `drape_road`'s
+204.1 m); the guard clamps densified points to each control segment's AABB,
+so feed dense polylines for rounded bends. `junction_fillet` is **not
+implemented** (documented skip, KI-18): at junctions overlap the two straight
+ribbons or pre-fillet the polyline; kerb/sidewalk corner fans are app-side.
 
 ### Placement (`src/placement.blood`)
 
@@ -292,54 +417,78 @@ build 0.23 ms, flush max error 1.5e-5 m.
 Measured `tree_density` over a 32×32 grid of the default heightfield: mean
 0.3546, max 1.0.
 
-## Example: gpu3d v0.12 material-v2 recipe
+## Example: gpu3d v0.13 material-v3 recipe (DEM path)
 
 ```blood
-// 1. Terrain data (pure; bake/cache these in the app).
-let hf = terrain.heightfield_new(terrain.HeightParams.default(), 0.0, 0.0, 2500.0, 1024u64)
-let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)
-// 2. Per chunk: upload mesh + bake material textures.
+// 1. Real DEM terrain (pure; bake/cache these in the app).
+//    grid = consumer's decoded Mapzen terrarium grid in absolute metres
+//    (e.g. 512² over ±2500 m, cell 9.78 m from scripts/gen_dem_fixtures.py).
+let hf = terrain.heightfield_from_dem_grid(grid)
+let base_y = terrain.base_elevation(hf)            // real observer elevation
+//    optional sub-DEM detail (keep 0.0 default; ≤ 1.0 m):
+// let hf = terrain.dem_micro_detail(hf, 0.5, 17u64)
+let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)    // 105,376 tris, 5 rings
+// 2. Per chunk: upload mesh + bake material textures (albedo/normal+rough/ORM).
 let tex = terrain.bake_chunk_material(hf, chunks[k], terrain.MaterialParams.default())
 let albedo = ctx.texture_mip(tex.albedo_rgba.view_of(), tex.w, tex.h, true, false)?    // sRGB
 let normal = ctx.texture_mip(tex.normal_rgba.view_of(), tex.w, tex.h, false, false)?  // linear, roughness in A
-// 3. Draw with material v2 (gpu3d v0.12): tangent-TBN normal map, GGX specular,
-//    env reflection, aerial fog, directional shadows.
+let orm = ctx.texture_mip(tex.orm_rgba.view_of(), tex.w, tex.h, false, false)?         // linear R AO / G rough / B metal
+// 3. Detail overlay: upload once (512², world-UV slot 9 luma multiply, 32 m tile).
+let det = terrain.detail_overlay_texture(7u64)
+let detail = ctx.texture_mip(det.rgba.view_of(), det.w, det.h, false, true)?
+// 4. Draw with material v3 (gpu3d v0.13): ORM + tangent-TBN normal, detail
+//    overlay with world UV, GGX + env reflection, aerial fog, shadows.
 let o = gpu3d.MeshOpts.default()
 o.albedo = .Some(albedo)
 o.normal_texture = .Some(normal)
+o.orm_texture = .Some(orm)
+o.detail_texture = .Some(detail)
+o.detail_world_uv = true
+o.detail_scale = 32.0                              // metres per overlay tile (terrain uses XZ)
+o.detail_strength = 0.25                           // luma multiply mode
 o.normal_strength = 1.0
-o.roughness = terrain.chunk_mean_roughness(tex)   // ~0.85-0.89; or per-texel map
-o.specular = 0.04                                  // dielectric
+o.roughness = terrain.chunk_mean_roughness(tex)
+o.specular = 0.04
 o.env_reflect = 0.03
 o.hemi = .Some(gpu3d.Hemi.new([0.18, 0.25, 0.38], [0.06, 0.055, 0.045]))
 o.fog = fog                                        // aerial Fog
 rt.draw_mesh(chunk_gpu_mesh, cam, o)?
-// 4. Roads: drape_road + same recipe with an asphalt albedo/normal texture
-//    (u = 0..1 across; road_carriageway_u gives carriageway bounds;
-//    road_marking_uv for a separate dashed stripe mesh); lift_m ~ 0.2-0.3
-//    and shoulder_drop_m ~ 0.06 for a visible raised shoulder.
-// 5. Trees/rocks: scatter with tree_density(hf, dp, x, z) / placement_ok(...),
-//    seat instances at height_at(hf, x, z); pads via pad_fit(...).
+// 5. Roads + streetscape edges: drape the carriageway, then offset the road
+//    edge polyline and build kerb/sidewalk strips (or pass road polylines
+//    directly). Vertex heights stay flush on height_at.
+let road = terrain.drape_road(hf, polyline, 6.5, terrain.RoadOpts.default())
+let edge_r = terrain.offset_polyline(polyline, 3.25 + 1.2)   // right edge + shoulder
+let kerb = terrain.kerb_ribbon_mesh(hf, edge_r.view_of(), 0.20, 0.12, 0.0)
+let walk = terrain.sidewalk_ribbon_mesh(hf, edge_r.view_of(), 1.8, 0.12, 0.03)
+// 6. Trees/rocks: seat instances at height_at(hf, x, z); use pad_fit(...) for
+//    plinths on real slopes (Golden 20×15 block fill p90 6.36 m).
 ```
 
-The v0.1 render sheet (`~/.hermes/cache/scratch/wave9-terrain-render/out/`)
-uses exactly this recipe with gpu3d v0.12 and flora v0.4.0 trees.
+The build runs pure and offline: BOTH the v0.2 procedural fixture path and the
+v0.3 DEM fixtures (`tests/fixtures/dem/`) are pinned by tests. The v0.1 render
+sheet (`~/.hermes/cache/scratch/wave9-terrain-render/out/`) used the
+procedural heightfield with gpu3d v0.12 and flora v0.4.0; no v0.3 scratch
+render was produced (visual verification moves to app Phase 5/6).
 
-## Non-goals (v0.2.0)
+## Non-goals (v0.3.0)
 
 - No GPU/web/IO/app concerns: upload, batching, shadows, noise/ambient
   occlusion are the renderer's job; no sky or app vocabulary.
-- No real DEM decoding or georeferencing: `heightfield_from_dem` accepts
-  caller-provided heights only; terrarium/geoid/OSM data belongs to `dem` /
-  `geodesy` / `osmgeo`.
-- No hydraulic erosion solver, river networks, water or simulation: shaping
-  is fBm + ridged + domain warp + terraces + grid thermal erosion only.
+- No DEM decoder, terrarium tile fetch, projection or georeferencing in this
+  library: `DemGrid` is a plain f32 grid in absolute metres over a square
+  flat-earth window; decoding Mapzen tiles belongs to `dem` / `geodesy`.
+  No no-data sentinel, non-square or tiled/streaming grids.
+- No hydraulic erosion, sediment transport, river networks, water or
+  simulation: DEM heights are never reshaped (micro-detail is ≤ 1 m and off
+  by default); the procedural path keeps fBm + ridged + warp + terraces +
+  Jacobi thermal erosion only.
+- No interior spanning or cut-and-fill for roads/kerbs/sidewalks; ribbons
+  follow `height_at` (lifted by `lift_m`), and `junction_fillet` is skipped
+  (KI-18).
 - No triplanar/object-space texturing: per-chunk polar-UV baked textures
-  (ring mapping); no multi-ring tiling atlas or streaming.
+  (ring mapping) plus one world-UV detail overlay; no multi-ring tiling atlas.
 - No collision, physics, navigation or LOD switching policy beyond the ring
   ladder and skirt seams.
-- No road markings geometry beyond helpers (stripe mask/UV); no intersections,
-  bridges, tunnels or cut-and-fill (roads follow terrain flush).
 - No foliage/rock/grass meshes (use `flora` for trees); placement helpers only.
 
 ## Named second consumers
@@ -355,29 +504,40 @@ uses exactly this recipe with gpu3d v0.12 and flora v0.4.0 trees.
 
 ## Testing
 
-- `tests/terrain_tests.blood` — 27 pure tests: determinism, bilinear/bicubic
-  math, finite-difference gradient vs `normal_at`, DEM validation, ring/ladder
-  and tri budgets, mesh validity/finite/winding/area, vertex heights and
-  normals, skirt vertex geometry, centre-cap/no-polar-pinch, seam chord gaps
-  vs skirt depths, splat classes (flat grass / steep rock / high snow /
-  snow-off / dry bias / gravel bands + normalized weights), bake ranges,
-  normal-map unit length + roughness packed alpha, per-material roughness
-  ordering + wet bias, detail non-uniformity + anti-tiling (chunk A ≠ chunk B,
-  same chunk identical), PNG encoders + fixture byte equality, texture memory
+- `tests/terrain_tests.blood` — **36 pure tests** (27 carried from v0.2.0 +
+  9 new v0.3.0): determinism, bilinear/bicubic math, finite-difference gradient
+  vs `normal_at`, DEM validation, ring/ladder and tri budgets, mesh
+  validity/finite/winding/area, vertex heights and normals, skirt vertex
+  geometry, centre-cap/no-polar-pinch, seam chord gaps vs skirt depths, splat
+  classes (flat grass / steep rock / high snow / snow-off / dry bias / gravel
+  bands + normalized weights), bake ranges, normal-map unit length + roughness
+  packed alpha, per-material roughness ordering + wet bias, detail
+  non-uniformity + anti-tiling (chunk A ≠ chunk B, same chunk identical), PNG
+  encoders + fixture byte equality (albedo/normal/rough/ORM), texture memory
   budget, road flush/width/uv/winding/crown, curved smoothing no folds, road
   distance/marking helpers, placement rules, density gates/pads/exclusions,
-  `pad_fit`, Bounds helpers.
-- Fixtures: `tests/fixtures/terrain_measured.json` plus
-  `chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png` (64×40 fixture
-  DEM chunk) — regenerated by `blood run --release terrain.main` from
-  `examples/gen_fixtures.blood`; provenance and numbers in
-  `tests/fixtures/NOTES.md`.
+  `pad_fit`, Bounds helpers, plus v0.3.0: **DEM-grid fixtures** (Chicago/Golden
+  resample to 1024² absolute metres, base/relief/max error ≤ cell + 2 m,
+  determinism, Golden steep fraction), invalid-grid fallback + micro-detail
+  bounds/clamping/determinism, ORM ranges/metal 0/per-class roughness + AO
+  slope agent, detail-overlay 512² tileable luma stats/seams/determinism/PNG
+  fixture, far-ring 512×48 silhouette chord reduction, `offset_polyline`
+  miter/round-trip, kerb L-prism heights/width/clamps/300 tris per 100 m,
+  sidewalk crown/curb join/200 tris per 100 m.
+- Fixtures: `tests/fixtures/terrain_measured.json`, `chunk_albedo.png`,
+  `chunk_normal.png`, `chunk_rough.png`, `chunk_orm.png` (v0.3),
+  `detail_overlay.png` (v0.3, seed 7), and `tests/fixtures/dem/{chicago,golden}_z14_512.f32`
+  (+ `dem_fixtures.json`, `NOTES.md`). Generated by `blood run --release
+  terrain.main` (texture/measurement JSON) and `scripts/gen_dem_fixtures.py`
+  (DEM grids); provenance and numbers in `tests/fixtures/NOTES.md` and
+  `tests/fixtures/dem/NOTES.md`.
 - Fresh workspace copy verification: `blood check .` ok;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test .` → **27/27 passed**.
+  `BLOOD_NO_VERDICT_CACHE=1 blood test .` → **36/36 passed**.
 
 ## Known issues
 
-See `docs/known-issues.md` (KI-1..KI-12): analytic erosion approximation,
-no DEM decoder, texture memory/bake cost, polar-ring pinch handling, uniform
-Catmull-Rom road overshoot on sparse control points, no triplanar, simple
-markings, visual residuals from the v0.1 sheet review.
+See `docs/known-issues.md` (KI-1..KI-18): analytic erosion approximation,
+texture memory/bake cost, polar-ring pinch handling, uniform Catmull-Rom road
+overshoot, simple markings, visual residuals from the v0.1 sheet review,
+DEM-grid cell/fixture limits, no DEM erosion, ORM/detail limits, ribbon
+limits and the skipped junction fillet.

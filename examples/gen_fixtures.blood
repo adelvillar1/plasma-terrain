@@ -1,8 +1,10 @@
-/// Fixture generator + release measurement driver for `terrain` v0.1.0.
+/// Fixture generator + release measurement driver for `terrain` v0.3.0.
 /// Run from the repo root: `blood run --release terrain.main`.
 /// Writes `tests/fixtures/terrain_measured.json` plus small baked-texture PNG
-/// fixtures (`chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png`) from
-/// the fixture DEM below; every number is measured from the library itself.
+/// fixtures (`chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png`,
+/// `chunk_orm.png`, `detail_overlay.png`) from the fixture DEM / detail seed
+/// below; every number is measured from the library itself. (The DEM grids in
+/// `tests/fixtures/dem/` come from `scripts/gen_dem_fixtures.py`, not here.)
 namespace terrain
 
 priv fn say(s: str) needs { std.sys.Stdio } {
@@ -145,7 +147,7 @@ fn main() -> u8 {
         }
         out.push_str("  ],\n")
 
-        out.push_str("  \"texture_budget\": {\"albedo_bytes\": ${bud.albedo_bytes}, \"normal_bytes\": ${bud.normal_bytes}, \"roughness_extra_bytes\": ${bud.roughness_extra_bytes}, \"raw_all_bytes\": ${bud.raw_all_bytes}, \"upload_bytes\": ${bud.upload_bytes}, \"upload_mip_bytes\": ${bud.upload_mip_bytes}},\n")
+        out.push_str("  \"texture_budget\": {\"albedo_bytes\": ${bud.albedo_bytes}, \"normal_bytes\": ${bud.normal_bytes}, \"orm_bytes\": ${bud.orm_bytes}, \"roughness_extra_bytes\": ${bud.roughness_extra_bytes}, \"raw_all_bytes\": ${bud.raw_all_bytes}, \"upload_bytes\": ${bud.upload_bytes}, \"upload_mip_bytes\": ${bud.upload_mip_bytes}, \"detail_overlay_bytes\": ${bud.detail_overlay_bytes}, \"upload_with_detail_bytes\": ${bud.upload_with_detail_bytes}, \"upload_with_detail_mip_bytes\": ${bud.upload_with_detail_mip_bytes}},\n")
 
         // default bake measurements
         out.push_str("  \"textures\": [\n")
@@ -206,15 +208,40 @@ fn main() -> u8 {
         let pa = png.encode(chunk_albedo_png(ftex))
         let pn = png.encode(chunk_normal_png(ftex))
         let pr = png.encode(chunk_rough_png(ftex))
+        let po = png.encode(chunk_orm_png(ftex))
         let ok_a = save_bytes("tests/fixtures/chunk_albedo.png", pa.clone())
         let ok_n = save_bytes("tests/fixtures/chunk_normal.png", pn.clone())
         let ok_r = save_bytes("tests/fixtures/chunk_rough.png", pr.clone())
+        let ok_o = save_bytes("tests/fixtures/chunk_orm.png", po.clone())
+        // detail overlay fixture (seed 7) for gpu3d slot 9 luma mode
+        let dt = detail_overlay_texture(7u64)
+        let pd = png.encode(detail_png(dt))
+        let ok_d = save_bytes("tests/fixtures/detail_overlay.png", pd.clone())
+        let dn2 = dt.w * dt.h
+        let d_sum = 0.0
+        let d_l2 = 0.0
+        let d_min = 1.0
+        let d_max = 0.0
+        let di = 0u64
+        while di < dn2 {
+            let lv = dt.rgba[di * 4u64].to_f64() / 255.0
+            d_sum += lv
+            d_l2 += lv * lv
+            if lv < d_min { d_min = lv }
+            if lv > d_max { d_max = lv }
+            di += 1u64
+        }
+        let d_mean = d_sum / dn2.to_f64()
+        let d_std = std.f64.sqrt(std.f64.max(d_l2 / dn2.to_f64() - d_mean * d_mean, 0.0))
         // fixture stats
         let fn_px = ftex.w * ftex.h
         let f_l = 0.0
         let f_sat = 0.0
         let f_sat_max = 0.0
         let f_r = 0.0
+        let f_ao = 0.0
+        let f_ao_min = 1.0
+        let f_ao_max = 0.0
         let fi = 0u64
         while fi < fn_px {
             let at = fi * 4u64
@@ -228,10 +255,15 @@ fn main() -> u8 {
             f_sat += sat
             if sat > f_sat_max { f_sat_max = sat }
             f_r += ftex.roughness_rgba[at].to_f64() / 255.0
+            let aov = ftex.orm_rgba[at].to_f64() / 255.0
+            f_ao += aov
+            if aov < f_ao_min { f_ao_min = aov }
+            if aov > f_ao_max { f_ao_max = aov }
             fi += 1u64
         }
-        out.push_str("  \"fixture_chunk\": {\"spec\": {\"ring_id\": ${fspec.ring_id}, \"r0\": ${fspec.r0}, \"r1\": ${fspec.r1}, \"radial_exp\": ${fspec.radial_exp}, \"segments\": ${fspec.segments}, \"rows\": ${fspec.rows}, \"skirt_m\": ${fspec.skirt_m}, \"tex_w\": ${fspec.tex_w}, \"tex_h\": ${fspec.tex_h}}, \"tris\": ${fchunk.tris}, \"albedo_png_bytes\": ${pa.len()}, \"normal_png_bytes\": ${pn.len()}, \"rough_png_bytes\": ${pr.len()}, \"albedo_sha256\": \"${sha_hex(pa.view_of())}\", \"normal_sha256\": \"${sha_hex(pn.view_of())}\", \"rough_sha256\": \"${sha_hex(pr.view_of())}\", \"luma_mean\": ${rnd(f_l / fn_px.to_f64(), 10000.0)}, \"sat_mean\": ${rnd(f_sat / fn_px.to_f64(), 10000.0)}, \"sat_max\": ${rnd(f_sat_max, 10000.0)}, \"rough_mean\": ${rnd(f_r / fn_px.to_f64(), 10000.0)}},\n")
-        say("fixture pngs saved: ${ok_a} ${ok_n} ${ok_r}\n")
+        out.push_str("  \"fixture_chunk\": {\"spec\": {\"ring_id\": ${fspec.ring_id}, \"r0\": ${fspec.r0}, \"r1\": ${fspec.r1}, \"radial_exp\": ${fspec.radial_exp}, \"segments\": ${fspec.segments}, \"rows\": ${fspec.rows}, \"skirt_m\": ${fspec.skirt_m}, \"tex_w\": ${fspec.tex_w}, \"tex_h\": ${fspec.tex_h}}, \"tris\": ${fchunk.tris}, \"albedo_png_bytes\": ${pa.len()}, \"normal_png_bytes\": ${pn.len()}, \"rough_png_bytes\": ${pr.len()}, \"orm_png_bytes\": ${po.len()}, \"albedo_sha256\": \"${sha_hex(pa.view_of())}\", \"normal_sha256\": \"${sha_hex(pn.view_of())}\", \"rough_sha256\": \"${sha_hex(pr.view_of())}\", \"orm_sha256\": \"${sha_hex(po.view_of())}\", \"luma_mean\": ${rnd(f_l / fn_px.to_f64(), 10000.0)}, \"sat_mean\": ${rnd(f_sat / fn_px.to_f64(), 10000.0)}, \"sat_max\": ${rnd(f_sat_max, 10000.0)}, \"rough_mean\": ${rnd(f_r / fn_px.to_f64(), 10000.0)}, \"ao_mean\": ${rnd(f_ao / fn_px.to_f64(), 10000.0)}, \"ao_min\": ${rnd(f_ao_min, 10000.0)}, \"ao_max\": ${rnd(f_ao_max, 10000.0)}},\n")
+        out.push_str("  \"detail_overlay\": {\"seed\": 7, \"w\": ${dt.w}, \"h\": ${dt.h}, \"tile_m\": ${DETAIL_OVERLAY_TILE_M}, \"png_bytes\": ${pd.len()}, \"sha256\": \"${sha_hex(pd.view_of())}\", \"luma_mean\": ${rnd(d_mean, 10000.0)}, \"luma_std\": ${rnd(d_std, 10000.0)}, \"luma_min\": ${rnd(d_min, 10000.0)}, \"luma_max\": ${rnd(d_max, 10000.0)}},\n")
+        say("fixture pngs saved: ${ok_a} ${ok_n} ${ok_r} ${ok_o} ${ok_d}\n")
 
         // road + placement measurements on default hf
         let road_pts: [f64; 18] = [

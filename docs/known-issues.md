@@ -1,24 +1,27 @@
-# Known issues — terrain v0.2.0
+# Known issues — terrain v0.3.0
 
-## Burn-down status (2026-12-26)
+## Burn-down status (2026-12-27)
 
-12 KI rows (KI-1..KI-12) — 0 open, 12 accepted/documented.
-Version v0.2.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
-`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **27/27 passed**,
-release measurements in `tests/fixtures/terrain_measured.json`. v0.2.0 raises
-micro/detail/near chunk textures (1024² micro 0.5–16 m, 1024² detail 16–60 m,
-1024×512 near), lifts and desaturates the grass palette (luma 0.37–0.48,
-sat mean 0.21–0.23) with high-frequency speckle, dry/soil breakup and stronger micro
-detail, and raises the mid ring to 320 segments × 24 rows (1024×256) and the far
-ring to 384 segments × 18 rows (64,416 tris / 33,503 verts). The v0.1.0
-scratch render sheet (gpu3d v0.12 material v2,
-flora v0.4.0 trees) is kept as the visual-probe record:
-`~/.hermes/cache/scratch/wave9-terrain-render/out/terrain_v1_{day,closeup,seams,map}.png`
-(see `tests/fixtures/NOTES.md`).
+18 KI rows (KI-1..KI-18) — 0 open, 18 accepted/documented.
+Version v0.3.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
+`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **36/36 passed**,
+release measurements in `tests/fixtures/terrain_measured.json` and
+`tests/fixtures/dem/NOTES.md`. v0.3.0 adds the **real-DEM heightfield path**
+(`DemGrid` → `heightfield_from_dem_grid`, absolute metres, `base_elevation`/
+`relief_m`, optional ≤1 m micro-detail; Chicago/Golden fixtures), per-chunk
+**ORM** maps (`orm_rgba`, `chunk_orm_png`), the 512² tileable **detail
+overlay** (gpu3d v0.13 slot 9 luma, 32 m world tile), the **far ring
+512 seg × 48 rows** + mid ring 320 × 32 (105,376 tris / 54,149 verts), and
+**kerb / sidewalk ribbons + `offset_polyline`** (shared guarded smoothing).
+Procedural heightfield, `drape_road`, placement and all v0.2 APIs/tests are
+kept; v0.2 chunk PNG hashes (albedo/normal/rough) are unchanged. The v0.1.0
+scratch render sheet (gpu3d v0.12 material v2, flora v0.4.0 trees) remains
+the visual-probe record (`~/.hermes/cache/scratch/wave9-terrain-render/out/`);
+no v0.3 scratch render was produced (vision belongs to app Phase 5/6).
 
 ### Open (0)
 
-### Accepted / documented (12)
+### Accepted / documented (18)
 
 - **KI-1 — Analytic erosion approximation, not a physical solver.**
   Shaping is domain-warped fBm + ridged multifractal (`ridge_mix`), high-
@@ -29,32 +32,36 @@ flora v0.4.0 trees) is kept as the visual-probe record:
   (relief 311 m over ±2.5 km, slope mean 0.081, steep `> 0.17` on ~5–7 % of
   samples) but lacks gullies and alluvial fans; accept as game-scale terrain,
   revisit if hero vistas need real erosion.
-- **KI-2 — No real DEM decoder or georeferencing in v0.1.**
-  `heightfield_from_dem` takes caller-provided f32 heights only (square grid,
-  metres, origin + half-extent); decoding terrarium/GeoTIFF/OSM elevation and
-  projection/CRS belongs to `dem`/`geodesy`/`osmgeo`. No nodata flag: non-finite
-  heights are ignored for `min_h/max_h`, `height_at` maps NaN coordinates to
-  the minimum corner. No tiled/streaming grids or non-square grids.
-- **KI-3 — Texture memory and bake cost.** v0.2.0: default five-ring bake is
-  2,752,512 texels/channel: albedo 11.25 MiB, normal (with roughness alpha)
-  11.25 MiB, optional separate roughness 11.25 MiB → raw 33.75 MiB, upload
-  (albedo + normal) **22.5 MiB**, +33 % mips **30 MiB**, within the 24/32/36 MiB
-  visible targets. Release bake cost is **~958 ms for all five rings** (micro
-  1024² ~417 ms, detail 1024² ~344 ms, near 1024×512 ~157 ms, mid 512×128
-  ~20 ms, far 512×128 ~20 ms); dev builds are several times slower. Baking is
-  intentionally app-cached/offline, not per-frame. No shared tiling detail
-  atlas yet (per-chunk polar textures); a 1024² micro texture is reused across
-  the whole central 16 m disc.
+- **KI-2 — No real DEM decoder or georeferencing (DemGrid is a plain f32 grid).**
+  v0.3.0 adds the primary DEM path (`DemGrid` → `heightfield_from_dem_grid`,
+  absolute metres), but this library still takes caller-provided heights only:
+  terrarium PNG decode, tile fetch/caching, geodesy and OSM georeferencing
+  belong to `dem` / `geodesy` / `osmgeo` / `tiles`. No nodata sentinel: a
+  non-finite height invalidates the grid (fallback flat 2×2); `height_at`
+  maps NaN coordinates to the minimum corner. No tiled/streaming grids or
+  non-square target grid (see KI-13).
+- **KI-3 — Texture memory and bake cost.** v0.3.0: default five-ring bake is
+  3,145,728 texels/channel (far ring raised to 1024×256): albedo 12.0 MiB,
+  normal (with roughness alpha) 12.0 MiB, ORM 12.0 MiB, optional separate
+  roughness 12.0 MiB → raw 48.0 MiB, upload (albedo + normal + ORM) **36.0 MiB**,
+  +33 % mips **48.0 MiB**, plus the 1.0 MiB detail overlay (1.33 MiB with
+  mips) → 37.0 MiB / 49.3 MiB with detail. Release bake cost is **~1,160 ms
+  for all five rings** (micro 1024² ~444 ms, detail 1024² ~370 ms, near
+  1024×512 ~166 ms, mid 1024×256 ~83 ms, far 1024×256 ~85 ms); dev builds are
+  several times slower. Baking is intentionally app-cached/offline, not
+  per-frame. No shared tiling detail atlas yet (per-chunk polar textures);
+  the 512² world-UV detail overlay is the shared detail layer.
 - **KI-4 — Polar ring pinch and seam handling.**
   Ring 0 (0.5–16 m) closes the centre with a centre-cap triangle fan
   (`center_cap`, `cap_vertex`) instead of a degenerate polar column, so there
   is no centre hole or pinched sliver; tests assert no vertex inside `r0`
   except the cap and every triangle area > 1e-5 m². Rings do not share edge
   vertices: adjacent rings differ in angular segmentation, so boundary chords
-  can gap up to 7.93 m (radius 900 m). Every boundary carries an inward-facing
+  can gap up to 3.71 m at radius 900 m (v0.3 far ring 512 segments). Every
+  boundary carries an inward-facing
   skirt apron (3/8/14/22/36 m) and meshes are built so the gap is always
   covered by the smaller skirt at that joint (measured gaps 0.05/0.30/2.90/
-  7.93 m vs 8/14/22/22 m; > 3× margin at 900 m). Skirts add ~2,880 tris and
+  3.71 m vs 8/14/22/22 m; > 3× margin at 900 m). Skirts add 5,120 tris and
   some overdraw; underground skirt geometry can be visible at extreme grazing
   angles if a terrain cliff exceeds a skirt depth, which the default ladder
   avoids on the preset and tests enforce for chord error.
@@ -78,7 +85,11 @@ flora v0.4.0 trees) is kept as the visual-probe record:
   smooth arc 204.1 m vs 200 m control polygon) and can create a tight elbow
   visual near coarse bends; feed dense OSM-style polylines or pre-resample.
   `smooth: false` drapes straight segments. Roads follow `height_at` flush
-  (measured 1.5e-5 m error); raised shoulders rely on `lift_m`.
+  (measured 1.5e-5 m error); raised shoulders rely on `lift_m`. v0.3.0 keeps
+  `drape_road` byte-identical (unguarded smoothing) while kerb/sidewalk
+  ribbons share the same Catmull-Rom densifier **with** the overshoot guard
+  (points clamped to the local control-segment AABB; sparse 90° corner
+  stays 200.0 m instead of 204.1 m); see KI-17.
 - **KI-7 — Visual residuals on the v0.1 render sheet (vision review).**
   The sheet beats the Phase 0 prototype on the named defects: relief range is
   311 m with distinct ridges/valleys and rock on slopes (no flat foreground);
@@ -146,3 +157,81 @@ flora v0.4.0 trees) is kept as the visual-probe record:
   still show the 0.0065–0.011 1/m noise scale as broad blotches, and low-
   frequency gravel path bands are deliberately sparse (mean gravel 0.37 % of
   area). Tuning is exposed through `MaterialParams`.
+- **KI-13 — DEM-grid geometry, fixtures and cell limits.**
+  v0.3.0 `DemGrid` is a square-or-rect nominal plain f32 grid with no nodata
+  sentinel (non-finite heights invalidate the grid), and
+  `heightfield_from_dem_grid` always resamples onto the fixed canonical
+  1024² ±2500 m / cell 4.8876 m terrain grid centred on the DEM's geometric
+  centre (`origin + 0.5*(n-1)*cell`), clamping outside the source. Consumer
+  world mapping is flat-earth (no CRS/geoid/curvature; `lat = lat0 - z/111320`)
+  and is owned by the consumer. The committed fixtures are 512² downsamples
+  (cell 9.7847 m) of the real z14 1024² grids (cell 4.8876 m, DEM post
+  spacing 7.1–7.4 m): the downsample loses sub-9.8 m peaks (relief 12.08 →
+  12.05 m Chicago, 546.71 → 546.30 m Golden) and error vs the 512² fixture is
+  0.015 m / 0.130 m, inside `cell + 2 m` (6.89 m output / 11.78 m fixture).
+  Extreme relief (Boulder ~897 m) exceeds the spike's nearest-pixel tolerance
+  and is not a fixture. No streaming/tiled DEM grid, no LOD beyond the single
+  1024² grid, no GPU/CPU budget for grids >1024² (resample ~5.7 ms release).
+- **KI-14 — No erosion or reshaping of real DEM heights.**
+  DEM heights are never altered: no hydraulic erosion, sediment transport,
+  river carving, terrace smoothing or cut/fill in the heightfield.
+  `dem_micro_detail` adds at most ±1.0 m zero-mean noise at ~110 m wavelength
+  (clamped `0..=1`, default off, mean abs 0.245 m / max 0.798 m at amp 1 on
+  Chicago; still ≤ 1 m error bound), purely to break up flat spots below DEM
+  resolution. Real slopes therefore put buildings on sloped ground — Golden
+  pad_fit fills: house p50 0.91 / p90 4.10 m, block p50 1.66 / p90 7.85 m
+  (spike numbers; app uses `pad_fit` plinths, `slope_limit 0.18` rejects ~1.5 %
+  of 1 km footprints). The procedural `heightfield_new` path keeps its
+  thermal erosion as the fallback only; there is no erosion regeneration step
+  for DEM terrain (spike 0f Decision 16).
+- **KI-15 — ORM maps are heuristic, single-class, dielectric and full-size.**
+  `ChunkTex.orm_rgba` (same dims as albedo/normal, adding 12.0 MiB to the
+  upload: 36.0 MiB chunk maps, 48.0 MiB with mips) encodes AO from a
+  slope/crack/seam/soil-noise agent clamped to `0.6..1.0` (fixture chunk mean
+  0.989, min 0.886), roughness from the same per-class splat values already
+  packed in normal alpha (grass 0.91 / dry 0.93 / soil 0.95 / rock 0.81 /
+  gravel 0.87 / snow 0.60, wet spots subtract up to 0.34), metalness always
+  `0` (ground is dielectric) and alpha 255 (no room-id/reserved packing). No
+  ray-traced/SSAO-captured AO, cavity map, per-pixel metal or PBR calibration;
+  AO ignores nearby meshes and the DEM macro-relief beyond local slope, and
+  rock cracks only darken AO where rock is the dominant splat. PNG fixture
+  `chunk_orm.png` (3,527 B) round-trips; v0.2 albedo/normal/rough fixtures are
+  untouched.
+- **KI-16 — Detail overlay is luma-only and one global tile.**
+  `detail_overlay_texture(seed)` is a 512² RGBA8 luma tile (1.0 MiB; 1.33 MiB
+  with mips) clamped 0.25..0.75, meant for gpu3d v0.13 slot 9 luma multiply
+  with world-UV at `DETAIL_OVERLAY_TILE_M = 32 m` (gpu3d v0.13.1's
+  `detail_normal` perturbation is for normal-encoded tiles such as facade's
+  512² brick tile — this overlay encodes no normal/height). It uses periodic
+  value-noise fBm (8-cell base, 4 octaves) + 128/256-cell grain; seams are
+  periodic by construction (wrap steps match interior steps) but value-noise
+  lattice alignment is faintly visible at very high amplitude. Stats seed 42:
+  mean 0.5048, std 0.0854, min 0.251, max 0.749; seed 7 fixture mean 0.5108,
+  std 0.0823. One global tile serves all rings/materials (no per-material
+  overlay atlas), and its grazing-band benefit (+68 % far std in the spike
+  probe) has not been re-verified in a GPU render inside this library.
+- **KI-17 — Kerb/sidewalk ribbons: limits and guarded smoothing.**
+  `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` are open cross-section strips
+  with no end caps, no intersections, no cut/fill or retaining walls, and no
+  pad splitting (the consumer splits polylines around pads). They follow
+  `height_at` at every vertex with a constant `lift_m` (no slope-aware kerb
+  reveal, no drainage/clamping to a max grade); kerb width clamps `0.15..0.30`,
+  height `0.02..0.50`, sidewalk width `1.7..2.2`, crown `>= 0`, step fixed at
+  2 m (`RoadOpts.default().step_m`; not configurable), UVs only (no kerb /
+  paving texture or normal assets shipped). Kerb is 6 verts / 6 tris per step
+  (300 tris per 100 m), sidewalk 3 verts / 4 tris per step (200 tris per
+  100 m). Both use `catmull_densify` with the KI-6 overshoot guard
+  (`guard = true`): densified points are clamped to the local control
+  segment's AABB, so sparse corners stay at the control point (90° corner
+  length 200.0 m, no outward bulge; no inward rounding either — feed dense
+  polylines for smooth bends); `drape_road` keeps its legacy unguarded path
+  for fixture stability. `offset_polyline` miter factor is clamped at
+  `1/0.35` (sharp spikes truncate near the miter limit; no arc joins, no
+  self-intersection cleanup on tight loops).
+- **KI-18 — `junction_fillet` skipped.**
+  Corner fillet fan geometry at polyline junctions is not implemented
+  (explicitly optional in the Wave 10 Phase 4 scope). At a junction either
+  overlap the two straight ribbons, pre-fillet the polyline before calling
+  `kerb_ribbon_mesh`/`sidewalk_ribbon_mesh`, or add capped corner fan tris
+  app-side; the library ships only the continuous strips and
+  `offset_polyline`. Recorded as a documented skip rather than a silent gap.

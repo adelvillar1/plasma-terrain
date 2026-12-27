@@ -397,17 +397,32 @@ priv fn detail_h_at(smp: SplatSample, x: f64, z: f64, params: MaterialParams) ->
 
 // ---------------------------------------------------------------- chunk texture
 
+/// Ambient-occlusion factor in `[0.6, 1.0]` for a splat sample: flat ground is
+/// fully open (1.0); steep faces darken by a slope agent, and rock crevices
+/// (cracks/seams) plus soil hollows darken further.
+priv fn ao_at(smp: SplatSample) -> f64 {
+    let steep = smoothstep(0.06, 0.60, smp.slope)
+    let rock_crev = smp.w.rock * (0.65 * smp.crack + 0.35 * smp.seam)
+    let soil_hollow = smp.w.soil * smoothstep(0.55, 0.90, 0.55 * smp.breakup + 0.45 * smp.fine)
+    let ao = 1.0 - 0.26 * steep - 0.16 * rock_crev - 0.10 * soil_hollow
+    clamp_f64(ao, 0.60, 1.0)
+}
+
 /// Baked material texture set for one chunk: `albedo_rgba` is sRGB RGBA (alpha
 /// 255), `normal_rgba` is linear RGBA with tangent-space normal in RGB
 /// (`n*0.5+0.5`, +X = +u, +Y = +v, +Z out) and **roughness packed in alpha**,
 /// `roughness_rgba` repeats roughness in R=G=B with alpha 255 for engines that
-/// prefer a separate map. All three are `w * h * 4` bytes.
+/// prefer a separate map, and `orm_rgba` is the gpu3d v0.13 ORM map at the
+/// same dimensions: R = AO (`0.6..1.0` crevices/slope agent), G = roughness
+/// (same value as the normal/roughness maps), B = metalness (`0`), A = 255.
+/// All four maps are `w * h * 4` bytes.
 pub struct ChunkTex {
     pub w: u64
     pub h: u64
     pub albedo_rgba: Vec<u8>
     pub normal_rgba: Vec<u8>
     pub roughness_rgba: Vec<u8>
+    pub orm_rgba: Vec<u8>
     pub mean_roughness: f32
 }
 
@@ -428,6 +443,7 @@ pub fn bake_chunk_material(
     let albedo_rgba = Vec.with_capacity<u8>(n * 4u64)
     let normal_rgba = Vec.with_capacity<u8>(n * 4u64)
     let roughness_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let orm_rgba = Vec.with_capacity<u8>(n * 4u64)
     let spec = RingSpec {
         ring_id: chunk.ring_id,
         r0: chunk.r0,
@@ -478,6 +494,10 @@ pub fn bake_chunk_material(
             roughness_rgba.push(rb)
             roughness_rgba.push(rb)
             roughness_rgba.push(255u8)
+            orm_rgba.push(u8c(ao_at(smp)))
+            orm_rgba.push(rb)
+            orm_rgba.push(0u8)
+            orm_rgba.push(255u8)
             rough_sum += rough
             px += 1u64
         }
@@ -490,6 +510,7 @@ pub fn bake_chunk_material(
         albedo_rgba: albedo_rgba,
         normal_rgba: normal_rgba,
         roughness_rgba: roughness_rgba,
+        orm_rgba: orm_rgba,
         mean_roughness: mean.to_f32(),
     }
 }
@@ -514,25 +535,127 @@ pub fn chunk_rough_png(tex: ChunkTex) -> png.Image {
     png.Image { w: tex.w, h: tex.h, rgba: tex.roughness_rgba.clone() }
 }
 
-/// Mean baked roughness (0..1) over the chunk; a handy scalar for gpu3d
-/// v0.12's per-draw `MeshOpts.roughness` when not sampling a roughness map.
+/// PNG-ready image view of the baked ORM map (R AO, G roughness, B metal 0,
+/// A 255) for gpu3d v0.13's ORM slot.
+pub fn chunk_orm_png(tex: ChunkTex) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.orm_rgba.clone() }
+}
+
+/// Mean baked roughness (0..1) over the chunk; a handy scalar for gpu3d's
+/// per-draw `MeshOpts.roughness` when not sampling a roughness/ORM map.
 pub fn chunk_mean_roughness(tex: ChunkTex) -> f32 {
     tex.mean_roughness
 }
 
-/// Raw bytes of all three maps (`w * h * 4 * 3`).
+/// Raw bytes of all four maps (`w * h * 4 * 4`: albedo, normal, roughness, ORM).
 pub fn chunk_tex_bytes(tex: ChunkTex) -> u64 {
-    tex.w * tex.h * 4u64 * 3u64
+    tex.w * tex.h * 4u64 * 4u64
 }
 
-/// Raw bytes of the two maps gpu3d v0.12 needs (albedo + normal with packed
-/// roughness alpha): `w * h * 4 * 2`.
+/// Raw bytes of the three maps gpu3d v0.13 uploads (albedo + normal with
+/// packed roughness alpha + ORM): `w * h * 4 * 3`.
 pub fn chunk_tex_upload_bytes(tex: ChunkTex) -> u64 {
-    tex.w * tex.h * 4u64 * 2u64
+    tex.w * tex.h * 4u64 * 3u64
 }
 
 /// Upload bytes plus a +33 % mip chain estimate.
 pub fn chunk_tex_mip_bytes(tex: ChunkTex) -> u64 {
     let u = chunk_tex_upload_bytes(tex)
     u + u / 3u64
+}
+
+// ---------------------------------------------------------------- detail overlay
+
+/// Side length of the world-UV detail-overlay tile (512² luma RGBA).
+pub const DETAIL_OVERLAY_SIZE: u64 = 512u64
+
+/// World size in metres that one repeat of the detail overlay covers.
+pub const DETAIL_OVERLAY_TILE_M: f64 = 32.0
+
+/// Raw RGBA8 image with dimensions (returned by `detail_overlay_texture`).
+pub struct TexRgba {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// Tileable periodic value noise in `[0, 1)` on a lattice of `period` cells
+/// across the unit tile; `(u, v)` are tile coordinates in `[0, 1)`.
+priv fn periodic_noise(seed: u64, u: f64, v: f64, period: i64) -> f64 {
+    let pu = u * period.to_f64()
+    let pv = v * period.to_f64()
+    let uf = std.f64.floor(pu)
+    let vf = std.f64.floor(pv)
+    let iu = uf.to_i64()
+    let iv = vf.to_i64()
+    let tu = pu - uf
+    let tv = pv - vf
+    let su = tu * tu * tu * (tu * (tu * 6.0 - 15.0) + 10.0)
+    let sv = tv * tv * tv * (tv * (tv * 6.0 - 15.0) + 10.0)
+    let x0 = iu % period
+    let x1 = (iu + 1i64) % period
+    let z0 = iv % period
+    let z1 = (iv + 1i64) % period
+    let a = hash2i(x0, z0, seed)
+    let b = hash2i(x1, z0, seed)
+    let c = hash2i(x0, z1, seed)
+    let d = hash2i(x1, z1, seed)
+    let ab = a + (b - a) * su
+    let cd = c + (d - c) * su
+    ab + (cd - ab) * sv
+}
+
+/// Tileable periodic fBm in `[0, 1]`: `octaves` octaves, doubling lattice
+/// frequency per octave from a base of `base_cells` cells across the tile.
+priv fn periodic_fbm(seed: u64, u: f64, v: f64, base_cells: i64, octaves: u64) -> f64 {
+    let sum = 0.0
+    let amp = 1.0
+    let norm = 0.0
+    let period = base_cells
+    let i = 0u64
+    while i < octaves {
+        sum += periodic_noise(seed_stream(seed, i), u, v, period) * amp
+        norm += amp
+        period *= 2i64
+        amp *= 0.5
+        i += 1u64
+    }
+    sum / norm
+}
+
+/// Builds the 512² world-UV detail overlay for gpu3d v0.13 slot 9 (luma
+/// multiply mode): tileable macro variation (periodic 4-octave fBm, 8-cell
+/// base) plus micro grain (periodic noise at 128 cells and a 256-cell octave),
+/// encoded as grayscale luma in R=G=B with alpha 255. Values are centred on
+/// 0.5 and clamped to `[0.25, 0.75]` (±0.25 around the neutral multiply);
+/// one tile covers `DETAIL_OVERLAY_TILE_M` = 32 m of world XZ. Periodic in
+/// both axes, deterministic in `seed`, pure.
+pub fn detail_overlay_texture(seed: u64) -> TexRgba {
+    let n = DETAIL_OVERLAY_SIZE
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let sm = seed_stream(seed, 101u64)
+    let sg = seed_stream(seed, 202u64)
+    let px_count = n * n
+    let k = 0u64
+    while k < px_count {
+        let ix = k % n
+        let iz = k / n
+        let u = (ix.to_f64() + 0.5) / n.to_f64()
+        let v = (iz.to_f64() + 0.5) / n.to_f64()
+        let macro = periodic_fbm(sm, u, v, 8i64, 4u64)
+        let grain = 0.65 * periodic_noise(sg, u, v, 128i64) + 0.35 * periodic_noise(seed_stream(seed, 303u64), u, v, 256i64)
+        let l = clamp_f64(0.5 + 0.52 * (macro - 0.5) + 0.24 * (grain - 0.5), 0.25, 0.75)
+        let b = u8c(l)
+        rgba.push(b)
+        rgba.push(b)
+        rgba.push(b)
+        rgba.push(255u8)
+        k += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// PNG-ready image view of a detail overlay texture.
+pub fn detail_png(tex: TexRgba) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.rgba.clone() }
 }
