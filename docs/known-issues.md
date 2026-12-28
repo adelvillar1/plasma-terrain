@@ -1,28 +1,63 @@
-# Known issues — terrain v0.5.0
+# Known issues — terrain v0.6.0
 
-## Burn-down status (2026-12-27)
+## Burn-down status (2026-12-28)
 
-32 KI rows (KI-1..KI-32) — 0 open, 32 accepted/documented.
-Version v0.5.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
-`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **64/64 passed**
-(48 carried + 16 new v0.5.0 road-network tests), probe table and pinned hashes
-in `tests/fixtures/NOTES.md`. v0.5.0 is Wave 11 Phase 5.2a: **road-network
-helpers** (`src/roads_network.blood`) — junction graph from polylines (shared
-vertex / T snap, ways split at nodes, degenerate half-ways dropped), per-class
-carriageway widths (`LANE_CLASS_*`), junction polygons (approach-buffer union
-with corner fillet arcs, disc bridges, `trim_m` + seam corners, CCW rings),
-trimmed 3-column road strips clipped at the junction seam with shared seam
-vertices, kerb/sidewalk loops that stop at junctions and follow the fillet
-arcs (dropped-kerb zones with ramps, optional arcs-off open paths), trimmed
-lane markings (class-gated centre dashes, clipped edge lines, stop bars,
-zebra bars, paint lift 0.02), `drape_polygon_mesh` ear-clipped junction
-surfaces + `junction_surface_mesh`, ring/tri overlap helpers, `network_stats`.
-Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
-(byte-identical, pinned hashes); v0.1–v0.4 APIs and tests unchanged.
+36 KI rows (KI-1..KI-36) — 2 fixed (KI-33, KI-34), 0 open, 34 accepted/documented.
+Version v0.6.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
+`blood check .` ok, `blood test . --release` **72/72 passed**, probe tables and
+pinned hashes in `tests/fixtures/NOTES.md`. v0.6.0 is Wave 12 Phase 3b: **roads**
+— `Junction.node_ids`, `junction_polygons_clustered` (trim clamp
+`min(trim, 0.5·L)`, 60° narrow-fork cap at the mouth intersection, closed-loop
+ways with no loop-node junction + untrimmed strip, overlapping/trim-linked
+junction ring union, short-link mid-plane clipping + bisector separation, exact
+strip-vs-junction triangle subtraction with a spatial grid, narrow kerb-nose
+chamfers; per-site gates jj/sj 0.0 and loop trim 0.0 on the four real networks;
+kerb defaults 0.24 m / 1.5 m ramp / `DROPPED_KERB_HALF_LEN_M` 3.4), **material
+v4** — ambientCG Grass004 CC0 lawn tile (green balance, clover/weed specks,
+roughness ≥ 0.75), 34 m + 9 m lawn macro, KI-34 tile-mip footprint fix
+(`arc = 2π·rad / w`), KI-33 absolute-metre heightfield contract, **far-ring
+2048×512 preset** (`ring_specs_far_hires`, +9 MiB, build-time bake note), KI-35
+(detail tile stays 32 m / 0.5) and KI-36 (ring 3/4 seam). `junction_polygons`
+kept as the v0.5.0 geometry-compatible entry; legacy `drape_road` /
+`kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged.
 
 ### Open (0)
 
-### Accepted / documented (32)
+### Fixed (2)
+
+- **KI-33 — Altitude rules unreachable on the origin-shifted heightfield →
+  fixed v0.6.0 (absolute-metre contract).** `splat_v4_at` compares
+  `height_at` with `snow_alt_m` and the high-altitude rock outcrop band in
+  absolute metres, but the app baked with the origin-shifted heightfield
+  (`height_at(0,0) = 0`, Golden observer at 1729.55 m) so snow above 2120 m /
+  outcrops at 2030 m were unreachable anywhere (`snow_frac` 0.000). v0.6.0
+  documents the contract on `bake_chunk_material_v4` (bake with an absolute
+  heightfield, e.g. `heightfield_from_dem_grid`; slope, curvature, flow, macro
+  and lawn macro are shift-invariant, so geometry meshes may stay shifted) and
+  adds the unit test "material v4: altitude rules read absolute metres (KI-33
+  contract; base 1900 m snows above 2120 m)": synthetic 1900 m base + 280 m
+  plateau → snow > 0.8 at 2180 m, 0 at 1900 m plain, 0 on a 1729.55 m flat,
+  0 on the shifted 0-base copy, normals shift-invariant to 1e-6. Spike 0T
+  verified on the golden DEM: `snow_frac` 0.009 vs 0.000 shifted; ring 4 gets
+  87 snow texels (0.03 %), 0 on rings 0–3; Golden observer stays snow-free
+  (correct). App Phase 5 must pass the absolute heightfield at the runtime
+  fallback bake too.
+- **KI-34 — Tile mip footprint used the mesh segment count → fixed v0.6.0
+  (`arc = 2π·rad / w`).** `bake_chunk_material_v4` selected the material-tile
+  mip from `2π·rad / chunk.segments` (mesh vertex spacing 0.2–0.6 m on ring 0)
+  instead of the baked texture's texel column width `2π·rad / w` (0.03 m on
+  ring 0), over-mipping tiles 6–20× tangentially and baking albedo/normal to
+  flat paint on rings 0–2. v0.6.0 uses `w` (chunk texture width) and adds the
+  regression test "material v4: KI-34 tile mip footprint uses texture width
+  (w), not chunk.segments": same geometry/segments (16) with tex_w 256 vs 16
+  must pick a lower tile mip (mean |n.xy| ratio > 1.25; measured 1.48 on the
+  fixture heightfield) and a ring-0-like chunk keeps mean |n.xy| > 0.04
+  (spike ring0 normal XY std 0.189 after re-bake vs 0.044 ring1). Fixture
+  chunk PNGs re-pinned in `tests/fixtures/NOTES.md`.
+
+### Verified / resolved by investigation (0)
+
+### Accepted / documented (34)
 
 - **KI-1 — Analytic erosion approximation, not a physical solver.**
   Shaping is domain-warped fBm + ridged multifractal (`ridge_mix`), high-
@@ -41,17 +76,22 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   non-finite height invalidates the grid (fallback flat 2×2); `height_at`
   maps NaN coordinates to the minimum corner. No tiled/streaming grids or
   non-square target grid (see KI-13).
-- **KI-3 — Texture memory and bake cost.** v0.3.0: default five-ring bake is
-  3,145,728 texels/channel (far ring raised to 1024×256): albedo 12.0 MiB,
+- **KI-3 — Texture memory and bake cost.** v0.6.0 default ladder: five-ring
+  bake is 3,145,728 texels/channel (far ring 1024×256): albedo 12.0 MiB,
   normal (with roughness alpha) 12.0 MiB, ORM 12.0 MiB, optional separate
   roughness 12.0 MiB → raw 48.0 MiB, upload (albedo + normal + ORM) **36.0 MiB**,
-  +33 % mips **48.0 MiB**, plus the 1.0 MiB detail overlay (1.33 MiB with
-  mips) → 37.0 MiB / 49.3 MiB with detail. Release bake cost is **~1,160 ms
-  for all five rings** (micro 1024² ~444 ms, detail 1024² ~370 ms, near
-  1024×512 ~166 ms, mid 1024×256 ~83 ms, far 1024×256 ~85 ms); dev builds are
-  several times slower. Baking is intentionally app-cached/offline, not
-  per-frame. No shared tiling detail atlas yet (per-chunk polar textures);
-  the 512² world-UV detail overlay is the shared detail layer.
+  +33 % mips **48.0 MiB**, plus the 2 × 1024² detail normal+height tiles
+  (8.0 MiB, 10.67 MiB with mips) → runtime base **44.0 MiB**, 58.7 MiB with
+  mips and detail. Release bake cost is **~1,176 ms Golden / 1,340 ms Chicago**
+  for all five rings on the fixture DEM (v0.4.0 was 916 / 1,064 ms; the lawn
+  macro adds two noise reads per texel; dev builds several times slower).
+  **v0.6.0 far-hires preset** `ring_specs_far_hires()` raises ring 4 to
+  **2048×512** (3.1 m radial rows; 2.8 m arc at 900 m, 7.7 m at 2500 m):
+  +9.0 MiB base upload (36 → 45 MiB, 44 → 53 MiB with detail normal tiles;
+  +12 MiB with mips) and **Golden five-ring bake 1,321 → 4,842 ms** (spike 0T,
+  build-time only) — not flipped in the library default (KI-36 seam must be
+  handled in the app). Baking is intentionally app-cached/offline, not
+  per-frame. No shared tiling detail atlas yet (per-chunk polar textures).
 - **KI-4 — Polar ring pinch and seam handling.**
   Ring 0 (0.5–16 m) closes the centre with a centre-cap triangle fan
   (`center_cap`, `cap_vertex`) instead of a degenerate polar column, so there
@@ -245,26 +285,32 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   app-side; the library ships only the continuous strips and
   `offset_polyline`. Recorded as a documented skip rather than a silent gap.
 - **KI-19 — Material tiles are CC0-derived with documented tone calibration, not raw PBR.**
-  The 7 512² tiles in `tests/fixtures/materials/` come from 7 Poly Haven
-  photogrammetry sets (CC0 1.0; leafy_grass, grass_ground, farm_soil,
-  rocks_ground_03, rock_face_03, rock_ground, snow_02) rasterised by
+  The 7 512² tiles in `tests/fixtures/materials/` come from six Poly Haven
+  photogrammetry sets (CC0 1.0: grass_ground, farm_soil, rocks_ground_03,
+  rock_face_03, rock_ground, snow_02) and **ambientCG Grass004** (procedural
+  PBR, CC0 1.0; v0.6.0 grass lawn tile), rasterised by
   `scripts/gen_material_tiles.py` (Pillow + numpy, network at generation only;
   URLs + sha256 pinned in `scripts/material_sources.json`). Each tile is
   **tone-calibrated**: chroma scaled about luma to a target mean saturation,
   exposure gained to a target mean luma, normal XY scaled per material and
-  renormalised (weak grass/dry/soil/snow boosted 1.5–2.1×, harsh rock tamed
+  renormalised (weak grass/dry/soil/snow boosted 1.5–2.2×, harsh rock tamed
   0.8×), ORM R is a height-cavity AO derived from the displacement map (box
   blur r=8 / 0.22 · 0.70, clamp 0.35..1; the source AO map is unused), G is the
   source roughness, B=0; height (normal A) is the p1..p99 displacement stretch;
-  green inverted (GL +Y up → library v-down). So albedo/roughness/AO are not
-  physical measurements and highlight/shadow response is not photometric.
-  Vision (1:1 2×2 sheets, honest): grass 3/5, dry 3/5, soil 3/5, scree 4/5,
-  rock 3/5, gravel 4/5, snow 3/5 (~3.3 avg; procedural fallback ~1.7/5) —
-  mid-grade rather than high-end: remaining complaints are fine-noise static on
-  grass/soil, soft ORM contrast and large-motif repetition of rock/snow at 2×2.
-  The procedural `mat_tile_new` generator stays as the offline fallback and
-  art-quality benchmark. Re-baking needs network + dev deps; tests read the
-  committed PNGs only.
+  green inverted (GL +Y up → library v-down). **v0.6.0 lawn tile** (ambientCG
+  Grass004 1K-JPG zip sha `4b63495f…`, Color `9e1c60da…`, NormalGL `8014a81d…`,
+  Rough `70658098…`, Disp `8268bbb7…`): luma 0.400, sat 0.420, green balance
+  mean R = 0.86·G / B = 0.62·G, normal ×2.2, 420 clover + 160 weed periodic
+  specks (seed 1206) in albedo/height/normal, source roughness remapped ≥ 0.75
+  (`0.75 + 0.25·r`), tile albedo sha `1d3a39075e16f26a…`; the other six tiles
+  are byte-identical to v0.4.0. So albedo/roughness/AO are not physical
+  measurements and highlight/shadow response is not photometric. Vision: v0.4
+  tiles 3–4/5 (grass dry leaf litter 3/5, procedural fallback ~1.7/5); spike 0T
+  Grass004 lawn sheet ranked #1 for whole-lawn read ("rich green, densest
+  clumping, no obvious tiling") and #2 at 1.6 m closeup, still mid-grade
+  rather than high-end. The procedural `mat_tile_new` generator stays as the
+  offline fallback and art-quality benchmark. Re-baking needs network + dev
+  deps; tests read the committed PNGs only.
 - **KI-20 — Triplanar cliff projection is a mechanism that is numerically neutral on Golden.**
   `bake_chunk_material_v4` switches rock/scree sampling to (x,h)/(z,h) planes
   on texels with `slope >= cliff_slope` (weight `w_cliff`, blended by |n.x|,
@@ -289,12 +335,14 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   40–41 ms release on the 1024² DEM fixtures. Heights are never written.
 - **KI-22 — Macro/meso/micro variation frequencies are fixed world-space rules.**
   `bake_chunk_material_v4` multiplies albedo by macro (0.12 at 900/420 m),
-  meso (noise at 60/18/6 m; 0.26/0.20/0.14) and band-limited micro bands
-  (10/3.4/1.2/0.5 m, each faded with `smoothstep(2·foot, 4·foot, λ)` so rings
-  do not jump frequency), plus a mild warm/cool tint (0.12/0.06). Strengths are
-  parameters (`macro_strength`, `meso_strength`, `micro_strength`), not per-biome
-  or per-material; no seasonal/snow-depth modulation; no slope-aligned strata
-  shift beyond the rock tile's own bedding.
+  meso (noise at 60/18/6 m; 0.26/0.20/0.14), a **v0.6.0 two-scale lawn macro**
+  on grass-weighted texels (34 m + 9 m noise; ±16 %/9 % luma, ±30 %/16 %
+  green↔straw R/B drift, `sw.grass·(1−w_cliff)` weight) and band-limited micro
+  bands (10/3.4/1.2/0.5 m, each faded with `smoothstep(2·foot, 4·foot, λ)` so
+  rings do not jump frequency), plus a mild warm/cool tint (0.12/0.06).
+  Strengths are parameters (`macro_strength`, `meso_strength`, `micro_strength`),
+  not per-biome or per-material; no seasonal/snow-depth modulation; no
+  slope-aligned strata shift beyond the rock tile's own bedding.
 - **KI-23 — z16 near-inset DEM NOT implemented (source dead).**
   Wave 11 spike 0e measured Mapzen terrarium `s3.amazonaws.com/elevation-tiles-
   prod/terrarium/16/{x}/{y}.png` → HTTP 404 for Chicago (16/16815/24357),
@@ -350,32 +398,52 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   Chicago 1/5 → 2/5 (bare harness, no shadows/specular/AO; detail reads as
   grain in the proxy) — see `tests/fixtures/NOTES.md`.
 - **KI-26 — Material tiles are build-time only; the library never uploads them.**
-  7 × 3 × 512² RGBA8 = 22,020,096 B (21.0 MiB raw; 15 MB PNG committed under
-  `tests/fixtures/materials/`); runtime terrain base level is 44.0 MiB (36 MiB
-  chunk albedo/normal/ORM + 8 MiB detail normal tiles), 61.5 MB with +33 % mips.
-  `mat_set_from_tiles` builds box-filtered mip chains in memory (baker only);
-  `mat_set_new` is the procedural fallback (48²-test size, 512² shipping);
-  `mat_set_bytes` reports base-level bytes. `gen_material_tiles.py` needs
-  network + Pillow + numpy and is documented dev-only — tests never run it;
-  the example exits 1 if the committed tile PNGs are missing. Re-baking with
-  different sources requires re-running the script and updating
+  7 × 3 × 512² RGBA8 = 22,020,096 B (21.0 MiB raw; **15,385,136 B = 14.7 MiB**
+  PNG committed under `tests/fixtures/materials/`, 23 PNGs incl. 2 detail
+  tiles; grass PNGs are written with Pillow's default encoder so their bytes
+  match the pinned spike-0T shas); runtime terrain base level is 44.0 MiB
+  (36 MiB chunk albedo/normal/ORM + 8 MiB detail normal tiles), 61.5 MB with
+  +33 % mips. `mat_set_from_tiles` builds box-filtered mip chains in memory
+  (baker only); `mat_set_new` is the procedural fallback (48²-test size, 512²
+  shipping); `mat_set_bytes` reports base-level bytes. `gen_material_tiles.py`
+  needs network + Pillow + numpy and is documented dev-only — tests never run
+  it; the example exits 1 if the committed tile PNGs are missing. The v0.6.0
+  script also fetches/extracts the verified ambientCG Grass004 zip. Re-baking
+  with different sources requires re-running the script and updating
   `materials/SOURCES.md` + the fixture tests' pinned hashes.
-- **KI-27 — Road-network scope limits: no turning lanes, islands or grade separation; no junction polygon merging.**
-  The v0.5.0 graph+junction model is a 2D centreline network: one carriageway
+- **KI-27 — Road-network scope limits: no turning lanes, islands or grade separation; clustered merge residuals.**
+  The graph+junction model is a 2D centreline network: one carriageway
   width per half-way (no lane-level turning lanes, lane arrows, medians,
   traffic islands or slip-lane radii), no bridges/tunnels/grade separation
   (a crossing without a shared node is deliberately left unmerged, and a
   shared node is always a flat at-grade junction), `oneway` is carried on
   `RoadWay`/`RoadHalfWay` but does not change geometry or markings (stop bars
-  span the whole carriageway). Adjacent junction polygons are not merged: a
-  half-way shorter than the sum of its two `trim_m` values drops its strip
-  (available length < 0.5 m) and the two junction polygons may overlap (no
-  union, no split/merge repair); `Junction` only handles one node at a time
-  (no multi-node junction clusters, no junction spanning a way shorter than
-  ~2 × (max half-width + fillet radius)). No kerb-return geometry around
-  building pads, no lane splits at forks beyond the generic fillet of the
-  narrowing/narrowing gap, and no frontage/access-driveway handling.
-- **KI-28 — Junction fillet is a heuristic (single radius, one arc per corner, chord-sampled).**
+  span the whole carriageway). **v0.6.0 `junction_polygons_clustered`** merges
+  any junction pair joined by a half-way whose end trims overlap
+  (`trim_a + trim_b > length`) or whose rings overlap geometrically: union of
+  the member rings, short-link mid-plane partition, perpendicular-bisector
+  separation, trim clamp `min(trim, 0.5·L)`, 60° narrow-fork cap at the mouth
+  intersection, no junction at a closed-loop node (untrimmed loop strip);
+  four-site gates: junction∩junction 2640/594/37/2244 → **0.0 m²**, strip∩junction
+  6.6/0/99.7/49.3 → **0.0 m²**, loop trim 59.7 → **0.0 m**, CCW 100 %,
+  watertight seams (exact strip-vs-junction triangle subtraction, untouched
+  triangles bit-identical). Residuals: (a) stale seam corner metadata on
+  clipped mouths after ring-edge snapping = **4 chicago / 0 res / 0 ind /
+  2 golden** approaches (down from 7/0/0/7; mesh overlap is 0 but kerb
+  chaining at those corners uses stale corner ids); (b) the `chicago_ind`
+  self-loop strip is untrimmed open-ended at the loop node and its 5° teardrop
+  tip self-overlaps over < 59 m (same asphalt material, z-fighting risk at the
+  same lift) while the loop stem kerb has no junction at the loop end;
+  (c) capped narrow forks end in a sharp mouth-intersection corner (no fillet);
+  (d) the union keeps the largest CCW loop (holes filled) — no general
+  hole/self-intersection repair for pathological rings; (e) junction clusters
+  can still fail to cover a way shorter than ~2 × (max half-width + fillet) if
+  its trims do not overlap a neighbour ring. No kerb-return geometry around
+  building pads, no lane splits at forks beyond the generic fillet/cap, and
+  no frontage/access-driveway handling. `Junction` gained `node_ids: Vec<u64>`
+  (cluster members, single = `[node_id]`); struct-literal consumers must add
+  it. `junction_polygons` stays the v0.5.0 unmerged geometry-compatible entry.
+- **KI-28 — Junction fillet is a heuristic (single radius, one arc per corner, chord-sampled; narrow forks capped).**
   Every concave corner between adjacent approaches is one circular arc of
   radius `r <= R = clamp(max half-width at the node, 2.5, 8.0)`; when the
   tangency distance `R * cot(gap/2)` would exceed `2R` the radius tightens
@@ -390,7 +458,13 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   outer corner is rounded with the road half-width, and a cul-de-sac cap is a
   semicircle of that radius). Trims are never shorter than the half-width and
   the mouth edge is straight across the approach (no skewed/bowed
-  cross-sections).
+  cross-sections). **v0.6.0 clustered path:** for adjacent approaches with
+  angular gap < 60° (`π/3`) both trims are capped at the mouth-side-line
+  intersection (`sp`/`tp`) instead of `sp + fillet tangent` (30–40° forks
+  drop from 26–29 m to ~10–16 m), the corner arc is skipped (sharp mouth
+  corner), and every trim is clamped to `min(trim, 0.5·half_way length)`; a
+  perpendicular arm shorter than the junction ring can be lost if a short-link
+  clip cuts its mouth (degenerate synthetic layouts only).
 - **KI-29 — Strips are 3-column, 2-vertex seams, flat cross-section; mouth edges interpolate linearly.**
   Network strips carry 3 vertices per interior row (left edge, centre, right
   edge) and 2 vertices on each seam row (`JUNCTION_SEAM_POINTS = 2`, the
@@ -407,7 +481,7 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   skips the guarded Catmull-Rom densifier (straight segments). `h > 0` lifts
   are uniform: no per-vertex terrain-conforming shoulder drop like
   `RoadOpts.shoulder_drop_m`.
-- **KI-30 — Kerb/sidewalk loops follow the ring boundary; dropped-kerb zones match within 3 m.**
+- **KI-30 — Kerb/sidewalk loops follow the ring boundary; dropped-kerb zones match within 3 m; v0.6.0 chamfers/defaults.**
   Kerbs and sidewalks are built only along the road-edge boundary chains
   (strip edges + junction ring gaps) — no sidewalks across parking lots, no
   separate sidewalk network, no building-frontage segments, no gap for
@@ -426,7 +500,15 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   station, and ramps linearly to the full height over `dropped_ramp_m`; there
   is no true crosswalk ramp (sidewalk dips with the kerb), no tactile paving,
   no driveway apron geometry, and `junction_arcs = false` removes all corner
-  arcs (open paths ending at the mouths).
+  arcs (open paths ending at the mouths). **v0.6.0:** a 0.6 m chamfer replaces
+  sharp kerb noses (turn > 120°, both adjacent segments ≥ 1.2 m;
+  `kerb_chamfers` in `KerbSidewalkMesh`, 21/48/15/44 on chicago/res/ind/golden);
+  defaults widened to kerb `0.24 m`, dropped ramp `1.5 m` and
+  `DROPPED_KERB_HALF_LEN_M = 3.4 m` (option defaults documented; app re-pins
+  2.2→3.4 / 1.0→1.5 / 0.18→0.24 in Phase 5); closed-loop ways emit the outer +
+  inner closed kerb boundary loops (chicago_ind loop). Residual: the self-loop
+  stem half-way has no junction at the loop end, so its kerb edges are not
+  emitted; dropped-kerb zone↔3 px capture gate is an app Phase 5 check.
 - **KI-31 — Markings are geometry only: paint albedo is the app's job; one uniform dash pattern; full-width stop bars.**
   `road_markings_trimmed` emits white-paint quads with no colour/material;
   the app must keep the paint albedo `<= ROAD_PAINT_ALBEDO_MAX` (0.34 linear)
@@ -446,7 +528,7 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   beyond the seam, at most 4 bars (`zebra_max_bars`), spanning the
   carriageway minus `edge_bar_m`; no staggered/diagonal crossings, no signal
   stop placement logic.
-- **KI-32 — No network validation or repair; O(n²) clustering; `JunctionApproach` Copy advice.**
+- **KI-32 — No network validation or repair; O(n²) clustering; Copy advice; `Junction.node_ids` field.**
   `road_network_from_polylines` clusters vertices within 0.5 m by a linear
   scan over nodes (O(points²) in the worst case — fine for city bundles of a
   few thousand points, not tuned for continent-scale data), snaps only way
@@ -463,4 +545,30 @@ Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
   `large_copy_struct`, same class as `MaterialParams`); `NetworkStats` is
   96 bytes with `@derive(Copy)` (advice). `Junction.ring_xz` and
   `RoadHalfWay.points_xz` are flat `Vec<f64>` copies (callers cannot borrow
-  the graph without cloning).
+  the graph without cloning). v0.6.0 adds `Junction.node_ids: Vec<u64>`
+  (breaking for struct-literal consumers) and a 32 m-grid spatial bucket in
+  the strip-vs-junction clip (golden strip stage 12.99 → 5.43 ms, total
+  25.75 → 17.43 ms min-of-5; candidate junctions stay in ascending order so
+  output is bit-identical to the unindexed scan).
+
+- **KI-35 — Detail-normal tile contributes ≤ +0.3 DN at street distance; plan's 12 DN detail-normal AC unreachable.**
+  The gpu3d slot-9 detail tile is 1024² over a 32 m world tile (3.1 cm texels,
+  mip-filtered at 3–30 m) and gpu3d caps `detail_strength` at 1.0; spike 0T
+  swept strength 0.25→0.75→1.0, world scale 32→12 m and ×3/×6 boosted
+  `detail_ground` normals: high-pass luma std stayed within ±0.3 DN of
+  baseline (7.2–10.4 DN at distance, 3.2–5.8 close) — only the capture patch
+  luma std (20.8–26.2 DN) passes. v0.6.0 keeps the detail tile at 32 m /
+  strength 0.5 (no runtime throb) and re-scoped the Wave 12 AC to patch luma
+  std ≥ 20 / hp ≥ 7; fixing the detail slot needs a design change (luma
+  detail + normal or a closer repeat with LOD), not a strength tweak.
+- **KI-36 — Bright cyan L-shaped seam on the ring 3/4 hill slope when haze is reduced.**
+  Spike 0T's far-ring 2048×512 + warm tint + reduced haze (fog 150–4000,
+  Aerial 0.00008, sun_hint 0.80) raised Golden ridge-band p10–p90 contrast
+  37.2 → 79.6 DN (2.14×) but revealed a bright cyan/white L-shaped seam near
+  capture (x≈1120–1279, y≈250–300) that the old heavy haze masked; it is not
+  present in baseline captures. Root cause is app-side (ring 3/4 skirt/seam
+  colour/normal or tint interaction), not reproduced by the pure library bake
+  (chunk meshes are unchanged; skirt depths/seam chord gaps pinned). Recorded
+  as an app Phase 5 prerequisite: fix the seam (or mask it) before enabling
+  `ring_specs_far_hires()` + the haze table; the library default stays
+  1024×256 and the far-hires preset is opt-in.

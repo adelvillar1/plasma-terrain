@@ -5,29 +5,45 @@ from a **real DEM grid in absolute metres** (`DemGrid` →
 `heightfield_from_dem_grid`, with `base_elevation`/`relief_m` and optional
 ≤1 m micro-detail) or the seeded procedural fallback (fBm/ridged heightfields
 with analytic height/slope/normal queries), crack-free polar-ring chunked LOD
-meshes (5 rings, 105,376 tris), **material v4** per-chunk baking from 7
-tileable CC0 PBR materials (grass / dry grass / soil / scree / rock / gravel /
-snow; bake-time splat with slope / altitude / curvature / flow masks,
-triplanar cliffs, DEM cavity AO, macro/meso/micro variation and ORM maps),
+meshes (5 rings, 105,376 tris, optional far-ring 2048×512 preset), **material
+v4** per-chunk baking from 7 tileable CC0 PBR materials (grass = ambientCG
+Grass004 lawn tile / dry grass / soil / scree / rock / gravel / snow; bake-time
+splat with slope / altitude / curvature / flow masks, triplanar cliffs, DEM
+cavity AO, macro/meso/micro variation, 34 m + 9 m lawn macro and ORM maps),
 2 × 1024² **detail normal+height tiles** (gpu3d v0.14 slot 9 normal mode +
 parallax alpha, 32 m world tile) plus the legacy 512² luma detail overlay,
 draped road ribbons with marking helpers, **kerb / sidewalk ribbons + polyline
 offset** for road edges, **road-network helpers** (junction graph from
-polylines, per-class widths, junction polygons with corner fillet arcs, trimmed
-watertight strips, kerb/sidewalk loops that stop at junctions and follow the
-arcs, trimmed markings + stop bars + zebra, ear-clipped junction surfaces) and
+polylines, per-class widths, junction polygons with corner fillet arcs,
+`junction_polygons_clustered` trim-clamped/fork-capped/loop-aware merged
+junction rings with exact strip clipping, watertight strips, kerb/sidewalk
+loops that stop at junctions and follow the arcs, trimmed markings + stop bars
++ zebra, ear-clipped junction surfaces) and
 placement/density helpers including a **vegetation `DensityGrid`**
 (`density_from_cells` max-per-cell rule, `class_at`, `species_weights_at`,
 `tree_density_grid`). Pure L1 library; no GPU, I/O, services or failures.
 
-Status: **v0.5.0** (Blood 0.0.19, macOS arm64; Wave 11 Phase 5.2a). Pure
+Status: **v0.6.0** (Blood 0.0.19, macOS arm64; Wave 12 Phase 3b). Pure
 library: no `needs`, no failures, no I/O. Dependencies `geom` and `png`
 (`Dep { name: "geom" }`, `Dep { name: "png" }`; `png` is only used for
 `png.Image` return types — callers call `png.encode`). No app/sky vocabulary,
-no `dem` dependency (plain f32 grid input). v0.5.0 adds `src/roads_network.blood`
-(junctions, trimmed strips, kerb/sidewalk loops, markings, draped junction
-surfaces); legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh`
-and every earlier API are unchanged (legacy outputs pinned byte-identical).
+no `dem` dependency (plain f32 grid input). v0.6.0 adds: **clustered junctions**
+(`Junction.node_ids`, `junction_polygons_clustered` — trim clamp
+`min(trim, 0.5·L)`, 60° narrow-fork cap at the mouth intersection, closed-loop
+ways with no loop-node junction + untrimmed strip, union of overlapping /
+trim-linked junction rings with short-link mid-plane clipping + bisector
+separation, exact strip-vs-junction triangle subtraction with a 32 m spatial
+grid, 0.6 m narrow kerb-nose chamfers; per-site gates jj/sj 0.0 and loop trim
+0.0 on the four real `roads.json` networks; kerb defaults widened to 0.24 m /
+1.5 m ramp / `DROPPED_KERB_HALF_LEN_M` 3.4); **material v4** — ambientCG
+`Grass004` CC0 lawn tile (luma 0.40, sat 0.42, green balance R=0.86·G /
+B=0.62·G, normal ×2.2, 420 clover + 160 weed specks, roughness remap ≥ 0.75),
+34 m + 9 m lawn macro, KI-34 tile-mip footprint fix (`arc = 2π·rad / w`),
+KI-33 absolute-metre heightfield contract; **far-ring 2048×512 preset**
+(`ring_specs_far_hires`, +9 MiB); KI-33..KI-36 filed. `junction_polygons` stays
+the v0.5.0 geometry-compatible unmerged entry; legacy `drape_road` /
+`kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` and every earlier API are
+unchanged (legacy outputs pinned byte-identical).
 
 ## Contract
 
@@ -38,9 +54,10 @@ heightfield + queries), `src/dem_grid.blood` (DEM-grid heightfield path),
 + legacy detail overlay), `src/material_v4.blood` (v0.4 material tiles, splat
 v4, triplanar/cavity/macro bake, detail normal+height tiles),
 `src/roads.blood` (draped roads + markings + road distance + kerb/sidewalk
-ribbons + polyline offset), `src/roads_network.blood` (v0.5.0 road-network
-graph, junction polygons, trimmed strips, kerb/sidewalk loops, trimmed
-markings, draped junction surfaces) and `src/placement.blood` (point rules, density
+ribbons + polyline offset), `src/roads_network.blood` (v0.6.0 road-network
+graph, junction polygons + clustered junction merges, trimmed strips,
+kerb/sidewalk loops + chamfers, trimmed markings, draped junction surfaces)
+and `src/placement.blood` (point rules, density
 maps, building pads, vegetation DensityGrid). World units are metres, +Y up;
 X/Z are the ground plane. All outputs are deterministic for the given
 params/seed/arguments; fixtures pin the outputs (`tests/fixtures/NOTES.md`).
@@ -314,21 +331,33 @@ World tile size `mat_tile_m(kind)`: grass/dry 4 m, soil 3 m, scree 5 m, rock
 0.075 / 0.130 / 0.022 / 0.070 m; `mat_normal_scale`: 0.55 / 0.50 / 0.65 /
 0.75 / 0.80 / 0.80 / 0.60; `mat_name(kind)` returns the kind string.
 
-**Sources (CC0).** The shipped tile art is 7 Poly Haven photogrammetry sets,
-CC0 1.0, rasterised to 512² by `scripts/gen_material_tiles.py` (dev-only;
-Pillow + numpy; network at generation only; URLs + pinned sha256 in
-`scripts/material_sources.json`; outputs + derivation in
-`tests/fixtures/materials/SOURCES.md`): `leafy_grass` (grass), `grass_ground`
-(dry), `farm_soil` (soil), `rocks_ground_03` (scree), `rock_face_03` (rock),
-`rock_ground` (gravel), `snow_02` (snow). Per tile: albedo = source diffuse
-(wrap-resized), tone-calibrated (chroma → target saturation, gain → target
-luma); normal = source `nor_gl` wrap-resized, XY scaled per kind and
-renormalised, green inverted (GL +Y up → library v-down); height (normal A) =
-source displacement p1..p99 stretch; ORM R = height-cavity AO (periodic box
-blur r=8 px / 0.22 · 0.70, clamp 0.35..1), G = source roughness, B = 0. The
-procedural stamp generator (`mat_tile_new`, `mat_set_new`) stays as the pure
-fallback (~1.7/5 art, KI-19). Tile bytes: 7 × 3 × 512² × 4 = **22,020,096 B
-(21.0 MiB)** raw, build-time only (never uploaded; PNG fixtures 15 MB).
+**Sources (CC0).** The shipped tile art is six Poly Haven photogrammetry sets
+and one ambientCG procedural PBR set, all CC0 1.0, rasterised to 512² by
+`scripts/gen_material_tiles.py` (dev-only; Pillow + numpy; network at
+generation only; URLs + pinned sha256 in `scripts/material_sources.json`;
+outputs + derivation in `tests/fixtures/materials/SOURCES.md`):
+`Grass004` (grass, ambientCG 1K-JPG zip sha `4b63495f459db848…`, Color
+`9e1c60da…`, NormalGL `8014a81d…`, Rough `70658098…`, Disp `8268bbb7…`),
+`grass_ground` (dry), `farm_soil` (soil), `rocks_ground_03` (scree),
+`rock_face_03` (rock), `rock_ground` (gravel), `snow_02` (snow). Per tile:
+albedo = source diffuse (wrap-resized), tone-calibrated (chroma → target
+saturation, gain → target luma); normal = source `nor_gl` wrap-resized, XY
+scaled per kind and renormalised, green inverted (GL +Y up → library v-down);
+height (normal A) = source displacement p1..p99 stretch; ORM R = height-cavity
+AO (periodic box blur r=8 px / 0.22 · 0.70, clamp 0.35..1), G = source
+roughness, B = 0. **v0.6.0 grass lawn tile** (Wave 12 spike 0T): luma 0.400,
+sat 0.420, green balance mean R = 0.86·G and B = 0.62·G (luma re-normalised),
+normal XY ×2.2, 420 clover + 160 weed periodic specks (seed 1206; albedo
+tints, height bumps, normal gradient) and source roughness remapped to
+≥ 0.75 (`0.75 + 0.25·r`). Tile albedo sha
+`1d3a39075e16f26a0863bf11effb64e1503436bd313dab106d312e7df44564c7` (711,829 B,
+mean RGB (95.7,111.5,68.9), G−R +15.8 DN, luma std 20.6 DN), normal sha
+`51a09d4c8660c1c7…`, ORM sha `a9bcb92ad937fc16…` (mean 0.816, min 0.757); the
+other six kinds are byte-identical to v0.4.0. The procedural stamp generator
+(`mat_tile_new`, `mat_set_new`) stays as the pure fallback (~1.7/5 art,
+KI-19). Tile bytes: 7 × 3 × 512² × 4 = **22,020,096 B (21.0 MiB)** raw,
+build-time only (never uploaded; committed PNGs 15,385,136 B = 14.7 MiB, 23
+PNGs incl. both detail tiles).
 
 - `pub struct MatTile { kind, w, h, albedo, normal_height, orm }`.
 - `mat_tile_new(kind: u64, seed: u64, n: u64) -> MatTile` — procedural
@@ -369,20 +398,30 @@ fallback (~1.7/5 art, KI-19). Tile bytes: 7 × 3 × 512² × 4 = **22,020,096 B
   D8 flow lines, grass remainder; sums to 1.
 - `bake_chunk_material_v4(hf: Heightfield, chunk: ChunkMesh, params:
   MaterialParamsV4, m: view MatSet, sm: view SurfaceMaps) -> ChunkTex` — per
-  texel: tile samples at footprint-matched mips, triplanar rock/scree on steep
-  texels (`w_cliff = smoothstep(cliff_slope, cliff_slope+0.10, slope+noise)`,
+  texel: tile samples at footprint-matched mips (v0.6.0 KI-34: texel footprint
+  is `max(2π·rad / w, radial row step)` using the texture width `w`, not
+  `chunk.segments`), triplanar rock/scree on steep texels
+  (`w_cliff = smoothstep(cliff_slope, cliff_slope+0.10, slope+noise)`,
   (x,h)/(z,h) planes blended by |n.x|,|n.z|), tile-normal slopes projected onto
   the ring tangent frame (`-slope·normal_strength`), macro 900/420 m + meso
-  60/18/6 m + band-limited micro bands (10/3.4/1.2/0.5 m faded by
+  60/18/6 m + **v0.6.0 lawn macro** (34 m + 9 m: luma ×1±(0.16·l1+0.09·l2),
+  R/B green↔straw drift `±(0.30·l1+0.16·l2)` weighted by `sw.grass·(1−w_cliff)`)
+  + band-limited micro bands (10/3.4/1.2/0.5 m faded by
   `smoothstep(2·foot, 4·foot, λ)`), ORM R = tile AO × DEM cavity AO ×
   (1 − 0.12·steep) clamped 0.35..1, G = blended tile roughness, B = 0.
-  Returns the same `ChunkTex` as v3 (`chunk_*_png`, `chunk_mean_roughness`,
+  **Heightfield contract (KI-33):** pass an **absolute-metre** heightfield
+  (e.g. `heightfield_from_dem_grid`); snow / high-altitude outcrop rules
+  compare `height_at` against `snow_alt_m`. Slope, curvature, flow and every
+  macro field are shift-invariant, so geometry meshes may stay on the
+  origin-shifted heightfield while this bake uses the absolute one. Returns
+  the same `ChunkTex` as v3 (`chunk_*_png`, `chunk_mean_roughness`,
   `chunk_tex_*_bytes` helpers apply unchanged).
 - Heights are **byte-identical**: baking never mutates `hf.heights` (FNV
   `12492395923984373128` Golden / `17359076287340344659` Chicago identical
   before/after, 0/64 `height_at` mismatches; KI-14). Measured 5-ring release
-  bake with 512² tiles: **Golden 916 ms** (target ≤ 1,500), **Chicago 1,064 ms**
-  (target ≤ 2,200); spike 0e measured 1,467 / 2,148 ms on a loaded host.
+  bake with 512² tiles (v0.6.0): **Golden 1,176 ms** (target ≤ 1,500),
+  **Chicago 1,340 ms** (target ≤ 2,200); v0.4.0 measured 916 / 1,064 ms (the
+  lawn macro adds two noise reads per texel).
   Speckle probe (spike 0e): ring-1 flat luma residual after 3×3 blur 0.0586
   (v3) → 0.0016 (v4) = −97 %; cliff/flat high-frequency ratio 0.62–0.68
   (≤ 1.5); grazing stretch 1.00–1.04 (KI-20: triplanar is neutral on Golden's
@@ -402,9 +441,11 @@ fallback (~1.7/5 art, KI-19). Tile bytes: 7 × 3 × 512² × 4 = **22,020,096 B
   Deterministic; not byte-identical to the Python-made fixtures.
 - `detail_normal_png(tex: TexRgba) -> png.Image` — PNG-ready view.
 - Committed fixtures (CC0-derived, `tests/fixtures/materials/`):
-  `detail_ground.png` (1024², 2,093,213 B, sha `de9b8d5e…`, height mean
-  0.4869 std 0.1688) and `detail_rock.png` (1024², 683,956 B, sha
-  `b8309b48…`, height mean 0.5551 std 0.2135). 2 × 4 MiB = **8.0 MiB** runtime
+  `detail_ground.png` (1024², 2,065,135 B, sha `09ad2c7e7041ed0d…`, height
+  mean 0.4586 std 0.1561 — Grass004 + specks + KI-34 mip fix) and
+  `detail_rock.png` (1024², 683,956 B, sha `b8309b48…`, height mean 0.5551
+  std 0.2135). Detail tile stays 32 m world / strength 0.5 (KI-35). 2 × 4 MiB
+  = **8.0 MiB** runtime
   (10.67 MiB with mips), replacing the 1 MiB luma overlay → **+7 MiB**;
   terrain runtime base level **44.0 MiB** (36 chunk + 8 detail). The legacy
   `detail_overlay_texture`/`detail_png` luma API stays for v0.3 consumers.
@@ -512,12 +553,14 @@ ribbons or pre-fillet the polyline; kerb/sidewalk corner fans are app-side.
 
 ### Road network (`src/roads_network.blood`, v0.5.0)
 
-Wave 11 Phase 5.2a: pure road-network helpers that replace per-way independent
-ribbons at junctions. Pipeline: `road_network_from_polylines` →
-`junction_polygons` → `trimmed_road_strips` / `trimmed_kerb_sidewalk` /
-`road_markings_trimmed` (+ `junction_surface_mesh` for the junction asphalt).
-Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` are unchanged
-(byte-identical, pinned hashes in the tests).
+Wave 11 Phase 5.2a + Wave 12 Phase 3b: pure road-network helpers that replace
+per-way independent ribbons at junctions. Pipeline:
+`road_network_from_polylines` → **`junction_polygons_clustered`** (v0.6.0; the
+v0.5.0 `junction_polygons` remains as the unmerged compatibility entry) →
+`trimmed_road_strips` / `trimmed_kerb_sidewalk` / `road_markings_trimmed`
+(+ `junction_surface_mesh` for the junction asphalt). Legacy `drape_road` /
+`kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` are unchanged (byte-identical,
+pinned hashes in the tests).
 
 **Class widths (`LANE_CLASS_*`, `road_width_for_class`, `road_class_name`).**
 
@@ -560,11 +603,12 @@ appearance, half-ways by (way, chunk). `network_stats(network) -> NetworkStats`
 [2], half_ways, path_half_ways, total_length_m, carriageway_length_m,
 path_length_m, carriageway_area_m2, min_width_m, max_width_m`).
 
-**Junction polygons — `junction_polygons(network, opts: JunctionOpts) -> Vec<Junction>`.**
+**Junction polygons — `junction_polygons(network, opts: JunctionOpts) -> Vec<Junction>` (v0.5.0-compatible, unmerged) and `junction_polygons_clustered(network, opts: JunctionOpts) -> Vec<Junction>` (v0.6.0).**
 One `Junction` per node with at least one carriageway approach (path-only
-approaches excluded): `Junction { node_id, x, z, degree, fillet_radius_m,
-corner_arcs, arc_segments, ring_xz, approaches, area_m2, corner_base,
-corner_count }` and `JunctionApproach { half_id, at_from, class, width_m,
+approaches excluded): `Junction { node_id, node_ids, x, z, degree,
+fillet_radius_m, corner_arcs, arc_segments, ring_xz, approaches, area_m2,
+corner_base, corner_count }` (`node_ids: Vec<u64>` = sorted cluster member
+node ids, single-node junction = `[node_id]`) and `JunctionApproach { half_id, at_from, class, width_m,
 dir_x, dir_z, trim_m, trim_x, trim_z, low_x, low_z, high_x, high_z, low_index,
 high_index, low_corner, high_corner, gap_corner }`. `JunctionOpts {
 fillet_radius_m, arc_segments_per_quarter }`; `JunctionOpts.default()` =
@@ -598,6 +642,29 @@ Rules:
 - Ring helpers: `ring_signed_area_xz`, `ring_area_xz`, `ring_contains_xz`
   (even-odd), `tri_area_xz`, `tri_overlap_area_xz` (convex clip; used by the
   overlap asserts).
+- **v0.6.0 clustered merge (`junction_polygons_clustered`).** Base junction
+  rings are built with (a) every approach trim clamped to
+  `min(trim, 0.5·half_way length)`, (b) a **60° narrow-fork cap**: adjacent
+  approaches with angular gap `< π/3` cap both trims at the mouth-side-line
+  intersection (`sp`/`tp`, no fillet arc), (c) **closed-loop ways** (a
+  half-way with `from == to`): no junction polygon at the loop node. Junctions
+  joined by a half-way with `trim_a + trim_b > length` or whose rings overlap
+  are unioned (union-find → ring polygon union; shared reverse edges dropped,
+  largest CCW loop kept), short links partition both rings at the mid-plane,
+  remaining ring overlaps are split by the nodes' perpendicular bisector,
+  approach mouth corners are re-seated on the union ring (swallowed arms ray
+  cast to the far boundary), and global corner ids are re-assigned. Internal
+  half-ways (both ends in the same junction) are skipped by strips, kerbs and
+  markings; `rn_find_approach` matches `(half_id, at_from)`.
+  **Measured gates on the four real `roads.json` networks**
+  (`tests/fixtures/loc/`, OSM ODbL — see `tests/fixtures/loc/NOTES.md`):
+  junction∩junction 2640.47/594.36/36.86/2244.15 m² → **0.0 all**;
+  strip∩junction 6.60/0/99.68/49.29 m² → **0.0 all**; closed-loop trim
+  59.70 → **0.0 m** (chicago_ind loop node dropped); junctions 218→182,
+  121→112, 45→43, 264→233 (22/9/1/24 clusters, 49/18/2/53 members); CCW
+  100 %; stale seam metadata after corner snapping 4/0/0/2 approaches;
+  strip seam match 433/12, 286/0, 88/0, 579/10. `junction_polygons` keeps the
+  exact v0.5.0 geometry (no clamp/fork/loop/clip).
 
 **Strips — `trimmed_road_strips(hf, network, junctions, opts: RoadStripOpts) -> RoadStripMesh`.**
 Carriageway quad strips for every non-path half-way: row 0 = junction A seam
@@ -614,7 +681,14 @@ area, union = sum of parts, no strip triangle inside any junction ring).
 `RoadStripMesh { positions, normals, uvs, indices, tris, verts, strips,
 seam_verts, length_m, bounds }`; 3 columns, `4 * n_seg - 2` tris per strip
 (**200 tris / 151 verts per 100 m**; X arm 49.5 m = 98 tris; 100 m straight
-residential = 93 m / 186 tris).
+residential = 93 m / 186 tris). **v0.6.0 exact clipping:** after strips are
+built, every strip triangle that overlaps any ear-clipped junction triangle
+(area > 1e-4 m²) is replaced by its exact convex outside pieces re-emitted at
+`height_at + lift` with world UVs; untouched triangles copy original f32
+vertices bit-for-bit. The junction lookup uses a 32 m uniform grid over
+junction bboxes (candidates sorted ascending → identical output to the
+unindexed scan; golden strip stage 12.99 → 5.43 ms min-of-5, total road build
+25.75 → 17.43 ms; spike 0R's unindexed golden total was ≈ 65 ms).
 
 **Kerb + sidewalk — `trimmed_kerb_sidewalk(hf, network, junctions, opts: KerbSidewalkOpts) -> KerbSidewalkMesh`.**
 Boundary chains: every half-way contributes its left and right strip edge
@@ -632,16 +706,22 @@ sidewalk_width_m` (3 columns, edges at `lift + kerb height`, mid column
 join) at `kerb_width`, `kerb_width + sidewalk_width / 2`, `kerb_width +
 sidewalk_width` follow the fillet arcs (arc stations are radial). Kerb and
 sidewalk never cross a mouth (asserted: zero overlap with strips and junction
-surfaces). `KerbSidewalkOpts { kerb_width_m 0.18 (clamps 0.15–0.30),
+surfaces). `KerbSidewalkOpts { kerb_width_m 0.24 (clamps 0.15–0.30),
 kerb_height_m 0.12 (0.02–0.50), sidewalk_width_m 2.0 (1.7–2.2), crown_m 0.02,
-lift_m 0.02, dropped_height_m 0.02, dropped_ramp_m 1.0, junction_arcs true,
-zones: Vec<DroppedKerb> }`; `DroppedKerb { x, z, half_len_m }`,
+lift_m 0.02, dropped_height_m 0.02, dropped_ramp_m 1.5, junction_arcs true,
+zones: Vec<DroppedKerb> }` (v0.6.0 widens default kerb 0.18→0.24 m and ramp
+1.0→1.5 m so the kerb face reads ≥ 3 px at capture scale; also
+`DROPPED_KERB_HALF_LEN_M = 3.4` documented as the recommended zone
+half-length); `DroppedKerb { x, z, half_len_m }`,
 `kerb_opts_add_zone(mut opts, x, z, half_len_m)`: a zone applies to a loop when
 its centre lies within `DROPPED_KERB_MATCH_M` (3 m) of the loop, flattening the
 kerb to `dropped_height_m` within `half_len_m` arc distance of the nearest
 station with a linear `dropped_ramp_m` ramp back to `kerb_height_m`.
 `KerbSidewalkMesh { kerb: RibbonMesh, sidewalk: RibbonMesh, paths,
-closed_loops, corner_arcs, dropped_kerbs }`; `junction_arcs = false` emits the
+closed_loops, corner_arcs, dropped_kerbs, kerb_chamfers }` (v0.6.0:
+`kerb_chamfers` counts 0.6 m chamfers on sharp kerb noses — turn > 120° with
+both adjacent segments ≥ 1.2 m; closed-loop ways emit outer + inner closed
+kerb boundary loops); `junction_arcs = false` emits the
 strip-edge polylines only (open paths, `paths = 2` per half-way, no arcs). X:
 1 closed loop, 280 stations, 1,680 kerb tris / 1,680 verts, 1,120 sidewalk
 tris / 840 verts, loop length 489.79 m (4 × 49.5 m edges + 4 × 90° arcs +
@@ -685,7 +765,8 @@ segments (`trimmed_kerb_sidewalk`); the junction surface is asphalt only.
 
 ```blood
 let net = terrain.road_network_from_polylines(ways)
-let js = terrain.junction_polygons(net, terrain.JunctionOpts.default())
+// v0.6.0: clustered merge (use junction_polygons for the v0.5.0 unmerged geometry)
+let js = terrain.junction_polygons_clustered(net, terrain.JunctionOpts.default())
 let lift = 0.02
 let strips = terrain.trimmed_road_strips(hf, net, js, terrain.RoadStripOpts.default())
 let jt = terrain.junction_surface_mesh(js, hf, lift, 8.0)
@@ -882,7 +963,7 @@ terrain.density_set_grid(mut dp, move grid)
 // grid term is 0 outside the grid rectangle.
 ```
 
-## Non-goals (v0.5.0)
+## Non-goals (v0.6.0)
 
 - No GPU/web/IO/app concerns: upload, batching, shadows, noise/ambient
   occlusion are the renderer's job; no sky or app vocabulary.
@@ -898,16 +979,21 @@ terrain.density_set_grid(mut dp, move grid)
   and z15 adds only +2–3 % relief — dropped, see KI-23.
 - No interior spanning or cut-and-fill for roads/kerbs/sidewalks; ribbons
   follow `height_at` (lifted by `lift_m`), and `junction_fillet` is skipped
-  (KI-18). The v0.5.0 road network covers junction geometry (KI-27..KI-32):
-  **no lane-level turning lanes or lane markings per direction, no traffic
-  islands / medians / slip lanes, no bridges, tunnels or grade separation, no
-  junction polygon merging (half-ways shorter than their two trims drop their
-  strip and may leave overlapping junction polygons), no oneway-aware lane
-  geometry (the tag is carried on ways/half-ways only), no kerb-return design
-  radius per corner (one heuristic fillet radius), no tactile paving or
-  crosswalk paint beyond the fixed zebra bars, no paint colour/material, no
-  3D kerb returns around building pads, and no network validation/repair
-  (unmerged crossings stay unmerged by design).**
+  (KI-18). The v0.6.0 road network covers junction geometry (KI-27..KI-32,
+  KI-33..KI-36 elsewhere): **no lane-level turning lanes or lane markings per
+  direction, no traffic islands / medians / slip lanes, no bridges, tunnels or
+  grade separation, no oneway-aware lane geometry (the tag is carried on
+  ways/half-ways only), no kerb-return design radius per corner (one heuristic
+  fillet radius; narrow forks capped at the mouth intersection), no tactile
+  paving or crosswalk paint beyond the fixed zebra bars, no paint
+  colour/material, no 3D kerb returns around building pads, and no network
+  validation/repair (unmerged crossings stay unmerged by design).** Cluster
+  merge residuals (KI-27): 4 chicago / 2 golden clipped mouths keep stale seam
+  metadata, the chicago_ind closed-loop strip self-overlaps at the 5° teardrop
+  tip and its stem kerb has no loop-end junction. **Far-ring 2048×512 is an
+  opt-in preset** (`ring_specs_far_hires`), default stays 1024×256; the app
+  must resolve the KI-36 ring 3/4 cyan seam before enabling it with reduced
+  haze. Detail tile stays 32 m / 0.5 (KI-35).
 - **Triplanar only at bake time on steep texels** (rock/scree); no vertex-space
   triplanar, no multi-ring tiling atlas, no per-biome material tiles or detail
   tiles; detail normal+height tiles are world-UV normal perturbation (no
@@ -933,11 +1019,13 @@ terrain.density_set_grid(mut dp, move grid)
 - **landscape 3D scenes** — `chunk_meshes` + `bake_chunk_material` +
   `drape_road` + `tree_density`/`grass_density` generic ground layer (not
   tied to any sky app; usable by any gpu3d/Three.js viewer).
-- **street-level 3D viewers** — the v0.5.0 road network: `trimmed_road_strips`
-  + `junction_surface_mesh` as one asphalt surface, `trimmed_kerb_sidewalk`
-  for kerbs/sidewalks with corner arcs and dropped kerbs, `road_markings_trimmed`
-  for centre dashes / edge lines / stop bars / zebra crossings (no
-  app-specific vocabulary; any viewer with a `Heightfield` can call them).
+- **street-level 3D viewers** — the v0.6.0 road network:
+  `junction_polygons_clustered` + `trimmed_road_strips` +
+  `junction_surface_mesh` as one asphalt surface, `trimmed_kerb_sidewalk` for
+  kerbs/sidewalks with corner arcs, chamfers and dropped kerbs,
+  `road_markings_trimmed` for centre dashes / edge lines / stop bars / zebra
+  crossings (no app-specific vocabulary; any viewer with a `Heightfield` can
+  call them).
 - **map / urban twin apps** — per-class widths, junction polygons (area,
   corner arcs, trims), `network_stats`, dropped-kerb zones and trimmed
   markings as queryable data for dashboards, accessibility audits (dropped
@@ -946,8 +1034,10 @@ terrain.density_set_grid(mut dp, move grid)
 
 ## Testing
 
-- `tests/terrain_tests.blood` — **48 pure tests** (27 carried from v0.2.0 +
-  9 from v0.3.0 + 12 new in v0.4.0): determinism, bilinear/bicubic math,
+- `tests/terrain_tests.blood` — **52 pure tests** (27 carried from v0.2.0 +
+  12 v0.4.0 + 4 v0.6.0 additions: KI-33 absolute heightfield, KI-34
+  mip regression, far-hires preset, Grass004 tile/bake probes): determinism,
+  bilinear/bicubic math,
   finite-difference gradient vs `normal_at`, DEM validation, ring/ladder and
   tri budgets, mesh validity/finite/winding/area, vertex heights and normals,
   skirt vertex geometry, centre-cap/no-polar-pinch, seam chord gaps vs skirt
@@ -1012,13 +1102,21 @@ terrain.density_set_grid(mut dp, move grid)
   `blood run --release terrain.main` (chunk PNGs + measurement JSON) and
   `scripts/gen_dem_fixtures.py` (DEM grids); provenance and numbers in
   `tests/fixtures/NOTES.md`, `materials/SOURCES.md` and `dem/NOTES.md`.
+- `tests/roads_clustered_tests.blood` — **4 v0.6.0 tests**: short-link node
+  cluster (node_ids sorted, every approach trim ≤ 0.5·L, internal link has no
+  strip, deterministic), 60° narrow fork cap (v0.5.0 trim > 20 m → capped
+  ≤ 16 m, valid ring/seams), closed-loop way (no loop-node junction, untrimmed
+  80 m strip, two closed kerb loops), and the four real `roads.json` site
+  probe (pinned junction/cluster/strip/kerb/marking counts, jj/sj overlap ≤
+  gates = 0, loop trim 0, seam counts; §Real-site probe table in
+  `tests/fixtures/NOTES.md`).
 - Fresh workspace copy verification: `blood check .` ok;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test .` → **64/64 passed** (48 carried +
-  16 new v0.5.0).
+  `blood test . --release` → **72/72 passed** (52 `terrain_tests` +
+  16 `roads_network_tests` + 4 `roads_clustered_tests`).
 
 ## Known issues
 
-See `docs/known-issues.md` (KI-1..KI-32): analytic erosion approximation,
+See `docs/known-issues.md` (KI-1..KI-36): analytic erosion approximation,
 texture memory/bake cost, polar-ring pinch handling, uniform Catmull-Rom road
 overshoot, simple markings, visual residuals from the v0.1 sheet review,
 DEM-grid cell/fixture limits, no DEM erosion, ORM/detail limits, ribbon
@@ -1036,4 +1134,14 @@ one arc per corner / tangency cap / chord sampling), KI-29 (3-column strips,
 KI-30 (kerb loops on the ring boundary, bend/cul-de-sac disc radius, dropped
 zone matching), KI-31 (markings geometry only: paint albedo cap, uniform dash
 pattern, full-width stop bars) and KI-32 (no network validation/repair,
-O(n²) clustering, 144-byte `JunctionApproach` Copy advice).
+O(n²) clustering, 144-byte `JunctionApproach` Copy advice; v0.6.0 adds
+`Junction.node_ids` breaking struct literals). **v0.6.0 adds KI-33 (fixed:
+absolute-metre heightfield contract for altitude rules; unit test 1900 m base
++ 280 m plateau snows above 2120 m), KI-34 (fixed: tile mip footprint uses
+texture width `w`, not `chunk.segments`; ring 0 normal detail restored),
+KI-35 (accepted: detail-normal slot contributes ≤ +0.3 DN at 3–30 m; tile
+stays 32 m / 0.5; AC re-scoped to patch luma std ≥ 20 / hp ≥ 7) and KI-36
+(accepted/app prerequisite: reduced haze reveals a cyan ring 3/4 L-shaped seam
+on the Golden right hill; far-ring 2048×512 + fog 150–4000 / Aerial 0.00008 /
+sun_hint 0.80 are app Phase 5 params, preset exposed via
+`ring_specs_far_hires()`).**

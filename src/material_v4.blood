@@ -1,9 +1,11 @@
-/// Wave 11 terrain material system v4: 7 tileable PBR materials (procedural
-/// stamp generator as the offline/fallback source, CC0 scanned Poly Haven
-/// tiles loaded through `mat_set_from_tiles`), bake-time splat with slope /
-/// altitude / curvature / flow masks, triplanar cliff projection, DEM cavity
-/// AO, macro + meso + band-limited micro variation, and 1024² detail tiles in
-/// gpu3d v0.14 slot-9 normal+height mode. Heights are never modified (KI-14).
+/// Wave 11 terrain material system v4 (v0.6.0: Grass004 lawn tile + 34/9 m
+/// lawn macro + KI-34 mip footprint + KI-33 absolute-metre contract): 7
+/// tileable PBR materials (procedural stamp generator as the offline/fallback
+/// source; six CC0 Poly Haven tiles + ambientCG Grass004 loaded through
+/// `mat_set_from_tiles`), bake-time splat with slope / altitude / curvature /
+/// flow masks, triplanar cliff projection, DEM cavity AO, macro + meso +
+/// band-limited micro variation, and 1024² detail tiles in gpu3d v0.14 slot-9
+/// normal+height mode. Heights are never modified (KI-14).
 /// Pure pixel code, deterministic; PNG encoding goes through `png`.
 namespace terrain
 
@@ -1434,8 +1436,17 @@ priv fn tile_at(m: view MatSet, kind: u64, u: f64, v: f64, foot_m: f64, which: u
 
 /// Computes v4 chunk material: tile-sampled splat albedo, tangent normal from
 /// the tile normal maps (triplanar on cliffs), ORM (DEM cavity AO x tile AO,
-/// blended roughness), macro variation. Textures inside `hf` are untouched.
-/// Deterministic.
+/// blended roughness), macro + meso + micro variation, and the v0.6.0
+/// two-scale lawn macro (34 m + 9 m luma / green-straw drift on grass texels).
+///
+/// **Heightfield contract (KI-33, v0.6.0):** pass a heightfield whose heights
+/// are **absolute metres** (e.g. `heightfield_from_dem_grid`). The snow
+/// (`snow_alt_m`) and altitude dry/rock masks compare `height_at` against real
+/// elevation, so an origin-shifted heightfield (`height_at(0,0) = 0`) silently
+/// makes every altitude rule unreachable. Slope, curvature, flow, macro and the
+/// lawn macro are shift-invariant, so geometry meshes may stay on the
+/// origin-shifted heightfield while this bake uses the absolute one. Textures
+/// inside `hf` are untouched. Deterministic.
 pub fn bake_chunk_material_v4(
     hf: Heightfield, chunk: ChunkMesh, params: MaterialParamsV4,
     m: view MatSet, sm: view SurfaceMaps,
@@ -1470,9 +1481,13 @@ pub fn bake_chunk_material_v4(
             let th = u * two_pi
             let cth = std.f64.cos(th)
             let sth = std.f64.sin(th)
-            // texel footprint in metres -> tile mip level
+            // texel footprint in metres -> tile mip level (KI-34, v0.6.0):
+            // the texture's texel column width is 2*pi*rad / w (u spans the
+            // full circle over w texels). The mesh segment spacing
+            // (chunk.segments) over-estimates it 6-20x and over-mips the tile,
+            // blurring the baked albedo/normal to flat paint on rings 0-2.
             let rad = ring_radius(spec, v)
-            let arc = two_pi * rad / chunk.segments.to_f64()
+            let arc = two_pi * rad / w.to_f64()
             let r2 = ring_radius(spec, if v + 1.0 / hh.to_f64() < 1.0 { v + 1.0 / hh.to_f64() } else { 1.0 })
             let rad_step = std.f64.abs(r2 - rad)
             let foot = if arc > rad_step { arc } else { rad_step }
@@ -1603,6 +1618,14 @@ pub fn bake_chunk_material_v4(
             let mwr = 1.0 + params.macro_strength * 1.1 * mac2 + params.meso_strength * 0.12 * mn2
             let mwb = 1.0 - params.macro_strength * 1.1 * mac2 - params.meso_strength * 0.12 * mn2
             let mg = 1.0 + params.meso_strength * 0.06 * mn1
+            // v0.6.0 lawn macro: two extra patch scales (34 m + 9 m) on
+            // grass-weighted texels so the 4 m lawn tile does not read as a
+            // repeating carpet at 2-30 m (luma + green/straw hue drift).
+            let wg_lawn = sw.grass * (1.0 - w_cliff)
+            let lp1 = noise2(seed_stream(s, 91u64), x * 0.029, z * 0.029) - 0.5
+            let lp2 = noise2(seed_stream(s, 92u64), x * 0.111, z * 0.111) - 0.5
+            let lawn_l = 1.0 + wg_lawn * (0.16 * lp1 + 0.09 * lp2)
+            let lawn_h = wg_lawn * (0.30 * lp1 + 0.16 * lp2)
             // band-limited world-scale micro detail (1.2 / 3.4 / 10 m waves),
             // each faded out where the texel footprint cannot resolve it, so
             // rings blend without a frequency jump (no speckle, no banding)
@@ -1616,9 +1639,9 @@ pub fn bake_chunk_material_v4(
             let mi3 = (noise2(seed_stream(s, 83u64), x * 0.10, z * 0.10) - 0.5) * k3
             let mic = 1.0 + params.micro_strength * (0.24 * mi0 + 0.26 * mi1 + 0.24 * mi2 + 0.18 * mi3)
             let mwarm = params.micro_strength * (mi1 + mi2)
-            let cr = clamp_f64(r * mlum * mwr * mic * (1.0 - 0.05 * mwarm), 0.0, 1.0)
-            let cg = clamp_f64(g * mlum * mg * mic, 0.0, 1.0)
-            let cb = clamp_f64(bl * mlum * mwb * mic * (1.0 + 0.07 * mwarm), 0.0, 1.0)
+            let cr = clamp_f64(r * mlum * mwr * mic * lawn_l * (1.0 + 0.10 * lawn_h) * (1.0 - 0.05 * mwarm), 0.0, 1.0)
+            let cg = clamp_f64(g * mlum * mg * mic * lawn_l, 0.0, 1.0)
+            let cb = clamp_f64(bl * mlum * mwb * mic * lawn_l * (1.0 - 0.12 * lawn_h) * (1.0 + 0.07 * mwarm), 0.0, 1.0)
 
             // cavity AO from DEM concavity + tile AO + mild slope agent
             let cav = sm_at(sm.cavity.view_of(), sm, x, z)

@@ -1,15 +1,37 @@
 {
-  "_comment": "Pinned CC0 scanned PBR sources for terrain v0.4.0 material tiles (Poly Haven, CC0). gen_material_tiles.py downloads each 1K JPG, verifies sha256, rasterises to 512² tiles (albedo / normal+height alpha / ORM) and 2 x 1024² detail normal+height tiles. Licence: CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/).",
+  "_comment": "Pinned CC0 PBR sources for terrain v0.6.0 material tiles: six Poly Haven scanned sets (CC0 1.0) and ambientCG Grass004 (procedural PBR, CC0 1.0) for the lawn tile. gen_material_tiles.py downloads each source, verifies the pinned sha256 digests, rasterises to 512\u00b2 tiles (albedo / normal+height alpha / ORM) and 2 x 1024\u00b2 detail normal+height tiles. Licences: CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/, https://docs.ambientcg.com/license/).",
   "kinds": {
     "grass": {
-      "asset": "leafy_grass",
-      "page": "https://polyhaven.com/a/leafy_grass",
-      "licence": "CC0",
+      "asset": "Grass004",
+      "source": "ambientcg",
+      "page": "https://ambientcg.com/view?id=Grass004",
+      "licence": "CC0 1.0",
+      "zip": {
+        "url": "https://ambientcg.com/get?file=Grass004_1K-JPG.zip",
+        "sha256": "4b63495f459db8481f4d5144e4e9069345c81cf898cc71f2216f5dd3bb344469",
+        "bytes": 11003149
+      },
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/leafy_grass/leafy_grass_diff_1k.jpg", "sha256": "cfa40bc9d9417d1852db8753a8d5917f110c40101179f63543c382e39bc05e4a", "bytes": 1195394},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/leafy_grass/leafy_grass_nor_gl_1k.jpg", "sha256": "832328216adc0a7e1f70a31d5ee48c9ab7f2152d83816122736cf42ac4b2ebd6", "bytes": 1466049},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/leafy_grass/leafy_grass_rough_1k.jpg", "sha256": "0c2a1d91aacb8e54a496051b59854e51e456fe858abeade778e308359ef16463", "bytes": 511385},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/leafy_grass/leafy_grass_disp_1k.jpg", "sha256": "3c78000885796046cc90cec2a61abea0f65cd8fb6585ac2a7b5987f73c5aa98e", "bytes": 742755}
+        "diff": {
+          "member": "Grass004_1K-JPG_Color.jpg",
+          "sha256": "9e1c60da44b34a9738b1256ba827541f097dc583521b1d281e61b5f4b4217bc5",
+          "bytes": 1985561
+        },
+        "nor_gl": {
+          "member": "Grass004_1K-JPG_NormalGL.jpg",
+          "sha256": "8014a81d896a5c589b60612a769bc39eb1213e48d96f6146f485ea36e9e9610f",
+          "bytes": 2339612
+        },
+        "rough": {
+          "member": "Grass004_1K-JPG_Roughness.jpg",
+          "sha256": "706580983860f942e141acdd68c4128dd683be50fcc5d85b7c67a9a3a8c7bac0",
+          "bytes": 851664
+        },
+        "disp": {
+          "member": "Grass004_1K-JPG_Displacement.jpg",
+          "sha256": "8268bbb7075ea22714913ab3f38a9ff35a2c759cb7d4961a2e87d0ef29b1b849",
+          "bytes": 918011
+        }
       }
     },
     "dry": {
@@ -17,66 +39,168 @@
       "page": "https://polyhaven.com/a/grass_ground",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_diff_1k.jpg", "sha256": "a79cc5ed65af0f80261b39a383b64a8c5272c5144d724deb43dbc29f0e4cd19b", "bytes": 876584},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_nor_gl_1k.jpg", "sha256": "7000e2ccd479bb7b66dcdf4faef7b47554324566886314ca620cbf03e274e826", "bytes": 1310516},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_rough_1k.jpg", "sha256": "111341f948b7e073edf7ac6add8777e1bf10df8959400df3863243e89bbc8c08", "bytes": 328190},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_disp_1k.jpg", "sha256": "7363f35a24809de03f965ca6afaf1786722473c5155b16548cd3f04ea25b3a95", "bytes": 732755}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_diff_1k.jpg",
+          "sha256": "a79cc5ed65af0f80261b39a383b64a8c5272c5144d724deb43dbc29f0e4cd19b",
+          "bytes": 876584
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_nor_gl_1k.jpg",
+          "sha256": "7000e2ccd479bb7b66dcdf4faef7b47554324566886314ca620cbf03e274e826",
+          "bytes": 1310516
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_rough_1k.jpg",
+          "sha256": "111341f948b7e073edf7ac6add8777e1bf10df8959400df3863243e89bbc8c08",
+          "bytes": 328190
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_disp_1k.jpg",
+          "sha256": "7363f35a24809de03f965ca6afaf1786722473c5155b16548cd3f04ea25b3a95",
+          "bytes": 732755
+        }
+      },
+      "source": "polyhaven"
     },
     "soil": {
       "asset": "farm_soil",
       "page": "https://polyhaven.com/a/farm_soil",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_diff_1k.jpg", "sha256": "bfa2850109d1018ecb25342d9f17a5a81e826f7c67edfcaa7c878b60e62cc010", "bytes": 735837},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_nor_gl_1k.jpg", "sha256": "d67b68bf19c1176af28b19cbc55e13365ef4653faa7a00650fe9ffed5e03b35a", "bytes": 1541114},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_rough_1k.jpg", "sha256": "e20991112d705bfb0fce2fe2e8f770b5ec62dfd31c5636aa096b9e0dd2765c17", "bytes": 279247},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_disp_1k.jpg", "sha256": "ccdc8a1080d8ca22ac6f172d9933ef99cf9843b96472d0866b8c0225bab72b05", "bytes": 526464}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_diff_1k.jpg",
+          "sha256": "bfa2850109d1018ecb25342d9f17a5a81e826f7c67edfcaa7c878b60e62cc010",
+          "bytes": 735837
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_nor_gl_1k.jpg",
+          "sha256": "d67b68bf19c1176af28b19cbc55e13365ef4653faa7a00650fe9ffed5e03b35a",
+          "bytes": 1541114
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_rough_1k.jpg",
+          "sha256": "e20991112d705bfb0fce2fe2e8f770b5ec62dfd31c5636aa096b9e0dd2765c17",
+          "bytes": 279247
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/farm_soil/farm_soil_disp_1k.jpg",
+          "sha256": "ccdc8a1080d8ca22ac6f172d9933ef99cf9843b96472d0866b8c0225bab72b05",
+          "bytes": 526464
+        }
+      },
+      "source": "polyhaven"
     },
     "scree": {
       "asset": "rocks_ground_03",
       "page": "https://polyhaven.com/a/rocks_ground_03",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_diff_1k.jpg", "sha256": "9f46c9792ad7152d27877fce81f581876d3978d8118798f669115729d7979de1", "bytes": 901869},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_nor_gl_1k.jpg", "sha256": "a137756108be4fc755790769c8b66c68704b5ea9bd95dc52df0ede6db0779836", "bytes": 1482792},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_rough_1k.jpg", "sha256": "7791ba65e790bf67e289648338c40f91fca12bc32887d1906a7692b770cc2726", "bytes": 454409},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_disp_1k.jpg", "sha256": "f136cf05c1f0d581c432985247b0b70260465c43d8eab825c681d5e386a566d2", "bytes": 230552}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_diff_1k.jpg",
+          "sha256": "9f46c9792ad7152d27877fce81f581876d3978d8118798f669115729d7979de1",
+          "bytes": 901869
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_nor_gl_1k.jpg",
+          "sha256": "a137756108be4fc755790769c8b66c68704b5ea9bd95dc52df0ede6db0779836",
+          "bytes": 1482792
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_rough_1k.jpg",
+          "sha256": "7791ba65e790bf67e289648338c40f91fca12bc32887d1906a7692b770cc2726",
+          "bytes": 454409
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rocks_ground_03/rocks_ground_03_disp_1k.jpg",
+          "sha256": "f136cf05c1f0d581c432985247b0b70260465c43d8eab825c681d5e386a566d2",
+          "bytes": 230552
+        }
+      },
+      "source": "polyhaven"
     },
     "rock": {
       "asset": "rock_face_03",
       "page": "https://polyhaven.com/a/rock_face_03",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_diff_1k.jpg", "sha256": "ea48e0e47ad42c8bd312476178b1248ec66f0eb19156a26a1c222f2a40caaf2d", "bytes": 927082},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_nor_gl_1k.jpg", "sha256": "c6423169583f31715cf0636954bad524e806848a5f2861fcea6794275f726ff0", "bytes": 1146788},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_rough_1k.jpg", "sha256": "9e3d9a2fd75244892e7acb6bab2eaed1279299510a7970672c0ee27ff1c19fea", "bytes": 638904},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_disp_1k.jpg", "sha256": "fb053bfd46cef976da9cfee67f045367469cddd69469dcacd67d3fca4bd41545", "bytes": 264231}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_diff_1k.jpg",
+          "sha256": "ea48e0e47ad42c8bd312476178b1248ec66f0eb19156a26a1c222f2a40caaf2d",
+          "bytes": 927082
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_nor_gl_1k.jpg",
+          "sha256": "c6423169583f31715cf0636954bad524e806848a5f2861fcea6794275f726ff0",
+          "bytes": 1146788
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_rough_1k.jpg",
+          "sha256": "9e3d9a2fd75244892e7acb6bab2eaed1279299510a7970672c0ee27ff1c19fea",
+          "bytes": 638904
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_disp_1k.jpg",
+          "sha256": "fb053bfd46cef976da9cfee67f045367469cddd69469dcacd67d3fca4bd41545",
+          "bytes": 264231
+        }
+      },
+      "source": "polyhaven"
     },
     "gravel": {
       "asset": "rock_ground",
       "page": "https://polyhaven.com/a/rock_ground",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_diff_1k.jpg", "sha256": "bec2573bc8aa9c714b690df753730e41f2077a1f0bbca83b13e055c86b4d5626", "bytes": 817925},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_nor_gl_1k.jpg", "sha256": "eea3e980653ff19938326fe6416c717f69c1493d16caec54ce2797460157efbf", "bytes": 1430284},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_rough_1k.jpg", "sha256": "2585e6eda380d10b081448fd98bc4e8c37b3e8947a26ec7d95d361920d36b2e7", "bytes": 521080},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_disp_1k.jpg", "sha256": "e4582d578857ec4dc2c1324b28d3595ec9f5dba94f0ebeb6ecfef6d3c8a9a221", "bytes": 257866}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_diff_1k.jpg",
+          "sha256": "bec2573bc8aa9c714b690df753730e41f2077a1f0bbca83b13e055c86b4d5626",
+          "bytes": 817925
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_nor_gl_1k.jpg",
+          "sha256": "eea3e980653ff19938326fe6416c717f69c1493d16caec54ce2797460157efbf",
+          "bytes": 1430284
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_rough_1k.jpg",
+          "sha256": "2585e6eda380d10b081448fd98bc4e8c37b3e8947a26ec7d95d361920d36b2e7",
+          "bytes": 521080
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_ground/rock_ground_disp_1k.jpg",
+          "sha256": "e4582d578857ec4dc2c1324b28d3595ec9f5dba94f0ebeb6ecfef6d3c8a9a221",
+          "bytes": 257866
+        }
+      },
+      "source": "polyhaven"
     },
     "snow": {
       "asset": "snow_02",
       "page": "https://polyhaven.com/a/snow_02",
       "licence": "CC0",
       "files": {
-        "diff": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_diff_1k.jpg", "sha256": "523a4e69c90b96d787dd69b897f29a2b3761a017024405c60aa630d1e8e9009a", "bytes": 325497},
-        "nor_gl": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_nor_gl_1k.jpg", "sha256": "9495ec680616b8340e2cbecbd151bff84c690cfad4209e90cc98d2d0ba81f810", "bytes": 1081858},
-        "rough": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_rough_1k.jpg", "sha256": "b6dea8039ac2a5beaed6fd41834fb55540cc76b492edd1d48ba2da2f30f1cb75", "bytes": 146089},
-        "disp": {"url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_disp_1k.jpg", "sha256": "aa3e8bcb3158bd27ce69c60aa6ba73370c3f15009788d4b95371e53b4d8e6214", "bytes": 143888}
-      }
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_diff_1k.jpg",
+          "sha256": "523a4e69c90b96d787dd69b897f29a2b3761a017024405c60aa630d1e8e9009a",
+          "bytes": 325497
+        },
+        "nor_gl": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_nor_gl_1k.jpg",
+          "sha256": "9495ec680616b8340e2cbecbd151bff84c690cfad4209e90cc98d2d0ba81f810",
+          "bytes": 1081858
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_rough_1k.jpg",
+          "sha256": "b6dea8039ac2a5beaed6fd41834fb55540cc76b492edd1d48ba2da2f30f1cb75",
+          "bytes": 146089
+        },
+        "disp": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/snow_02/snow_02_disp_1k.jpg",
+          "sha256": "aa3e8bcb3158bd27ce69c60aa6ba73370c3f15009788d4b95371e53b4d8e6214",
+          "bytes": 143888
+        }
+      },
+      "source": "polyhaven"
     }
   }
 }

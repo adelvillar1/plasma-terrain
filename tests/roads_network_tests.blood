@@ -830,7 +830,7 @@ test "kerbs: arcs at every corner, one loop around the X, no sidewalk across roa
     assert ks.sidewalk.verts == 840u64 && ks.sidewalk.tris == 1120u64
     assert rn_ok(ks.kerb.length_m, 489.7852, 1.0e-3)
     assert rn_ok(ks.sidewalk.length_m, ks.kerb.length_m, 1.0e-9)
-    assert rn_ok(ks.kerb.width_m, 0.18, 1.0e-12) && rn_ok(ks.sidewalk.width_m, 2.0, 1.0e-12)
+    assert rn_ok(ks.kerb.width_m, 0.24, 1.0e-12) && rn_ok(ks.sidewalk.width_m, 2.0, 1.0e-12)
     let i = 0u64
     while i < ks.kerb.verts {
         let slot = i % 6u64
@@ -874,11 +874,11 @@ test "kerbs: arcs at every corner, one loop around the X, no sidewalk across roa
     let ks2 = trimmed_kerb_sidewalk(hf, net_x(), juncs(net_x()), KerbSidewalkOpts.default())
     assert rn_fnv_f32(ks.kerb.positions.view_of()) == rn_fnv_f32(ks2.kerb.positions.view_of())
     assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == rn_fnv_f32(ks2.sidewalk.positions.view_of())
-    assert rn_fnv_f32(ks.kerb.positions.view_of()) == 1060814044016290426u64
-    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == 625022090105690072u64
+    assert rn_fnv_f32(ks.kerb.positions.view_of()) == 14620126977792037481u64
+    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == 9313991219500847217u64
 }
 
-test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1 m ramp; arcs off gives open paths" {
+test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1.5 m ramp; arcs off gives open paths" {
     let hf = nhf()
     let net = net_x()
     let js = juncs(net)

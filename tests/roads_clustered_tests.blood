@@ -1,0 +1,800 @@
+/// Clustered-junction, trim-clamp, narrow-fork, closed-loop and kerb-detail
+/// tests for the v0.6.0 road-network pipeline, plus the four real-site
+/// `roads.json` merge-gate probe (`tests/fixtures/loc/<site>/roads.json`).
+///
+/// The probe helper copies (`sp0_*`) mirror the app's roads loader / way
+/// chaining / overlap measurement so the per-site gates measure the same
+/// geometry the app builds. Fixtures are read-only OSM-derived road bundles
+/// (© OpenStreetMap contributors, ODbL 1.0); see `tests/fixtures/NOTES.md`.
+namespace terrain
+
+// ---------------------------------------------------------------- app copies
+
+pub struct Sp0Road {
+    pub class: str,
+    pub width_m: f64,
+    pub oneway: bool,
+    pub points_xz: Vec<f64>,
+}
+
+pub struct Sp0Path {
+    pub class: str,
+    pub points_xz: Vec<f64>,
+    pub width_m: f64,
+    pub oneway: bool,
+}
+
+priv fn sp0_s_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let v = c.opt_str(key)?
+    v ?? fallback
+}
+
+priv fn sp0_parse_roads(text: str) -> Vec<Sp0Road> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<Sp0Road>(64u64)
+    let roads_opt = root.opt_field("roads")?
+    if roads_opt is .Some(cur) {
+        let more = true
+        while more {
+            let nr = cur.next_elem()?
+            if nr is .Some(r) {
+                let pts = Vec.with_capacity<f64>(16u64)
+                let pts_opt = r.opt_field("points_xz")?
+                if pts_opt is .Some(pc) {
+                    let more_p = true
+                    while more_p {
+                        let np = pc.next_elem()?
+                        if np is .Some(v) {
+                            pts.push(v.as_f64()?)
+                        } else {
+                            more_p = false
+                        }
+                    }
+                }
+                out.push(Sp0Road {
+                    class: sp0_s_or(r, "class", "")?,
+                    width_m: r.opt_f64("width_m")? ?? 7.0,
+                    oneway: r.opt_bool("oneway")? ?? false,
+                    points_xz: pts,
+                })
+            } else {
+                more = false
+            }
+        }
+    }
+    out
+}
+
+priv fn sp0_lane_class_for_highway(class: str) -> u64 {
+    if class == "service" { return LANE_CLASS_SERVICE }
+    if class == "residential" { return LANE_CLASS_RESIDENTIAL }
+    if class == "living_street" { return LANE_CLASS_LIVING_STREET }
+    if class == "tertiary" { return LANE_CLASS_TERTIARY }
+    if class == "secondary" { return LANE_CLASS_SECONDARY }
+    if class == "primary" { return LANE_CLASS_PRIMARY }
+    if class == "footway" || class == "path" || class == "pedestrian" || class == "cycleway" || class == "steps" {
+        return LANE_CLASS_FOOTWAY
+    }
+    LANE_CLASS_UNCLASSIFIED
+}
+
+priv fn sp0_way_eff_width(class: u64, width_m: f64) -> f64 {
+    let w = if width_m > 0.0 { width_m } else { 0.0 }
+    road_width_clamped(class, w)
+}
+
+priv fn sp0_end_dist2(pts: [f64], i_end: bool, q: [f64], q_end: bool) -> f64 {
+    let ni = pts.len() / 2u64
+    let nq = q.len() / 2u64
+    if ni == 0u64 || nq == 0u64 { return 1.0e30 }
+    let ix = if i_end { pts[(ni - 1u64) * 2u64] } else { pts[0u64] }
+    let iz = if i_end { pts[(ni - 1u64) * 2u64 + 1u64] } else { pts[1u64] }
+    let qx = if q_end { q[(nq - 1u64) * 2u64] } else { q[0u64] }
+    let qz = if q_end { q[(nq - 1u64) * 2u64 + 1u64] } else { q[1u64] }
+    let dx = ix - qx
+    let dz = iz - qz
+    dx * dx + dz * dz
+}
+
+priv fn sp0_way_closed(pts: [f64]) -> bool {
+    let n = pts.len() / 2u64
+    if n < 2u64 { return true }
+    let dx = pts[0u64] - pts[(n - 1u64) * 2u64]
+    let dz = pts[1u64] - pts[(n - 1u64) * 2u64 + 1u64]
+    dx * dx + dz * dz < 0.25
+}
+
+priv fn sp0_chain_road_ways(ways: Vec<RoadWay>) -> Vec<RoadWay> {
+    let n = ways.len()
+    let pts = Vec.with_capacity<Vec<f64>>(n)
+    let cls = Vec.with_capacity<u64>(n)
+    let wid = Vec.with_capacity<f64>(n)
+    let ow = Vec.with_capacity<bool>(n)
+    let alive = Vec.with_capacity<bool>(n)
+    for w in ways.view_of() {
+        pts.push(w.points_xz.clone())
+        cls.push(w.class)
+        wid.push(w.width_m)
+        ow.push(w.oneway)
+        alive.push(true)
+    }
+    let changed = true
+    let mut_guard = 0u64
+    while changed && mut_guard < n {
+        mut_guard += 1u64
+        let mut_changed = false
+        let i = 0u64
+        while i < n && !mut_changed {
+            if !alive[i] || sp0_way_closed(pts[i].view_of()) {
+                i += 1u64
+                continue
+            }
+            let j = i + 1u64
+            while j < n && !mut_changed {
+                if !alive[j] || sp0_way_closed(pts[j].view_of())
+                    || cls[i] != cls[j] || ow[i] != ow[j]
+                    || std.f64.abs(sp0_way_eff_width(cls[i], wid[i]) - sp0_way_eff_width(cls[j], wid[j])) > 0.01 {
+                    j += 1u64
+                    continue
+                }
+                let mut_i_end = false
+                let mut_j_end = false
+                let mut_hit = false
+                if sp0_end_dist2(pts[i].view_of(), false, pts[j].view_of(), false) < 0.25 { mut_hit = true; mut_i_end = false; mut_j_end = false }
+                else if sp0_end_dist2(pts[i].view_of(), false, pts[j].view_of(), true) < 0.25 { mut_hit = true; mut_i_end = false; mut_j_end = true }
+                else if sp0_end_dist2(pts[i].view_of(), true, pts[j].view_of(), false) < 0.25 { mut_hit = true; mut_i_end = true; mut_j_end = false }
+                else if sp0_end_dist2(pts[i].view_of(), true, pts[j].view_of(), true) < 0.25 { mut_hit = true; mut_i_end = true; mut_j_end = true }
+                if !mut_hit {
+                    j += 1u64
+                    continue
+                }
+                let ni = pts[i].len() / 2u64
+                let jx = if mut_i_end { pts[i][(ni - 1u64) * 2u64] } else { pts[i][0u64] }
+                let jz = if mut_i_end { pts[i][(ni - 1u64) * 2u64 + 1u64] } else { pts[i][1u64] }
+                let mut_third = false
+                let k = 0u64
+                while k < n {
+                    if alive[k] && k != i && k != j {
+                        let qn = pts[k].len() / 2u64
+                        let dx0 = pts[k][0u64] - jx
+                        let dz0 = pts[k][1u64] - jz
+                        if dx0 * dx0 + dz0 * dz0 < 0.25 { mut_third = true }
+                        let dx1 = pts[k][(qn - 1u64) * 2u64] - jx
+                        let dz1 = pts[k][(qn - 1u64) * 2u64 + 1u64] - jz
+                        if dx1 * dx1 + dz1 * dz1 < 0.25 { mut_third = true }
+                    }
+                    k += 1u64
+                }
+                if mut_third {
+                    j += 1u64
+                    continue
+                }
+                let a = Vec.with_capacity<f64>(pts[i].len() + pts[j].len())
+                let nia = pts[i].len() / 2u64
+                if mut_i_end {
+                    let p = 0u64
+                    while p < nia {
+                        a.push(pts[i][p * 2u64])
+                        a.push(pts[i][p * 2u64 + 1u64])
+                        p += 1u64
+                    }
+                } else {
+                    let p = 0u64
+                    while p < nia {
+                        let q = nia - 1u64 - p
+                        a.push(pts[i][q * 2u64])
+                        a.push(pts[i][q * 2u64 + 1u64])
+                        p += 1u64
+                    }
+                }
+                let nj2 = pts[j].len() / 2u64
+                let p = 0u64
+                while p < nj2 {
+                    let take = p > 0u64
+                    if take {
+                        let q = if mut_j_end { nj2 - 1u64 - p } else { p }
+                        let qx = pts[j][q * 2u64]
+                        let qz = pts[j][q * 2u64 + 1u64]
+                        let an = a.len() / 2u64
+                        let dxq = qx - a[(an - 1u64) * 2u64]
+                        let dzq = qz - a[(an - 1u64) * 2u64 + 1u64]
+                        if dxq * dxq + dzq * dzq > 1.0e-12 {
+                            a.push(qx)
+                            a.push(qz)
+                        }
+                    }
+                    p += 1u64
+                }
+                pts[i] = a
+                alive[j] = false
+                mut_changed = true
+            }
+            i += 1u64
+        }
+        changed = mut_changed
+    }
+    let out = Vec.with_capacity<RoadWay>(n)
+    let m = 0u64
+    while m < n {
+        if alive[m] {
+            out.push(road_way_width(pts[m].view_of(), cls[m], wid[m], ow[m]))
+        }
+        m += 1u64
+    }
+    out
+}
+
+priv fn sp0_road_ways(roads: Vec<Sp0Road>) -> Vec<RoadWay> {
+    let ways = Vec.with_capacity<RoadWay>(roads.len())
+    for r in roads.view_of() {
+        if r.points_xz.len() < 4u64 { continue }
+        let lc = sp0_lane_class_for_highway(r.class.clone())
+        if road_is_path_class(lc) { continue }
+        let w = if r.width_m > 0.0 { r.width_m } else { 0.0 }
+        ways.push(road_way_width(r.points_xz.view_of(), lc, w, r.oneway))
+    }
+    sp0_chain_road_ways(ways)
+}
+
+pub struct Sp0Overlap {
+    pub sj_m2: f64,
+    pub jj_m2: f64,
+    pub sj_pairs: u64,
+    pub jj_pairs: u64,
+}
+
+priv fn sp0_bbox_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+priv fn sp0_jtris(junctions: Vec<Junction>, hf: Heightfield) -> Vec<Vec<f64>> {
+    let jtris = Vec.with_capacity<Vec<f64>>(junctions.len())
+    let j = 0u64
+    while j < junctions.len() {
+        let p = drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), 0.08, 8.0)
+        let tl = Vec.with_capacity<f64>(p.indices.len() * 2u64)
+        let k = 0u64
+        while k + 2u64 < p.indices.len() {
+            let a = p.indices[k].to_u64()
+            let b = p.indices[k + 1u64].to_u64()
+            let c = p.indices[k + 2u64].to_u64()
+            tl.push(p.positions[a * 3u64].to_f64())
+            tl.push(p.positions[a * 3u64 + 2u64].to_f64())
+            tl.push(p.positions[b * 3u64].to_f64())
+            tl.push(p.positions[b * 3u64 + 2u64].to_f64())
+            tl.push(p.positions[c * 3u64].to_f64())
+            tl.push(p.positions[c * 3u64 + 2u64].to_f64())
+            k += 3u64
+        }
+        jtris.push(tl)
+        j += 1u64
+    }
+    jtris
+}
+
+priv fn sp0_overlap(
+    junctions: Vec<Junction>,
+    jtris: Vec<Vec<f64>>,
+    strips: RoadStripMesh
+) -> Sp0Overlap {
+    let nj = junctions.len()
+    let mut_sj_pairs = 0u64
+    let mut_jj_pairs = 0u64
+    if nj == 0u64 {
+        return Sp0Overlap { sj_m2: 0.0, jj_m2: 0.0, sj_pairs: 0u64, jj_pairs: 0u64 }
+    }
+    let jbox = Vec.with_capacity<[f64; 4]>(nj)
+    let mut_min_x = 1.0e30
+    let mut_max_x = -1.0e30
+    let mut_min_z = 1.0e30
+    let mut_max_z = -1.0e30
+    let j0 = 0u64
+    while j0 < nj {
+        let t = jtris[j0]
+        let mut_b: [f64; 4] = [1.0e30, 1.0e30, -1.0e30, -1.0e30]
+        let k = 0u64
+        while k + 6u64 <= t.len() {
+            let ax = t[k]
+            let az = t[k + 1u64]
+            let bx = t[k + 2u64]
+            let bz = t[k + 3u64]
+            let cx = t[k + 4u64]
+            let cz = t[k + 5u64]
+            if ax < mut_b[0] { mut_b[0] = ax }
+            if bx < mut_b[0] { mut_b[0] = bx }
+            if cx < mut_b[0] { mut_b[0] = cx }
+            if az < mut_b[1] { mut_b[1] = az }
+            if bz < mut_b[1] { mut_b[1] = bz }
+            if cz < mut_b[1] { mut_b[1] = cz }
+            if ax > mut_b[2] { mut_b[2] = ax }
+            if bx > mut_b[2] { mut_b[2] = bx }
+            if cx > mut_b[2] { mut_b[2] = cx }
+            if az > mut_b[3] { mut_b[3] = az }
+            if bz > mut_b[3] { mut_b[3] = bz }
+            if cz > mut_b[3] { mut_b[3] = cz }
+            k += 6u64
+        }
+        jbox.push(mut_b)
+        if mut_b[0] < mut_min_x { mut_min_x = mut_b[0] }
+        if mut_b[2] > mut_max_x { mut_max_x = mut_b[2] }
+        if mut_b[1] < mut_min_z { mut_min_z = mut_b[1] }
+        if mut_b[3] > mut_max_z { mut_max_z = mut_b[3] }
+        j0 += 1u64
+    }
+    let mut_ov: f64 = 0.0
+    let mut_jj: f64 = 0.0
+    let ja = 0u64
+    while ja < nj {
+        let ta = jtris[ja]
+        let jb = ja + 1u64
+        while jb < nj {
+            if sp0_bbox_overlap(jbox[ja], jbox[jb]) {
+                let tb = jtris[jb]
+                let mut_pair = 0.0
+                let ia = 0u64
+                while ia + 6u64 <= ta.len() {
+                    let tri_a: [f64; 6] = [ta[ia], ta[ia + 1u64], ta[ia + 2u64], ta[ia + 3u64], ta[ia + 4u64], ta[ia + 5u64]]
+                    let ib = 0u64
+                    while ib + 6u64 <= tb.len() {
+                        let tri_b: [f64; 6] = [tb[ib], tb[ib + 1u64], tb[ib + 2u64], tb[ib + 3u64], tb[ib + 4u64], tb[ib + 5u64]]
+                        mut_pair += tri_overlap_area_xz(tri_a, tri_b)
+                        ib += 6u64
+                    }
+                    ia += 6u64
+                }
+                if mut_pair > 1.0e-4 {
+                    mut_jj += mut_pair
+                    mut_jj_pairs += 1u64
+                }
+            }
+            jb += 1u64
+        }
+        ja += 1u64
+    }
+    if strips.indices.len() == 0u64 || nj == 0u64 {
+        return Sp0Overlap { sj_m2: mut_ov, jj_m2: mut_jj, sj_pairs: mut_sj_pairs, jj_pairs: mut_jj_pairs }
+    }
+    let cell = 16.0
+    let span_x = (mut_max_x - mut_min_x) / cell
+    let span_z = (mut_max_z - mut_min_z) / cell
+    let nx = if span_x < 1.0 { 1u64 } else if span_x > 250.0 { 250u64 } else { span_x.to_u64() + 1u64 }
+    let nz = if span_z < 1.0 { 1u64 } else if span_z > 250.0 { 250u64 } else { span_z.to_u64() + 1u64 }
+    let cells = Vec.with_capacity<Vec<u64>>(nx * nz)
+    let ci0 = 0u64
+    while ci0 < nx * nz {
+        cells.push(Vec.with_capacity<u64>(0u64))
+        ci0 += 1u64
+    }
+    let jj0 = 0u64
+    while jj0 < nj {
+        let b = jbox[jj0]
+        let ix0 = clamp_f64(std.f64.floor((b[0] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let ix1 = clamp_f64(std.f64.floor((b[2] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let iz0 = clamp_f64(std.f64.floor((b[1] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz1 = clamp_f64(std.f64.floor((b[3] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                cells[iz * nx + ix].push(jj0)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        jj0 += 1u64
+    }
+    let si = 0u64
+    while si + 2u64 < strips.indices.len() {
+        let i0 = strips.indices[si].to_u64()
+        let i1 = strips.indices[si + 1u64].to_u64()
+        let i2 = strips.indices[si + 2u64].to_u64()
+        let ax = strips.positions[i0 * 3u64].to_f64()
+        let az = strips.positions[i0 * 3u64 + 2u64].to_f64()
+        let bx = strips.positions[i1 * 3u64].to_f64()
+        let bz = strips.positions[i1 * 3u64 + 2u64].to_f64()
+        let cx = strips.positions[i2 * 3u64].to_f64()
+        let cz = strips.positions[i2 * 3u64 + 2u64].to_f64()
+        let mut_sb = [ax, az, ax, az]
+        if bx < mut_sb[0] { mut_sb[0] = bx }
+        if cx < mut_sb[0] { mut_sb[0] = cx }
+        if bz < mut_sb[1] { mut_sb[1] = bz }
+        if cz < mut_sb[1] { mut_sb[1] = cz }
+        if bx > mut_sb[2] { mut_sb[2] = bx }
+        if cx > mut_sb[2] { mut_sb[2] = cx }
+        if bz > mut_sb[3] { mut_sb[3] = bz }
+        if cz > mut_sb[3] { mut_sb[3] = cz }
+        let ix0 = clamp_f64(std.f64.floor((mut_sb[0] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let ix1 = clamp_f64(std.f64.floor((mut_sb[2] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let iz0 = clamp_f64(std.f64.floor((mut_sb[1] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz1 = clamp_f64(std.f64.floor((mut_sb[3] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let tri_s: [f64; 6] = [ax, az, bx, bz, cx, cz]
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                let list = cells[iz * nx + ix]
+                let q = 0u64
+                while q < list.len() {
+                    let jid = list[q]
+                    if sp0_bbox_overlap(mut_sb, jbox[jid]) {
+                        let t = jtris[jid]
+                        let mut_pair = 0.0
+                        let ib = 0u64
+                        while ib + 6u64 <= t.len() {
+                            let tri_b: [f64; 6] = [t[ib], t[ib + 1u64], t[ib + 2u64], t[ib + 3u64], t[ib + 4u64], t[ib + 5u64]]
+                            mut_pair += tri_overlap_area_xz(tri_s, tri_b)
+                            ib += 6u64
+                        }
+                        if mut_pair > 1.0e-4 {
+                            mut_ov += mut_pair
+                            mut_sj_pairs += 1u64
+                        }
+                    }
+                    q += 1u64
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        si += 3u64
+    }
+    Sp0Overlap { sj_m2: mut_ov, jj_m2: mut_jj, sj_pairs: mut_sj_pairs, jj_pairs: mut_jj_pairs }
+}
+
+/// Simple flat heightfield over ±800 m.
+priv fn sp0_hf() -> Heightfield {
+    let n = 129u64
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            hs.push(0.0f32)
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    match heightfield_from_dem(hs, 0.0, 0.0, 800.0, n) {
+        .Some(v) => v,
+        .None => heightfield_new(HeightParams.default(), 0.0, 0.0, 4.0, 2u64)
+    }
+}
+
+/// Max trim at a self-loop node (a node with both ends of the same half-way).
+priv fn sp0_loop_trim(net: RoadNetwork, js: Vec<Junction>) -> (u64, f64, f64) {
+    let mut_nodes = 0u64
+    let mut_max_trim = 0.0
+    let mut_loop_len = 0.0
+    let h = 0u64
+    while h < net.half_ways.len() {
+        let hw = net.half_ways[h]
+        if hw.from == hw.to {
+            mut_nodes += 1u64
+            mut_loop_len += hw.length_m
+            let j = 0u64
+            while j < js.len() {
+                let a = 0u64
+                let mut_t = 0.0
+                let mut_cnt = 0u64
+                while a < js[j].approaches.len() {
+                    let ap = js[j].approaches[a]
+                    if ap.half_id == h {
+                        mut_cnt += 1u64
+                        if ap.trim_m > mut_t { mut_t = ap.trim_m }
+                    }
+                    a += 1u64
+                }
+                if mut_cnt > 0u64 && mut_t > mut_max_trim { mut_max_trim = mut_t }
+                j += 1u64
+            }
+        }
+        h += 1u64
+    }
+    (mut_nodes, mut_max_trim, mut_loop_len)
+}
+
+// ---------------------------------------------------------------- cluster helpers
+
+priv fn rc_seam_bad(js: Vec<Junction>) -> u64 {
+    let bad = 0u64
+    let j = 0u64
+    while j < js.len() {
+        let rn = js[j].ring_xz.len() / 2u64
+        let a = 0u64
+        while a < js[j].approaches.len() {
+            let ap = js[j].approaches[a]
+            let ok = ap.low_index < rn && ap.high_index < rn
+                && js[j].ring_xz[ap.low_index * 2u64] == ap.low_x
+                && js[j].ring_xz[ap.low_index * 2u64 + 1u64] == ap.low_z
+                && js[j].ring_xz[ap.high_index * 2u64] == ap.high_x
+                && js[j].ring_xz[ap.high_index * 2u64 + 1u64] == ap.high_z
+                && (ap.low_index + 1u64) % rn == ap.high_index
+            if !ok { bad += 1u64 }
+            a += 1u64
+        }
+        j += 1u64
+    }
+    bad
+}
+
+priv fn rc_ccw_ok(js: Vec<Junction>) -> u64 {
+    let ok = 0u64
+    let j = 0u64
+    while j < js.len() {
+        if ring_signed_area_xz(js[j].ring_xz.view_of()) > 1.0e-6 { ok += 1u64 }
+        j += 1u64
+    }
+    ok
+}
+
+priv fn rc_strip_seam_match(js: Vec<Junction>, strips: RoadStripMesh) -> (u64, u64) {
+    let mut_ok = 0u64
+    let mut_miss = 0u64
+    let nv = strips.positions.len() / 3u64
+    let j = 0u64
+    while j < js.len() {
+        let a = 0u64
+        while a < js[j].approaches.len() {
+            let ap = js[j].approaches[a]
+            let mut_lo = false
+            let mut_hi = false
+            let flx = ap.low_x.to_f32()
+            let flz = ap.low_z.to_f32()
+            let fhx = ap.high_x.to_f32()
+            let fhz = ap.high_z.to_f32()
+            let k = 0u64
+            while k < nv {
+                let px = strips.positions[k * 3u64]
+                let pz = strips.positions[k * 3u64 + 2u64]
+                if px == flx && pz == flz { mut_lo = true }
+                if px == fhx && pz == fhz { mut_hi = true }
+                k += 1u64
+            }
+            if mut_lo && mut_hi { mut_ok += 1u64 } else { mut_miss += 1u64 }
+            a += 1u64
+        }
+        j += 1u64
+    }
+    (mut_ok, mut_miss)
+}
+
+priv fn rc_cluster_count(js: Vec<Junction>) -> (u64, u64) {
+    let mut_big = 0u64
+    let mut_members = 0u64
+    let q = 0u64
+    while q < js.len() {
+        if js[q].node_ids.len() > 1u64 {
+            mut_big += 1u64
+            mut_members += js[q].node_ids.len()
+        }
+        q += 1u64
+    }
+    (mut_big, mut_members)
+}
+
+// ---------------------------------------------------------------- synthetic nets
+
+/// Two X-ish nodes 3 m apart joined by a short residential link half-way.
+/// Node A: west + north arms; node B: east + north arms; link A-B (3 m).
+priv fn rc_short_link_net() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(5u64)
+    ways.push(road_way([-40.0, 0.0, 0.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, -40.0, 0.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, 10.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([10.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([10.0, 0.0, 10.0, 40.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// Three residential arms at 90°, 120° and 270°: the 90°/120° pair is a 30°
+/// narrow fork, the other gaps are wide.
+priv fn rc_fork_net() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(3u64)
+    ways.push(road_way([0.0, 0.0, 0.0, 60.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, -30.0, 51.96152422706632], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, 0.0, -60.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// Closed-loop service way: a 20 m × 20 m square loop (perimeter 80 m) starting
+/// and ending at the same node.
+priv fn rc_loop_net() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(1u64)
+    ways.push(road_way([0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 0.0, 20.0, 0.0, 0.0], LANE_CLASS_SERVICE))
+    road_network_from_polylines(ways)
+}
+
+priv fn rc_max_trim(js: Vec<Junction>) -> f64 {
+    let mut_t = 0.0
+    let j = 0u64
+    while j < js.len() {
+        let a = 0u64
+        while a < js[j].approaches.len() {
+            if js[j].approaches[a].trim_m > mut_t { mut_t = js[j].approaches[a].trim_m }
+            a += 1u64
+        }
+        j += 1u64
+    }
+    mut_t
+}
+
+// ---------------------------------------------------------------- synthetic tests
+
+test "clustered junctions: short link merges two nodes, node_ids sorted, trims clamp to 0.5 L" {
+    let hf = sp0_hf()
+    let net = rc_short_link_net()
+    assert net.half_ways.len() == 5u64
+    let opts = JunctionOpts.default()
+    let single = junction_polygons(net, opts)
+    let jc = junction_polygons_clustered(net, opts)
+    // v0.5.0 entry point stays unmerged (2 junctions at A/B + 4 dead-end caps)
+    assert single.len() == 6u64
+    // v0.6.0 clusters the two nodes joined by the 3 m link into one junction
+    assert jc.len() == 5u64
+    let mut_mj = 0u64
+    let q0 = 0u64
+    while q0 < jc.len() {
+        if jc[q0].node_ids.len() > 1u64 { mut_mj = q0 }
+        q0 += 1u64
+    }
+    assert jc[mut_mj].node_ids.len() == 2u64
+    assert jc[mut_mj].node_ids[0] < jc[mut_mj].node_ids[1]
+    assert jc[mut_mj].node_id == jc[mut_mj].node_ids[0]
+    assert jc[mut_mj].degree == 4u64
+    assert ring_signed_area_xz(jc[mut_mj].ring_xz.view_of()) > 1.0
+    // every clustered approach trim is clamped to <= 0.5 * half-way length
+    let a = 0u64
+    while a < jc[mut_mj].approaches.len() {
+        let ap = jc[mut_mj].approaches[a]
+        let half = net.half_ways[ap.half_id].length_m * 0.5
+        assert ap.trim_m <= half + 1.0e-6
+        assert ap.trim_m >= 0.0
+        a += 1u64
+    }
+    // the unclustered v0.5.0 junction genuinely trims past 0.5 L on the 3 m link
+    assert rc_max_trim(single) > 1.5
+    // internal link has no strip: four external arms remain; junction mesh is valid
+    let strips = trimmed_road_strips(hf, net, jc, RoadStripOpts.default())
+    assert strips.strips == 4u64
+    assert strips.tris > 0u64 && strips.seam_verts == 16u64
+    let jt = junction_surface_mesh(jc, hf, 0.02, 8.0)
+    assert jt.tris > 0u64 && jt.verts == jt.positions.len() / 3u64
+    // deterministic
+    let jc2 = junction_polygons_clustered(rc_short_link_net(), opts)
+    assert jc2.len() == 5u64
+    let mut_mj2 = 0u64
+    let q1 = 0u64
+    while q1 < jc2.len() {
+        if jc2[q1].node_ids.len() > 1u64 { mut_mj2 = q1 }
+        q1 += 1u64
+    }
+    assert jc2[mut_mj2].ring_xz.len() == jc[mut_mj].ring_xz.len()
+    let q = 0u64
+    while q < jc[mut_mj].ring_xz.len() {
+        assert jc2[mut_mj2].ring_xz[q] == jc[mut_mj].ring_xz[q]
+        q += 1u64
+    }
+    // kerb detail defaults (v0.6.0, spike 0R): 0.24 m kerb, 1.5 m ramp, 3.4 m zone
+    let ko = KerbSidewalkOpts.default()
+    assert rn_ok(ko.kerb_width_m, 0.24, 1.0e-12)
+    assert rn_ok(ko.dropped_ramp_m, 1.5, 1.0e-12)
+    assert rn_ok(DROPPED_KERB_HALF_LEN_M, 3.4, 1.0e-12)
+}
+
+test "clustered junctions: 60 degree narrow fork caps trim at the mouth intersection" {
+    let net = rc_fork_net()
+    let opts = JunctionOpts.default()
+    let single = junction_polygons(net, opts)
+    let jc = junction_polygons_clustered(net, opts)
+    assert single.len() == 4u64 && jc.len() == 4u64
+    // v0.5.0 fork trims are ~26 m; v0.6.0 caps the 30° pair at the mouth
+    // intersection (~13 m), leaving the 180° arm at its half-width trim.
+    assert rc_max_trim(single) > 20.0
+    let cap = rc_max_trim(jc)
+    assert cap <= 16.0 && cap >= 8.0
+    // the 3-arm centre junction keeps a valid CCW ring and matched seam corners
+    let cj = 0u64
+    let q = 0u64
+    while q < jc.len() {
+        if jc[q].degree == 3u64 { cj = q }
+        q += 1u64
+    }
+    assert ring_signed_area_xz(jc[cj].ring_xz.view_of()) > 1.0
+    assert rc_seam_bad(jc) == 0u64
+    let hf = sp0_hf()
+    let strips = trimmed_road_strips(hf, net, jc, RoadStripOpts.default())
+    assert strips.strips == 3u64 && strips.tris > 0u64
+}
+
+test "clustered junctions: closed-loop way gets no loop-node junction and an untrimmed strip" {
+    let hf = sp0_hf()
+    let net = rc_loop_net()
+    let loop_count = 0u64
+    let h = 0u64
+    while h < net.half_ways.len() {
+        if net.half_ways[h].from == net.half_ways[h].to { loop_count += 1u64 }
+        h += 1u64
+    }
+    assert loop_count == 1u64
+    let opts = JunctionOpts.default()
+    // v0.5.0 compat entry still emits a junction polygon at the loop node
+    assert junction_polygons(net, opts).len() == 1u64
+    let jc = junction_polygons_clustered(net, opts)
+    assert jc.len() == 0u64
+    let (loop_n, loop_trim, loop_len) = sp0_loop_trim(net, jc)
+    assert loop_n == 1u64 && loop_trim == 0.0
+    assert loop_len > 79.0 && loop_len < 81.0
+    let strips = trimmed_road_strips(hf, net, jc, RoadStripOpts.default())
+    assert strips.strips == 1u64
+    assert strips.length_m > 79.0 && strips.length_m < 81.0
+    assert strips.tris > 0u64
+    // kerbs follow the two closed boundary loops (outer + inner)
+    let ks = trimmed_kerb_sidewalk(hf, net, jc, KerbSidewalkOpts.default())
+    assert ks.closed_loops == 2u64
+    assert ks.kerb.tris > 0u64
+}
+
+test "clustered junctions: four real site networks pass merge gates (probe table pinned)" {
+    provide { std.sys.Host } {
+        let hf = sp0_hf()
+        let sites = ["chicago", "chicago_res", "chicago_ind", "golden"]
+        // Pinned v0.6.0 probe table (see tests/fixtures/NOTES.md): junction
+        // count, cluster count, members in clusters, seam_meta_bad, strips,
+        // strip tris, kerb paths, kerb loops, corner arcs, chamfers, marking
+        // tris, clipped-mouth strip seam misses
+        let exp: [u64; 48] = [
+            182, 22, 49, 4, 231, 17818, 64, 41, 267, 21, 10178, 12,
+            112, 9, 18, 0, 145, 35704, 38, 33, 204, 48, 19920, 0,
+            43, 1, 2, 0, 46, 13371, 16, 7, 49, 15, 7372, 0,
+            233, 24, 53, 2, 302, 30134, 103, 53, 374, 44, 16836, 10,
+        ]
+        let si = 0u64
+        while si < sites.len() {
+            let site = sites[si]
+            let text = std.sys.Fs.read_text("tests/fixtures/loc/${site}/roads.json".clone())?
+            let roads = sp0_parse_roads(text)?
+            let ways = sp0_road_ways(roads)
+            let net = road_network_from_polylines(ways)
+            let opts = JunctionOpts.default()
+            let jc = junction_polygons_clustered(net, opts)
+            let (ncl, nmem) = rc_cluster_count(jc)
+            let b = si * 12u64
+            assert jc.len() == exp[b] && ncl == exp[b + 1u64] && nmem == exp[b + 2u64]
+            assert rc_ccw_ok(jc) == jc.len()
+            assert rc_seam_bad(jc) == exp[b + 3u64]
+            let strips = trimmed_road_strips(hf, net, jc, RoadStripOpts.default())
+            assert strips.strips == exp[b + 4u64] && strips.tris == exp[b + 5u64]
+            let ks = trimmed_kerb_sidewalk(hf, net, jc, KerbSidewalkOpts.default())
+            assert ks.paths == exp[b + 6u64] && ks.closed_loops == exp[b + 7u64]
+            assert ks.corner_arcs == exp[b + 8u64] && ks.kerb_chamfers == exp[b + 9u64]
+            let mk = road_markings_trimmed(hf, net, jc, MarkingOpts.default())
+            assert mk.tris == exp[b + 10u64]
+            let jt = sp0_jtris(jc, hf)
+            let ov = sp0_overlap(jc, jt, strips)
+            assert ov.jj_m2 <= 0.5 && ov.jj_pairs == 0u64
+            assert ov.sj_m2 <= 1.0 && ov.sj_pairs == 0u64
+            let (loop_n, loop_trim, _loop_len) = sp0_loop_trim(net, jc)
+            assert loop_trim <= 10.0
+            if site == "chicago_ind" {
+                assert loop_n == 1u64 && loop_trim == 0.0
+            } else {
+                assert loop_n == 0u64
+            }
+            // overflow seams are clipped mouths only (residual, KI-27)
+            let (sm_ok, sm_miss) = rc_strip_seam_match(jc, strips)
+            let napp = {
+                let acc = 0u64
+                let qj = 0u64
+                while qj < jc.len() {
+                    acc += jc[qj].approaches.len()
+                    qj += 1u64
+                }
+                acc
+            }
+            assert sm_ok + sm_miss == napp
+            assert sm_miss == exp[b + 11u64]
+            si += 1u64
+        }
+    }
+}

@@ -1,12 +1,15 @@
-/// Road-network helpers for `terrain` (v0.5.0): turn flat polylines into a
+/// Road-network helpers for `terrain` (v0.6.0): turn flat polylines into a
 /// junction graph (`road_network_from_polylines`) with per-class carriageway
-/// widths, build junction polygons (`junction_polygons`: approach-buffer union
-/// with corner fillet arcs), clip road quad strips at the junction seam with
-/// shared seam vertices (`trimmed_road_strips`), run kerb/sidewalk ribbons
-/// that stop at junctions and follow the fillet arcs (`trimmed_kerb_sidewalk`),
-/// emit trimmed lane markings (`road_markings_trimmed`: centre dashes, edge
-/// lines, stop bars, zebra bars) and ear-clip junction surface meshes draped
-/// on the heightfield (`drape_polygon_mesh`, `junction_surface_mesh`).
+/// widths, build junction polygons (`junction_polygons` = the v0.5.0 unmerged
+/// geometry; `junction_polygons_clustered` = v0.6.0 trim-clamped, 60° fork-
+/// capped, closed-loop-aware junction rings with overlap union and exact
+/// strip-vs-junction clipping), clip road quad strips at the junction seam
+/// with shared seam vertices (`trimmed_road_strips`), run kerb/sidewalk
+/// ribbons that stop at junctions and follow the fillet arcs
+/// (`trimmed_kerb_sidewalk`), emit trimmed lane markings
+/// (`road_markings_trimmed`: centre dashes, edge lines, stop bars, zebra bars)
+/// and ear-clip junction surface meshes draped on the heightfield
+/// (`drape_polygon_mesh`, `junction_surface_mesh`).
 ///
 /// Conventions: X/Z are the ground plane (metres, +Y up). Junction rings are
 /// closed loops (no repeated closing point) wound counter-clockwise in the
@@ -819,6 +822,9 @@ pub struct JunctionApproach {
 /// approaches), area and the base of its global corner ids.
 pub struct Junction {
     pub node_id: u64,
+    /// Member network node ids (single-node junction: `[node_id]`; cluster:
+    /// every merged member, sorted). v0.6.0 spike 0R.
+    pub node_ids: Vec<u64>,
     pub x: f64,
     pub z: f64,
     pub degree: u64,
@@ -967,11 +973,26 @@ priv fn rn_build_junction(
     ni: u64,
     opts: JunctionOpts,
     corner_base: u64,
+    v06: bool,
 ) -> Option<Junction> {
     let nx = net.nodes[ni].x
     let nz = net.nodes[ni].z
     let node_id = net.nodes[ni].id
     let k0 = net.nodes[ni].incident.len()
+    // Closed-loop way: a self-loop half-way (from == to) makes this node its
+    // closure point; emit NO junction polygon at a loop node (spike 0R rule).
+    let self_i = 0u64
+    let mut_self_loop = false
+    while self_i < k0 {
+        let shid = net.nodes[ni].incident[self_i].half_id
+        if net.half_ways[shid].from == net.half_ways[shid].to {
+            mut_self_loop = true
+        }
+        self_i += 1u64
+    }
+    if v06 && mut_self_loop {
+        return .None
+    }
     let t_half = Vec.with_capacity<u64>(k0)
     let t_from = Vec.with_capacity<bool>(k0)
     let t_cls = Vec.with_capacity<u64>(k0)
@@ -1181,14 +1202,51 @@ priv fn rn_build_junction(
             mut_tr = bx[aa]
         }
         trims.push(mut_tr)
-        let tx = nx + mut_tr * a_dx[aa]
-        let tz = nz + mut_tr * a_dz[aa]
-        // N = (-dz, dx): -w*N = (+w*dz, -w*dx)
-        lo_x.push(tx + a_w[aa] * a_dz[aa])
-        lo_z.push(tz - a_w[aa] * a_dx[aa])
-        hi_x.push(tx - a_w[aa] * a_dz[aa])
-        hi_z.push(tz + a_w[aa] * a_dx[aa])
         aa += 1u64
+    }
+    // Narrow-angle fork cap: when the angular gap between adjacent approaches
+    // is under 60 degrees, cap both trims at the mouth-intersection point
+    // (the side-line crossing distance sp / tp) instead of sp + fillet tangent.
+    let cap = Vec.with_capacity<f64>(k)
+    let cap0 = 0u64
+    while cap0 < k {
+        cap.push(1.0e30)
+        cap0 += 1u64
+    }
+    let gg = 0u64
+    while gg < k {
+        if g_kind[gg] == 0u64 {
+            let gj = (gg + 1u64) % k
+            let mut_d = a_ang[gj] - a_ang[gg]
+            if k == 1u64 { mut_d = std.f64.TAU }
+            else if mut_d <= 1.0e-9 { mut_d += std.f64.TAU }
+            if mut_d < std.f64.PI / 3.0 {
+                if g_sp[gg] < cap[gg] { cap[gg] = g_sp[gg] }
+                if g_tp[gg] < cap[gj] { cap[gj] = g_tp[gg] }
+            }
+        }
+        gg += 1u64
+    }
+    // Apply fork cap + global trim clamp min(trim, 0.5 * half-way length)
+    // (v0.6.0 clustered path only; `junction_polygons` keeps v0.5.0 geometry).
+    let aa2 = 0u64
+    while aa2 < k {
+        let mut_tr2 = trims[aa2]
+        if v06 {
+            if cap[aa2] < mut_tr2 { mut_tr2 = cap[aa2] }
+            let halflen = net.half_ways[a_half[aa2]].length_m * 0.5
+            if mut_tr2 > halflen { mut_tr2 = halflen }
+            if mut_tr2 < 0.0 { mut_tr2 = 0.0 }
+        }
+        trims[aa2] = mut_tr2
+        let tx = nx + mut_tr2 * a_dx[aa2]
+        let tz = nz + mut_tr2 * a_dz[aa2]
+        // N = (-dz, dx): -w*N = (+w*dz, -w*dx)
+        lo_x.push(tx + a_w[aa2] * a_dz[aa2])
+        lo_z.push(tz - a_w[aa2] * a_dx[aa2])
+        hi_x.push(tx - a_w[aa2] * a_dz[aa2])
+        hi_z.push(tz + a_w[aa2] * a_dx[aa2])
+        aa2 += 1u64
     }
 
     // Ring assembly.
@@ -1205,7 +1263,9 @@ priv fn rn_build_junction(
         let hi = ring.len() / 2u64 - 1u64
         low_idx.push(li)
         high_idx.push(hi)
-        if g_kind[ra] == 0u64 {
+        let fillet_ok = g_kind[ra] == 0u64
+            && (!v06 || (trims[ra] >= g_st[ra] - 1.0e-6 && trims[j] >= g_tt[ra] - 1.0e-6))
+        if fillet_ok {
             let px = nx + g_sp[ra] * a_dx[ra] - a_w[ra] * a_dz[ra]
             let pz = nz + g_sp[ra] * a_dz[ra] + a_w[ra] * a_dx[ra]
             let re = g_reff[ra]
@@ -1236,7 +1296,7 @@ priv fn rn_build_junction(
                 rn_ring_push(mut ring, tj_x, tj_z)
             }
             corners += 1u64
-        } else {
+        } else if g_kind[ra] == 1u64 {
             let b0x = nx + bx[ra] * a_dx[ra] - a_w[ra] * a_dz[ra]
             let b0z = nz + bx[ra] * a_dz[ra] + a_w[ra] * a_dx[ra]
             let b1x = nx + bx[j] * a_dx[j] + a_w[j] * a_dz[j]
@@ -1276,10 +1336,10 @@ priv fn rn_build_junction(
             trim_m: trims[ap_i],
             trim_x: nx + trims[ap_i] * a_dx[ap_i],
             trim_z: nz + trims[ap_i] * a_dz[ap_i],
-            low_x: lo_x[ap_i],
-            low_z: lo_z[ap_i],
-            high_x: hi_x[ap_i],
-            high_z: hi_z[ap_i],
+            low_x: ring[low_idx[ap_i] * 2u64],
+            low_z: ring[low_idx[ap_i] * 2u64 + 1u64],
+            high_x: ring[high_idx[ap_i] * 2u64],
+            high_z: ring[high_idx[ap_i] * 2u64 + 1u64],
             low_index: low_idx[ap_i],
             high_index: high_idx[ap_i],
             low_corner: corner_base + 2u64 * ap_i,
@@ -1292,6 +1352,11 @@ priv fn rn_build_junction(
     let ar = if area > 1.0e-6 {
         .Some(Junction {
             node_id: node_id,
+            node_ids: {
+                let nv = Vec.with_capacity<u64>(1u64)
+                nv.push(node_id)
+                nv
+            },
             x: nx,
             z: nz,
             degree: k,
@@ -1310,16 +1375,169 @@ priv fn rn_build_junction(
     ar
 }
 
+/// Mid-plane partition for short links: when a half-way's two end trims sum
+/// to its full length (both clamped to 0.5 * length), both end junctions are
+/// clipped to their own side of the perpendicular bisector plane at the shared
+/// mouth cross-section. Their polygons then touch along the seam edge only
+/// (zero area overlap) instead of overlapping through sideways arms.
+priv fn rn_clip_short_links(network: RoadNetwork, mut base: Vec<Junction>) {
+    let j = 0u64
+    while j < base.len() {
+        let mut_ring = base[j].ring_xz.clone()
+        let n_ap = base[j].approaches.len()
+        let mut_clipped = false
+        let a = 0u64
+        while a < n_ap {
+            let ap = base[j].approaches[a]
+            let hw = network.half_ways[ap.half_id]
+            if hw.from != hw.to {
+                let other_node_id = if ap.at_from { network.nodes[hw.to].id } else { network.nodes[hw.from].id }
+                let (jo, ao) = rn_find_approach(base, other_node_id, ap.half_id, !ap.at_from)
+                if jo < base.len() && jo != j && ao < base[jo].approaches.len() {
+                    let op = base[jo].approaches[ao]
+                    if op.half_id == ap.half_id && op.at_from == !ap.at_from && ap.trim_m + op.trim_m >= hw.length_m - 1.0e-6 {
+                        mut_ring = rn_clip_ring_halfplane(mut_ring, ap.trim_x, ap.trim_z, ap.dir_x, ap.dir_z)
+                        mut_clipped = true
+                    }
+                }
+            }
+            a += 1u64
+        }
+        if mut_clipped && mut_ring.len() / 2u64 >= 3u64 {
+            base[j].ring_xz = mut_ring
+            base[j].area_m2 = ring_area_xz(base[j].ring_xz.view_of())
+            // remap mouth corner indices to the clipped ring
+            let a2 = 0u64
+            while a2 < n_ap {
+                let mut_ap = base[j].approaches[a2]
+                let rn = base[j].ring_xz.len() / 2u64
+                let mut_li = rn
+                let mut_hi = rn
+                let q = 0u64
+                while q < rn {
+                    if std.f64.abs(base[j].ring_xz[q * 2u64] - mut_ap.low_x) < 1.0e-5
+                        && std.f64.abs(base[j].ring_xz[q * 2u64 + 1u64] - mut_ap.low_z) < 1.0e-5 {
+                        mut_li = q
+                    }
+                    if std.f64.abs(base[j].ring_xz[q * 2u64] - mut_ap.high_x) < 1.0e-5
+                        && std.f64.abs(base[j].ring_xz[q * 2u64 + 1u64] - mut_ap.high_z) < 1.0e-5 {
+                        mut_hi = q
+                    }
+                    q += 1u64
+                }
+                if mut_li < rn && mut_hi < rn {
+                    mut_ap.low_index = mut_li
+                    mut_ap.high_index = mut_hi
+                    mut_ap.low_x = base[j].ring_xz[mut_li * 2u64]
+                    mut_ap.low_z = base[j].ring_xz[mut_li * 2u64 + 1u64]
+                    mut_ap.high_x = base[j].ring_xz[mut_hi * 2u64]
+                    mut_ap.high_z = base[j].ring_xz[mut_hi * 2u64 + 1u64]
+                }
+                base[j].approaches[a2] = mut_ap
+                a2 += 1u64
+            }
+        }
+        j += 1u64
+    }
+}
+
+/// Remaps a junction's approach mouth corner indices/coords onto its current
+/// ring (after clipping); approaches whose corners were cut keep their old
+/// values (caller should treat them as clipped).
+priv fn rn_remap_ring_approaches(mut base: Vec<Junction>, j: u64) {
+    let n_ap = base[j].approaches.len()
+    let rn = base[j].ring_xz.len() / 2u64
+    let a2 = 0u64
+    while a2 < n_ap {
+        let mut_ap = base[j].approaches[a2]
+        let mut_li = rn
+        let mut_hi = rn
+        let q = 0u64
+        while q < rn {
+            if std.f64.abs(base[j].ring_xz[q * 2u64] - mut_ap.low_x) < 1.0e-5
+                && std.f64.abs(base[j].ring_xz[q * 2u64 + 1u64] - mut_ap.low_z) < 1.0e-5 {
+                mut_li = q
+            }
+            if std.f64.abs(base[j].ring_xz[q * 2u64] - mut_ap.high_x) < 1.0e-5
+                && std.f64.abs(base[j].ring_xz[q * 2u64 + 1u64] - mut_ap.high_z) < 1.0e-5 {
+                mut_hi = q
+            }
+            q += 1u64
+        }
+        if mut_li < rn && mut_hi < rn {
+            mut_ap.low_index = mut_li
+            mut_ap.high_index = mut_hi
+            mut_ap.low_x = base[j].ring_xz[mut_li * 2u64]
+            mut_ap.low_z = base[j].ring_xz[mut_li * 2u64 + 1u64]
+            mut_ap.high_x = base[j].ring_xz[mut_hi * 2u64]
+            mut_ap.high_z = base[j].ring_xz[mut_hi * 2u64 + 1u64]
+        }
+        base[j].approaches[a2] = mut_ap
+        a2 += 1u64
+    }
+}
+
+/// Separates junction polygons that still overlap after short-link clipping:
+/// every overlapping pair is clipped by the perpendicular bisector plane of
+/// their node positions (each keeps its own node's side), then indices remap.
+priv fn rn_separate_overlaps(network: RoadNetwork, mut base: Vec<Junction>) {
+    let pass = 0u64
+    while pass < 2u64 {
+        let na = base.len()
+        let a = 0u64
+        while a < na {
+            let b = a + 1u64
+            while b < na {
+                let naid = base[a].node_id
+                let nbid = base[b].node_id
+                if naid != nbid && rn_rings_overlap(base[a].ring_xz.view_of(), base[b].ring_xz.view_of()) {
+                    let nax = network.nodes[naid].x
+                    let naz = network.nodes[naid].z
+                    let nbx = network.nodes[nbid].x
+                    let nbz = network.nodes[nbid].z
+                    let ddx = nbx - nax
+                    let ddz = nbz - naz
+                    let l = std.f64.sqrt(ddx * ddx + ddz * ddz)
+                    if l > 1.0e-6 {
+                        let ux = ddx / l
+                        let uz = ddz / l
+                        let mx = 0.5 * (nax + nbx)
+                        let mz = 0.5 * (naz + nbz)
+                        let ra = rn_clip_ring_halfplane(base[a].ring_xz.clone(), mx, mz, ux, uz)
+                        let rb = rn_clip_ring_halfplane(base[b].ring_xz.clone(), mx, mz, -ux, -uz)
+                        if ra.len() / 2u64 >= 3u64 {
+                            base[a].ring_xz = ra
+                            base[a].area_m2 = ring_area_xz(base[a].ring_xz.view_of())
+                            rn_remap_ring_approaches(mut base, a)
+                        }
+                        if rb.len() / 2u64 >= 3u64 {
+                            base[b].ring_xz = rb
+                            base[b].area_m2 = ring_area_xz(base[b].ring_xz.view_of())
+                            rn_remap_ring_approaches(mut base, b)
+                        }
+                    }
+                }
+                b += 1u64
+            }
+            a += 1u64
+        }
+        pass += 1u64
+    }
+}
+
 /// Junction polygons for every network node with at least one carriageway
 /// approach (one `Junction` per such node, in node order). Adjacent node
 /// junctions never overlap unless a half-way is shorter than the sum of its
 /// two trim distances (see docs/known-issues.md KI-27). Deterministic.
 pub fn junction_polygons(network: RoadNetwork, opts: JunctionOpts) -> Vec<Junction> {
+    // v0.5.0 compatibility entry point: unchanged geometry (no trim clamp,
+    // narrow-fork cap, loop-node drop, overlap clipping or clustering). The
+    // v0.6.0 network pipeline uses `junction_polygons_clustered`.
     let out = Vec.with_capacity<Junction>(network.nodes.len())
     let corner_next = 0u64
     let ni = 0u64
     while ni < network.nodes.len() {
-        let got = rn_build_junction(network, ni, opts, corner_next)
+        let got = rn_build_junction(network, ni, opts, corner_next, false)
         match got {
             .Some(j) => {
                 corner_next += j.corner_count
@@ -1332,30 +1550,978 @@ pub fn junction_polygons(network: RoadNetwork, opts: JunctionOpts) -> Vec<Juncti
     out
 }
 
-/// Finds `(junction index, approach index)` for half-way `half_id` at node
-/// `node_id` on end `at_from`. Returns `(junctions.len(), 0)` when not found.
+// ---------------------------------------------------------------- junction clusters (v0.6.0 spike)
+
+/// Finds the root of union-find node `x`.
+priv fn rn_uf_find(parent: [u64], x: u64) -> u64 {
+    let r = x
+    let guard = 0u64
+    while parent[r] != r && guard < 10000u64 {
+        r = parent[r]
+    }
+    r
+}
+
+priv fn rn_uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = rn_uf_find(parent.view_of(), a)
+    let rb = rn_uf_find(parent.view_of(), b)
+    if ra != rb {
+        if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+    }
+}
+
+/// Bounding box `[min_x, min_z, max_x, max_z]` of a flat ring.
+priv fn rn_ring_bbox(ring: [f64]) -> [f64; 4] {
+    let n = ring.len() / 2u64
+    let mut_b: [f64; 4] = [1.0e30, 1.0e30, -1.0e30, -1.0e30]
+    let i = 0u64
+    while i < n {
+        let x = ring[i * 2u64]
+        let z = ring[i * 2u64 + 1u64]
+        if x < mut_b[0] { mut_b[0] = x }
+        if z < mut_b[1] { mut_b[1] = z }
+        if x > mut_b[2] { mut_b[2] = x }
+        if z > mut_b[3] { mut_b[3] = z }
+        i += 1u64
+    }
+    mut_b
+}
+
+/// Proper segment intersection (strict crossing, no collinear overlap).
+priv fn rn_segs_cross(ax: f64, az: f64, bx: f64, bz: f64, cx: f64, cz: f64, dx: f64, dz: f64) -> bool {
+    let o1 = (bx - ax) * (cz - az) - (bz - az) * (cx - ax)
+    let o2 = (bx - ax) * (dz - az) - (bz - az) * (dx - ax)
+    let o3 = (dx - cx) * (az - cz) - (dz - cz) * (ax - cx)
+    let o4 = (dx - cx) * (bz - cz) - (dz - cz) * (bx - cx)
+    (o1 > 1.0e-12 && o2 < -1.0e-12 || o1 < -1.0e-12 && o2 > 1.0e-12)
+        && (o3 > 1.0e-12 && o4 < -1.0e-12 || o3 < -1.0e-12 && o4 > 1.0e-12)
+}
+
+/// True when two simple rings overlap (bbox overlap + proper edge crossing or
+/// vertex containment).
+priv fn rn_rings_overlap(ra: [f64], rb: [f64]) -> bool {
+    let ba = rn_ring_bbox(ra)
+    let bb = rn_ring_bbox(rb)
+    if !(ba[0] < bb[2] && ba[2] > bb[0] && ba[1] < bb[3] && ba[3] > bb[1]) { return false }
+    let na = ra.len() / 2u64
+    let nb = rb.len() / 2u64
+    let i = 0u64
+    while i < na {
+        let j = (i + 1u64) % na
+        let ax = ra[i * 2u64]
+        let az = ra[i * 2u64 + 1u64]
+        let bx = ra[j * 2u64]
+        let bz = ra[j * 2u64 + 1u64]
+        let k = 0u64
+        while k < nb {
+            let m = (k + 1u64) % nb
+            let cx = rb[k * 2u64]
+            let cz = rb[k * 2u64 + 1u64]
+            let dx = rb[m * 2u64]
+            let dz = rb[m * 2u64 + 1u64]
+            if rn_segs_cross(ax, az, bx, bz, cx, cz, dx, dz) { return true }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let v0 = 0u64
+    while v0 < na {
+        if ring_contains_xz(rb, ra[v0 * 2u64], ra[v0 * 2u64 + 1u64]) { return true }
+        v0 += 1u64
+    }
+    let v1 = 0u64
+    while v1 < nb {
+        if ring_contains_xz(ra, rb[v1 * 2u64], rb[v1 * 2u64 + 1u64]) { return true }
+        v1 += 1u64
+    }
+    false
+}
+
+/// Point strictly inside ring (not within 1e-6 of the boundary).
+priv fn rn_pt_strict_inside(x: f64, z: f64, ring: [f64]) -> bool {
+    if !ring_contains_xz(ring, x, z) { return false }
+    let n = ring.len() / 2u64
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let ax = ring[i * 2u64]
+        let az = ring[i * 2u64 + 1u64]
+        let bx = ring[j * 2u64]
+        let bz = ring[j * 2u64 + 1u64]
+        let dx = bx - ax
+        let dz = bz - az
+        let l2 = dx * dx + dz * dz
+        let mut_d2 = 0.0
+        if l2 > 1.0e-18 {
+            let t = clamp_f64(((x - ax) * dx + (z - az) * dz) / l2, 0.0, 1.0)
+            let qx = ax + dx * t
+            let qz = az + dz * t
+            let ex = x - qx
+            let ez = z - qz
+            mut_d2 = ex * ex + ez * ez
+        } else {
+            let ex = x - ax
+            let ez = z - az
+            mut_d2 = ex * ex + ez * ez
+        }
+        if mut_d2 <= 1.0e-12 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Clips a simple ring to the half-plane `dot(p - (cx, cz), (dx, dz)) <= 0`
+/// (Sutherland-Hodgman; keeps the node side of a mouth plane). Consecutive
+/// duplicates are dropped.
+priv fn rn_clip_ring_halfplane(ring: Vec<f64>, cx: f64, cz: f64, dx: f64, dz: f64) -> Vec<f64> {
+    let n = ring.len() / 2u64
+    let raw = Vec.with_capacity<f64>(ring.len() + 8u64)
+    if n < 3u64 { return raw }
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let px = ring[i * 2u64]
+        let pz = ring[i * 2u64 + 1u64]
+        let qx = ring[j * 2u64]
+        let qz = ring[j * 2u64 + 1u64]
+        let sp = (px - cx) * dx + (pz - cz) * dz
+        let sq = (qx - cx) * dx + (qz - cz) * dz
+        let pin = sp <= 1.0e-4
+        let qin = sq <= 1.0e-4
+        if pin {
+            raw.push(px)
+            raw.push(pz)
+        }
+        if pin != qin {
+            let den = sp - sq
+            let t = if std.f64.abs(den) > 1.0e-18 { sp / den } else { 0.0 }
+            raw.push(px + (qx - px) * t)
+            raw.push(pz + (qz - pz) * t)
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<f64>(raw.len())
+    let q = 0u64
+    while q < raw.len() / 2u64 {
+        rn_ring_push(mut out, raw[q * 2u64], raw[q * 2u64 + 1u64])
+        q += 1u64
+    }
+    // drop closing duplicate
+    let m = out.len() / 2u64
+    if m >= 2u64 {
+        let ddx = out[(m - 1u64) * 2u64] - out[0u64]
+        let ddz = out[(m - 1u64) * 2u64 + 1u64] - out[1u64]
+        if ddx * ddx + ddz * ddz <= 1.0e-18 {
+            let cut = Vec.with_capacity<f64>((m - 1u64) * 2u64)
+            let q2 = 0u64
+            while q2 + 1u64 < m {
+                cut.push(out[q2 * 2u64])
+                cut.push(out[q2 * 2u64 + 1u64])
+                q2 += 1u64
+            }
+            return cut
+        }
+    }
+    out
+}
+
+/// Union outline (CCW ring) of a set of overlapping simple CCW rings:
+/// every ring edge is split at all intersections/overlaps with the other
+/// rings, sub-segments strictly inside another ring are dropped, duplicates
+/// (shared boundary pieces) are deduped and the remaining boundary segments
+/// are chained into loops; the largest CCW loop is returned (holes ignored —
+/// filled). Returns an empty ring on failure.
+priv fn rn_union_rings(rings: Vec<Vec<f64>>) -> Vec<f64> {
+    let nr = rings.len()
+    let eax = Vec.with_capacity<f64>(0u64)
+    let eaz = Vec.with_capacity<f64>(0u64)
+    let ebx = Vec.with_capacity<f64>(0u64)
+    let ebz = Vec.with_capacity<f64>(0u64)
+    let eown = Vec.with_capacity<u64>(0u64)
+    let r0 = 0u64
+    while r0 < nr {
+        let ring = rings[r0].view_of()
+        let n = ring.len() / 2u64
+        let i = 0u64
+        while i < n {
+            let j = (i + 1u64) % n
+            eax.push(ring[i * 2u64])
+            eaz.push(ring[i * 2u64 + 1u64])
+            ebx.push(ring[j * 2u64])
+            ebz.push(ring[j * 2u64 + 1u64])
+            eown.push(r0)
+            i += 1u64
+        }
+        r0 += 1u64
+    }
+    let ne = eax.len()
+    let sax = Vec.with_capacity<f64>(0u64)
+    let saz = Vec.with_capacity<f64>(0u64)
+    let sbx = Vec.with_capacity<f64>(0u64)
+    let sbz = Vec.with_capacity<f64>(0u64)
+    let kdead = Vec.with_capacity<u8>(0u64)
+    let ei = 0u64
+    while ei < ne {
+        let ax = eax[ei]
+        let az = eaz[ei]
+        let bx = ebx[ei]
+        let bz = ebz[ei]
+        let own = eown[ei]
+        let dx = bx - ax
+        let dz = bz - az
+        let l2 = dx * dx + dz * dz
+        if l2 > 1.0e-14 {
+            let ts = Vec.with_capacity<f64>(8u64)
+            ts.push(0.0)
+            ts.push(1.0)
+            let ek = 0u64
+            while ek < ne {
+                if eown[ek] != own {
+                    let cx = eax[ek]
+                    let cz = eaz[ek]
+                    let ex = ebx[ek]
+                    let ez = ebz[ek]
+                    let dx2 = ex - cx
+                    let dz2 = ez - cz
+                    let cr = dx * dz2 - dz * dx2
+                    if std.f64.abs(cr) > 1.0e-12 {
+                        let t = ((cx - ax) * dz2 - (cz - az) * dx2) / cr
+                        let u = ((cx - ax) * dz - (cz - az) * dx) / cr
+                        if t > 1.0e-9 && t < 1.0 - 1.0e-9 && u > -1.0e-9 && u < 1.0 + 1.0e-9 {
+                            ts.push(t)
+                        }
+                    } else {
+                        // parallel: collinear overlapping edge endpoints
+                        let off = (cx - ax) * dz - (cz - az) * dx
+                        if std.f64.abs(off) < 1.0e-7 {
+                            let l2b = dx2 * dx2 + dz2 * dz2
+                            if l2b > 1.0e-14 {
+                                let tc = ((cx - ax) * dx + (cz - az) * dz) / l2
+                                let te = ((ex - ax) * dx + (ez - az) * dz) / l2
+                                if tc > 1.0e-9 && tc < 1.0 - 1.0e-9 { ts.push(tc) }
+                                if te > 1.0e-9 && te < 1.0 - 1.0e-9 { ts.push(te) }
+                            }
+                        }
+                    }
+                }
+                ek += 1u64
+            }
+            // sort ts ascending (selection)
+            let m = ts.len()
+            let sorted = Vec.with_capacity<f64>(m)
+            let used = Vec.with_capacity<u8>(m)
+            let u0 = 0u64
+            while u0 < m { used.push(0u8); u0 += 1u64 }
+            let take_n = 0u64
+            while take_n < m {
+                let mut_best = 0u64
+                let mut_bv = 1.0e30
+                let q = 0u64
+                while q < m {
+                    if used[q] == 0u8 && ts[q] < mut_bv {
+                        mut_bv = ts[q]
+                        mut_best = q
+                    }
+                    q += 1u64
+                }
+                used[mut_best] = 1u8
+                if sorted.len() == 0u64 || sorted[sorted.len() - 1u64] < mut_bv - 1.0e-7 {
+                    sorted.push(mut_bv)
+                }
+                take_n += 1u64
+            }
+            let sp_i = 0u64
+            while sp_i + 1u64 < sorted.len() {
+                let t0 = sorted[sp_i]
+                let t1 = sorted[sp_i + 1u64]
+                if t1 - t0 > 1.0e-7 {
+                    let tm = 0.5 * (t0 + t1)
+                    let mx = ax + dx * tm
+                    let mz = az + dz * tm
+                    let mut_hide = false
+                    let oi = 0u64
+                    while oi < nr {
+                        if oi != own && rn_pt_strict_inside(mx, mz, rings[oi].view_of()) {
+                            mut_hide = true
+                        }
+                        oi += 1u64
+                    }
+                    if !mut_hide {
+                        let mut_t0x = ax + dx * t0
+                        let mut_t0z = az + dz * t0
+                        if t0 <= 1.0e-12 { mut_t0x = ax; mut_t0z = az }
+                        let mut_t1x = ax + dx * t1
+                        let mut_t1z = az + dz * t1
+                        if t1 >= 1.0 - 1.0e-12 { mut_t1x = bx; mut_t1z = bz }
+                        // dedupe against already kept sub-segments; an exact
+                        // reverse duplicate is a shared boundary edge between
+                        // two polygons (interiors on opposite sides) -> drop
+                        // both copies (interior seam of the union).
+                        let mut_dup = false
+                        let mut_kill = -1i64
+                        let kk = 0u64
+                        while kk < sax.len() {
+                            let fwd = kdead[kk] == 0u8
+                                && std.f64.abs(sax[kk] - mut_t0x) < 1.0e-5 && std.f64.abs(saz[kk] - mut_t0z) < 1.0e-5
+                                && std.f64.abs(sbx[kk] - mut_t1x) < 1.0e-5 && std.f64.abs(sbz[kk] - mut_t1z) < 1.0e-5
+                            let rev = kdead[kk] == 0u8
+                                && std.f64.abs(sax[kk] - mut_t1x) < 1.0e-5 && std.f64.abs(saz[kk] - mut_t1z) < 1.0e-5
+                                && std.f64.abs(sbx[kk] - mut_t0x) < 1.0e-5 && std.f64.abs(sbz[kk] - mut_t0z) < 1.0e-5
+                            if fwd { mut_dup = true }
+                            if rev { mut_dup = true; mut_kill = kk.to_i64() }
+                            kk += 1u64
+                        }
+                        if mut_kill >= 0i64 {
+                            kdead[mut_kill.to_u64()] = 1u8
+                        }
+                        if !mut_dup {
+                            sax.push(mut_t0x)
+                            saz.push(mut_t0z)
+                            sbx.push(mut_t1x)
+                            sbz.push(mut_t1z)
+                            kdead.push(0u8)
+                        }
+                    }
+                }
+                sp_i += 1u64
+            }
+        }
+        ei += 1u64
+    }
+    // chain kept sub-segments into loops
+    let ns = sax.len()
+    let used_s = Vec.with_capacity<u8>(ns)
+    let zs = 0u64
+    while zs < ns { used_s.push(0u8); zs += 1u64 }
+    let best = Vec.with_capacity<f64>(0u64)
+    let mut_best_area = 0.0
+    let s0 = 0u64
+    while s0 < ns {
+        if used_s[s0] == 0u8 && kdead[s0] == 0u8 {
+            used_s[s0] = 1u8
+            let loop_pts = Vec.with_capacity<f64>(32u64)
+            loop_pts.push(sax[s0])
+            loop_pts.push(saz[s0])
+            let startx = sax[s0]
+            let startz = saz[s0]
+            let mut_cx = sbx[s0]
+            let mut_cz = sbz[s0]
+            let guard = 0u64
+            let mut_open = true
+            while guard < ns * 2u64 + 8u64 && mut_open {
+                guard += 1u64
+                loop_pts.push(mut_cx)
+                loop_pts.push(mut_cz)
+                if std.f64.abs(mut_cx - startx) < 1.0e-5 && std.f64.abs(mut_cz - startz) < 1.0e-5 {
+                    mut_open = false
+                    break
+                }
+                let mut_next = ns
+                let q = 0u64
+                while q < ns {
+                    if used_s[q] == 0u8 && kdead[q] == 0u8
+                        && std.f64.abs(sax[q] - mut_cx) < 1.0e-5
+                        && std.f64.abs(saz[q] - mut_cz) < 1.0e-5 {
+                        mut_next = q
+                        q = ns
+                    } else {
+                        q += 1u64
+                    }
+                }
+                if mut_next < ns {
+                    used_s[mut_next] = 1u8
+                    mut_cx = sbx[mut_next]
+                    mut_cz = sbz[mut_next]
+                } else {
+                    mut_open = false
+                }
+            }
+            // drop closing duplicate point
+            let pn = loop_pts.len() / 2u64
+            let mut_cn = pn
+            if pn >= 2u64 {
+                let dx = loop_pts[(pn - 1u64) * 2u64] - loop_pts[0u64]
+                let dz = loop_pts[(pn - 1u64) * 2u64 + 1u64] - loop_pts[1u64]
+                if dx * dx + dz * dz <= 1.0e-9 { mut_cn = pn - 1u64 }
+            }
+            if mut_cn >= 3u64 {
+                let clean = Vec.with_capacity<f64>(mut_cn * 2u64)
+                let q2 = 0u64
+                while q2 < mut_cn {
+                    rn_ring_push(mut clean, loop_pts[q2 * 2u64], loop_pts[q2 * 2u64 + 1u64])
+                    q2 += 1u64
+                }
+                let ar = ring_signed_area_xz(clean.view_of())
+                let abs_ar = std.f64.abs(ar)
+                if ar > 0.0 && abs_ar > mut_best_area {
+                    mut_best_area = abs_ar
+                    best = clean
+                }
+            }
+        }
+        s0 += 1u64
+    }
+    if best.len() >= 6u64 {
+        return best
+    }
+    // fallback: largest abs-area loop re-oriented CCW
+    let s1 = 0u64
+    while s1 < ns {
+        if used_s[s1] == 0u8 {
+            // loops already traversed above; return empty at this point
+            s1 = ns
+        } else {
+            s1 += 1u64
+        }
+    }
+    best
+}
+
+/// Farthest intersection (max `t > 0`) of ray `node + t * dir` with a simple
+/// ring: returns `(edge index, t, edge u)`; edge index == ring edge count when
+/// the ray misses.
+priv fn rn_ray_max_t(ring: [f64], nx: f64, nz: f64, dx: f64, dz: f64) -> (u64, f64, f64) {
+    let n = ring.len() / 2u64
+    let mut_e = n
+    let mut_t = -1.0
+    let mut_u = 0.0
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let ax = ring[i * 2u64]
+        let az = ring[i * 2u64 + 1u64]
+        let ex = ring[j * 2u64] - ax
+        let ez = ring[j * 2u64 + 1u64] - az
+        let det = dx * ez - dz * ex
+        if std.f64.abs(det) > 1.0e-12 {
+            let rx = nx - ax
+            let rz = nz - az
+            let u = (dx * rz - dz * rx) / det
+            let t = (ex * rz - ez * rx) / det
+            if u >= -1.0e-9 && u <= 1.0 + 1.0e-9 && t > mut_t {
+                mut_t = t
+                mut_u = clamp_f64(u, 0.0, 1.0)
+                mut_e = i
+            }
+        }
+        i += 1u64
+    }
+    (mut_e, mut_t, mut_u)
+}
+
+/// Intersects one ring edge `A + u * (B - A)` with the side line of an
+/// approach: `(nx, nz) + off + t * (dx, dz)`. Returns `(ok, u, t)`.
+priv fn rn_edge_side_hit(
+    ax: f64, az: f64, bx: f64, bz: f64,
+    nx: f64, nz: f64, dx: f64, dz: f64,
+    off_x: f64, off_z: f64
+) -> (bool, f64, f64) {
+    let ex = bx - ax
+    let ez = bz - az
+    let det = dx * ez - dz * ex
+    if std.f64.abs(det) <= 1.0e-12 { return (false, 0.0, 0.0) }
+    let rx = (nx + off_x) - ax
+    let rz = (nz + off_z) - az
+    let u = (dx * rz - dz * rx) / det
+    let t = (ex * rz - ez * rx) / det
+    let ok = u >= -1.0e-6 && u <= 1.0 + 1.0e-6 && t > 0.0
+    (ok, clamp_f64(u, 0.0, 1.0), t)
+}
+
+/// Whether sorted `ids` contains `v`.
+priv fn rn_ids_has(ids: Vec<u64>, v: u64) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == v { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Junction polygons with **junction clusters** (spike 0R): junction polygons
+/// that overlap, or whose nodes are closer than the sum of their trims along
+/// a shared half-way, become ONE cluster junction built from the union of
+/// their rings (CCW, holes filled); every external approach keeps its own
+/// mouth edge / trim at the cluster boundary. Internal half-ways of a cluster
+/// are not approaches (downstream strips/kerbs/markings skip them via
+/// `rn_half_internal`). Trims are clamped to `min(trim, 0.5 * length)` and
+/// narrow-angle forks (< 60 deg gap) cap at the mouth-intersection point in
+/// the per-node builder. Nodes on a closed-loop way (self-loop half-way) get
+/// no junction polygon. Deterministic.
+pub fn junction_polygons_clustered(network: RoadNetwork, opts: JunctionOpts) -> Vec<Junction> {
+    let nn = network.nodes.len()
+    let base = Vec.with_capacity<Junction>(nn)
+    let node_to_j = Vec.with_capacity<u64>(nn)
+    let z0 = 0u64
+    while z0 < nn {
+        node_to_j.push(0xFFFFFFFFu64)
+        z0 += 1u64
+    }
+    let ni = 0u64
+    while ni < nn {
+        let got = rn_build_junction(network, ni, opts, 0u64, true)
+        match got {
+            .Some(j) => {
+                let idx = base.len()
+                node_to_j[network.nodes[ni].id] = idx
+                base.push(j)
+            }
+            .None => {}
+        }
+        ni += 1u64
+    }
+    rn_clip_short_links(network, mut base)
+    rn_separate_overlaps(network, mut base)
+    let nb = base.len()
+    if nb == 0u64 {
+        return Vec.with_capacity<Junction>(0u64)
+    }
+    let parent = Vec.with_capacity<u64>(nb)
+    let p0 = 0u64
+    while p0 < nb { parent.push(p0); p0 += 1u64 }
+    // 1. cluster along half-ways whose end trims overlap (trim_a + trim_b > L)
+    let h = 0u64
+    while h < network.half_ways.len() {
+        let hw = network.half_ways[h]
+        if hw.from != hw.to {
+            let fnode = network.nodes[hw.from].id
+            let tnode = network.nodes[hw.to].id
+            let (ja, aa) = rn_find_approach(base, fnode, h, true)
+            let (jb, ab) = rn_find_approach(base, tnode, h, false)
+            let ok_a = ja < nb && aa < base[ja].approaches.len()
+                && base[ja].approaches[aa].half_id == h && base[ja].approaches[aa].at_from
+            let ok_b = jb < nb && ab < base[jb].approaches.len()
+                && base[jb].approaches[ab].half_id == h && !base[jb].approaches[ab].at_from
+            if ok_a && ok_b && ja != jb {
+                let ta = base[ja].approaches[aa].trim_m
+                let tb = base[jb].approaches[ab].trim_m
+                if ta + tb > hw.length_m - 1.0e-4 {
+                    rn_uf_union(mut parent, ja, jb)
+                }
+            }
+        }
+        h += 1u64
+    }
+    // 2. cluster any pair of base junctions whose rings overlap geometrically
+    let ja0 = 0u64
+    while ja0 < nb {
+        let jb0 = ja0 + 1u64
+        while jb0 < nb {
+            let b1 = rn_ring_bbox(base[ja0].ring_xz.view_of())
+            let b2 = rn_ring_bbox(base[jb0].ring_xz.view_of())
+            if b1[0] < b2[2] && b1[2] > b2[0] && b1[1] < b2[3] && b1[3] > b2[1] {
+                if rn_rings_overlap(base[ja0].ring_xz.view_of(), base[jb0].ring_xz.view_of()) {
+                    rn_uf_union(mut parent, ja0, jb0)
+                }
+            }
+            jb0 += 1u64
+        }
+        ja0 += 1u64
+    }
+    // 3. group members by root (first-member order)
+    let root_to_group = Vec.with_capacity<u64>(nb)
+    let g0 = 0u64
+    while g0 < nb { root_to_group.push(0xFFFFFFFFu64); g0 += 1u64 }
+    let groups = Vec.with_capacity<Vec<u64>>(nb)
+    let gi = 0u64
+    while gi < nb {
+        let rt = rn_uf_find(parent.view_of(), gi)
+        if root_to_group[rt] == 0xFFFFFFFFu64 {
+            root_to_group[rt] = groups.len()
+            let gv = Vec.with_capacity<u64>(1u64)
+            gv.push(gi)
+            groups.push(gv)
+        } else {
+            groups[root_to_group[rt]].push(gi)
+        }
+        gi += 1u64
+    }
+    let out = Vec.with_capacity<Junction>(groups.len())
+    let gidx = 0u64
+    while gidx < groups.len() {
+        let mem = groups[gidx]
+        if mem.len() == 1u64 {
+            let m0 = mem[0]
+            let bj = base[m0]
+            let rings_c = bj.ring_xz.clone()
+            let aps = Vec.with_capacity<JunctionApproach>(bj.approaches.len())
+            let a = 0u64
+            while a < bj.approaches.len() {
+                aps.push(bj.approaches[a])
+                a += 1u64
+            }
+            let nids = Vec.with_capacity<u64>(1u64)
+            nids.push(bj.node_id)
+            out.push(Junction {
+                node_id: bj.node_id,
+                node_ids: nids,
+                x: bj.x,
+                z: bj.z,
+                degree: bj.degree,
+                fillet_radius_m: bj.fillet_radius_m,
+                corner_arcs: bj.corner_arcs,
+                arc_segments: bj.arc_segments,
+                ring_xz: rings_c,
+                approaches: aps,
+                area_m2: bj.area_m2,
+                corner_base: 0u64,
+                corner_count: bj.corner_count,
+            })
+        } else {
+            // member node ids + centroid
+            let mem_ids = Vec.with_capacity<u64>(mem.len())
+            let mut_cx = 0.0
+            let mut_cz = 0.0
+            let mut_maxr = 0.0
+            let mut_arc_est = 0u64
+            let mi = 0u64
+            while mi < mem.len() {
+                let mj = mem[mi]
+                let bj = base[mj]
+                mem_ids.push(bj.node_id)
+                mut_cx += bj.x
+                mut_cz += bj.z
+                if bj.fillet_radius_m > mut_maxr { mut_maxr = bj.fillet_radius_m }
+                mi += 1u64
+            }
+            let inv = 1.0 / mem.len().to_f64()
+            mut_cx = mut_cx * inv
+            mut_cz = mut_cz * inv
+            // sort member node ids ascending (already base junction order)
+            // external approach mouth planes: the cluster region is clipped to
+            // the node side of every external mouth cross-section so no member
+            // ring can protrude past another member's external mouth (which
+            // would swallow its seam edge).
+            let pl_cx = Vec.with_capacity<f64>(8u64)
+            let pl_cz = Vec.with_capacity<f64>(8u64)
+            let pl_dx = Vec.with_capacity<f64>(8u64)
+            let pl_dz = Vec.with_capacity<f64>(8u64)
+            let mp = 0u64
+            while mp < mem.len() {
+                let mj = mem[mp]
+                let bj = base[mj]
+                let ka = bj.approaches.len()
+                let a = 0u64
+                while a < ka {
+                    let ap = bj.approaches[a]
+                    let hw = network.half_ways[ap.half_id]
+                    let other = if ap.at_from { hw.to } else { hw.from }
+                    if !rn_ids_has(mem_ids, network.nodes[other].id) {
+                        pl_cx.push(ap.trim_x)
+                        pl_cz.push(ap.trim_z)
+                        pl_dx.push(ap.dir_x)
+                        pl_dz.push(ap.dir_z)
+                    }
+                    a += 1u64
+                }
+                mp += 1u64
+            }
+            let rings = Vec.with_capacity<Vec<f64>>(mem.len())
+            let mi2 = 0u64
+            while mi2 < mem.len() {
+                rings.push(base[mem[mi2]].ring_xz.clone())
+                mi2 += 1u64
+            }
+            let ring = rn_union_rings(rings)
+            // external approaches from every member: locate each mouth edge on
+            // the union ring; an approach whose mouth is swallowed by another
+            // member ring (parallel/overlapping arms) is re-seated at the far
+            // union boundary crossing (new mouth vertices inserted into the ring).
+            let aps_raw = Vec.with_capacity<JunctionApproach>(16u64)
+            let pnd_half = Vec.with_capacity<u64>(8u64)
+            let pnd_from = Vec.with_capacity<bool>(8u64)
+            let pnd_cls = Vec.with_capacity<u64>(8u64)
+            let pnd_width = Vec.with_capacity<f64>(8u64)
+            let pnd_dx = Vec.with_capacity<f64>(8u64)
+            let pnd_dz = Vec.with_capacity<f64>(8u64)
+            let pnd_trim = Vec.with_capacity<f64>(8u64)
+            let pnd_nx = Vec.with_capacity<f64>(8u64)
+            let pnd_nz = Vec.with_capacity<f64>(8u64)
+            let mut_ring_cur = ring
+            let mi3 = 0u64
+            while mi3 < mem.len() {
+                let mj = mem[mi3]
+                let bj = base[mj]
+                let k = bj.approaches.len()
+                let npx = network.nodes[bj.node_id].x
+                let npz = network.nodes[bj.node_id].z
+                let ext_flags = Vec.with_capacity<bool>(k)
+                let a0 = 0u64
+                while a0 < k {
+                    let ap = bj.approaches[a0]
+                    let hw = network.half_ways[ap.half_id]
+                    let other = if ap.at_from { hw.to } else { hw.from }
+                    let mut_ext = !rn_ids_has(mem_ids, network.nodes[other].id)
+                    ext_flags.push(mut_ext)
+                    let rn_ring = mut_ring_cur.len() / 2u64
+                    if mut_ext && rn_ring >= 3u64 {
+                        let mut_li = rn_ring
+                        let mut_hi = rn_ring
+                        let q = 0u64
+                        while q < rn_ring {
+                            if std.f64.abs(mut_ring_cur[q * 2u64] - ap.low_x) < 1.0e-5
+                                && std.f64.abs(mut_ring_cur[q * 2u64 + 1u64] - ap.low_z) < 1.0e-5 {
+                                mut_li = q
+                            }
+                            q += 1u64
+                        }
+                        if mut_li < rn_ring {
+                            let nxt = (mut_li + 1u64) % rn_ring
+                            if std.f64.abs(mut_ring_cur[nxt * 2u64] - ap.high_x) < 1.0e-5
+                                && std.f64.abs(mut_ring_cur[nxt * 2u64 + 1u64] - ap.high_z) < 1.0e-5 {
+                                mut_hi = nxt
+                            } else {
+                                let q2 = 0u64
+                                while q2 < rn_ring {
+                                    if std.f64.abs(mut_ring_cur[q2 * 2u64] - ap.high_x) < 1.0e-5
+                                        && std.f64.abs(mut_ring_cur[q2 * 2u64 + 1u64] - ap.high_z) < 1.0e-5 {
+                                        mut_hi = q2
+                                    }
+                                    q2 += 1u64
+                                }
+                            }
+                        }
+                        if mut_li < rn_ring && mut_hi < rn_ring {
+                            aps_raw.push(JunctionApproach {
+                                half_id: ap.half_id,
+                                at_from: ap.at_from,
+                                class: ap.class,
+                                width_m: ap.width_m,
+                                dir_x: ap.dir_x,
+                                dir_z: ap.dir_z,
+                                trim_m: ap.trim_m,
+                                trim_x: ap.trim_x,
+                                trim_z: ap.trim_z,
+                                low_x: mut_ring_cur[mut_li * 2u64],
+                                low_z: mut_ring_cur[mut_li * 2u64 + 1u64],
+                                high_x: mut_ring_cur[mut_hi * 2u64],
+                                high_z: mut_ring_cur[mut_hi * 2u64 + 1u64],
+                                low_index: mut_li,
+                                high_index: mut_hi,
+                                low_corner: 0u64,
+                                high_corner: 0u64,
+                                gap_corner: 0u64,
+                            })
+                        } else {
+                            pnd_half.push(ap.half_id)
+                            pnd_from.push(ap.at_from)
+                            pnd_cls.push(ap.class)
+                            pnd_width.push(ap.width_m)
+                            pnd_dx.push(ap.dir_x)
+                            pnd_dz.push(ap.dir_z)
+                            pnd_trim.push(ap.trim_m)
+                            pnd_nx.push(npx)
+                            pnd_nz.push(npz)
+                        }
+                    }
+                    a0 += 1u64
+                }
+                let a1 = 0u64
+                while a1 < k {
+                    let nx_a = (a1 + 1u64) % k
+                    if ext_flags[a1] && ext_flags[nx_a] { mut_arc_est += 1u64 }
+                    a1 += 1u64
+                }
+                mi3 += 1u64
+            }
+            // re-seat swallowed approaches at the far union-boundary crossing
+            let pp = 0u64
+            while pp < pnd_half.len() {
+                let rn_ring = mut_ring_cur.len() / 2u64
+                let dx = pnd_dx[pp]
+                let dz = pnd_dz[pp]
+                let nx0 = pnd_nx[pp]
+                let nz0 = pnd_nz[pp]
+                let (hei, _tbest, _ub) = rn_ray_max_t(mut_ring_cur.view_of(), nx0, nz0, dx, dz)
+                if hei < rn_ring && rn_ring >= 3u64 {
+                    let hj = (hei + 1u64) % rn_ring
+                    let ax = mut_ring_cur[hei * 2u64]
+                    let az = mut_ring_cur[hei * 2u64 + 1u64]
+                    let bx = mut_ring_cur[hj * 2u64]
+                    let bz = mut_ring_cur[hj * 2u64 + 1u64]
+                    let w = pnd_width[pp] * 0.5
+                    let lat_x = dz * w
+                    let lat_z = -dx * w
+                    let (oklo, ulo, tlo) = rn_edge_side_hit(ax, az, bx, bz, nx0, nz0, dx, dz, lat_x, lat_z)
+                    let (okhi, uhi, thi) = rn_edge_side_hit(ax, az, bx, bz, nx0, nz0, dx, dz, -lat_x, -lat_z)
+                    if oklo && okhi && std.f64.abs(ulo - uhi) > 1.0e-7 {
+                        let ex = bx - ax
+                        let ez = bz - az
+                        let mut_p1x = ax + ex * std.f64.min(ulo, uhi)
+                        let mut_p1z = az + ez * std.f64.min(ulo, uhi)
+                        let mut_p2x = ax + ex * std.f64.max(ulo, uhi)
+                        let mut_p2z = az + ez * std.f64.max(ulo, uhi)
+                        // rebuild ring with the two mouth points inserted
+                        // after edge vertex `hei`
+                        let new_ring = Vec.with_capacity<f64>(mut_ring_cur.len() + 4u64)
+                        let qi = 0u64
+                        while qi < rn_ring {
+                            new_ring.push(mut_ring_cur[qi * 2u64])
+                            new_ring.push(mut_ring_cur[qi * 2u64 + 1u64])
+                            if qi == hei {
+                                new_ring.push(mut_p1x)
+                                new_ring.push(mut_p1z)
+                                new_ring.push(mut_p2x)
+                                new_ring.push(mut_p2z)
+                            }
+                            qi += 1u64
+                        }
+                        mut_ring_cur = new_ring
+                        // shift existing approach indices after the insertion
+                        let ai = 0u64
+                        while ai < aps_raw.len() {
+                            let mut_ap = aps_raw[ai]
+                            if mut_ap.low_index > hei { mut_ap.low_index += 2u64 }
+                            if mut_ap.high_index > hei { mut_ap.high_index += 2u64 }
+                            aps_raw[ai] = mut_ap
+                            ai += 1u64
+                        }
+                        let pos1 = hei + 1u64
+                        let pos2 = hei + 2u64
+                        // ring-order low -> high: ring indices pos1 then pos2
+                        let trim_new = 0.5 * (tlo + thi)
+                        aps_raw.push(JunctionApproach {
+                            half_id: pnd_half[pp],
+                            at_from: pnd_from[pp],
+                            class: pnd_cls[pp],
+                            width_m: pnd_width[pp],
+                            dir_x: dx,
+                            dir_z: dz,
+                            trim_m: trim_new,
+                            trim_x: nx0 + trim_new * dx,
+                            trim_z: nz0 + trim_new * dz,
+                            low_x: mut_p1x,
+                            low_z: mut_p1z,
+                            high_x: mut_p2x,
+                            high_z: mut_p2z,
+                            low_index: pos1,
+                            high_index: pos2,
+                            low_corner: 0u64,
+                            high_corner: 0u64,
+                            gap_corner: 0u64,
+                        })
+                    }
+                }
+                pp += 1u64
+            }
+            ring = mut_ring_cur
+            // sort approaches by low_index ascending (insertion sort)
+            let k2 = aps_raw.len()
+            let p = 1u64
+            while p < k2 {
+                let key = aps_raw[p]
+                let kv = key.low_index
+                let q = p
+                let mut_i = p
+                while mut_i > 0u64 && aps_raw[mut_i - 1u64].low_index > kv {
+                    aps_raw[mut_i] = aps_raw[mut_i - 1u64]
+                    mut_i -= 1u64
+                }
+                aps_raw[mut_i] = key
+                p += 1u64
+            }
+            if aps_raw.len() > 0u64 && ring.len() / 2u64 >= 3u64 {
+                out.push(Junction {
+                    node_id: mem_ids[0],
+                    node_ids: mem_ids,
+                    x: mut_cx,
+                    z: mut_cz,
+                    degree: aps_raw.len(),
+                    fillet_radius_m: mut_maxr,
+                    corner_arcs: mut_arc_est,
+                    arc_segments: if opts.arc_segments_per_quarter < 1u64 { 1u64 } else { opts.arc_segments_per_quarter },
+                    ring_xz: ring,
+                    approaches: aps_raw,
+                    area_m2: ring_area_xz(ring.view_of()),
+                    corner_base: 0u64,
+                    corner_count: 2u64 * k2,
+                })
+            }
+        }
+        gidx += 1u64
+    }
+    // 4. assign globally unique corner ids sequentially across output
+    let corner_next = 0u64
+    let oj = 0u64
+    while oj < out.len() {
+        let k = out[oj].approaches.len()
+        out[oj].corner_base = corner_next
+        out[oj].corner_count = 2u64 * k
+        let a = 0u64
+        while a < k {
+            let mut_ap = out[oj].approaches[a]
+            mut_ap.low_corner = corner_next + 2u64 * a
+            mut_ap.high_corner = corner_next + 2u64 * a + 1u64
+            mut_ap.gap_corner = corner_next + 2u64 * ((a + 1u64) % k)
+            out[oj].approaches[a] = mut_ap
+            a += 1u64
+        }
+        corner_next += 2u64 * k
+        oj += 1u64
+    }
+    out
+}
+
+/// Finds `(junction index, approach index)` for half-way `half_id` at end
+/// `at_from`. A half-way end belongs to at most one junction (single-node or
+/// cluster), so matching on `(half_id, at_from)` is unique; `node_id` is kept
+/// for call-site readability (cluster junctions span several nodes). Returns
+/// `(junctions.len(), 0)` when not found.
 priv fn rn_find_approach(
     junctions: Vec<Junction>,
     node_id: u64,
     half_id: u64,
     at_from: bool,
 ) -> (u64, u64) {
+    let _keep = node_id
     let j = 0u64
     while j < junctions.len() {
-        if junctions[j].node_id == node_id {
-            let a = 0u64
-            while a < junctions[j].approaches.len() {
-                let ap = junctions[j].approaches[a]
-                if ap.half_id == half_id && ap.at_from == at_from {
-                    return (j, a)
-                }
-                a += 1u64
+        let a = 0u64
+        let na = junctions[j].approaches.len()
+        while a < na {
+            let ap = junctions[j].approaches[a]
+            if ap.half_id == half_id && ap.at_from == at_from {
+                return (j, a)
             }
-            return (junctions.len(), 0u64)
+            a += 1u64
         }
         j += 1u64
     }
     (junctions.len(), 0u64)
+}
+
+/// Junction index whose `node_ids` contains `node_id` (junctions.len() when
+/// the node has no junction polygon, e.g. a loop closure node).
+priv fn rn_junction_of_node(junctions: Vec<Junction>, node_id: u64) -> u64 {
+    let j = 0u64
+    while j < junctions.len() {
+        let ids = junctions[j].node_ids
+        let i = 0u64
+        while i < ids.len() {
+            if ids[i] == node_id { return j }
+            i += 1u64
+        }
+        j += 1u64
+    }
+    junctions.len()
+}
+
+/// True when both endpoint nodes of half-way `hs` belong to the same junction
+/// (an internal half-way of a junction cluster): strips/kerbs/markings skip it.
+priv fn rn_nodes_internal(junctions: Vec<Junction>, network: RoadNetwork, hs: u64) -> bool {
+    let hw = network.half_ways[hs]
+    if hw.from == hw.to { return false }
+    let fnode = network.nodes[hw.from].id
+    let tnode = network.nodes[hw.to].id
+    let jf = rn_junction_of_node(junctions, fnode)
+    let jt = rn_junction_of_node(junctions, tnode)
+    jf < junctions.len() && jf == jt
+}
+
+/// True when both ends of half-way `hs` belong to the SAME junction (internal
+/// half-way of a junction cluster): strips/kerbs/markings skip it.
+priv fn rn_half_internal(network: RoadNetwork, junctions: Vec<Junction>, hs: u64) -> bool {
+    rn_nodes_internal(junctions, network, hs)
 }
 
 // ---------------------------------------------------------------- drape_polygon_mesh
@@ -1776,6 +2942,392 @@ pub struct RoadStripMesh {
     pub bounds: Bounds,
 }
 
+/// Clips a convex polygon (flat xz, open vertex list) by the half-plane on
+/// one side of line a->b: `keep_left` keeps cross(a->b, p-a) >= 0, otherwise
+/// <= 0 (the outside side for subtraction).
+priv fn rn_clip_poly_side(poly: Vec<f64>, ax: f64, az: f64, bx: f64, bz: f64, keep_left: bool) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(poly.len() + 4u64)
+    let n = poly.len() / 2u64
+    if n < 3u64 { return out }
+    let dx = bx - ax
+    let dz = bz - az
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let px = poly[i * 2u64]
+        let pz = poly[i * 2u64 + 1u64]
+        let qx = poly[j * 2u64]
+        let qz = poly[j * 2u64 + 1u64]
+        let cp = dx * (pz - az) - dz * (px - ax)
+        let cq = dx * (qz - az) - dz * (qx - ax)
+        let pin = if keep_left { cp >= -1.0e-9 } else { cp <= 1.0e-9 }
+        let qin = if keep_left { cq >= -1.0e-9 } else { cq <= 1.0e-9 }
+        if pin {
+            out.push(px)
+            out.push(pz)
+        }
+        if pin != qin {
+            let den = cp - cq
+            let t = if std.f64.abs(den) > 1.0e-18 { cp / den } else { 0.0 }
+            out.push(px + (qx - px) * t)
+            out.push(pz + (qz - pz) * t)
+        }
+        i += 1u64
+    }
+    // drop consecutive duplicates + closing duplicate
+    let clean = Vec.with_capacity<f64>(out.len())
+    let q = 0u64
+    while q < out.len() / 2u64 {
+        rn_ring_push(mut clean, out[q * 2u64], out[q * 2u64 + 1u64])
+        q += 1u64
+    }
+    let m = clean.len() / 2u64
+    if m >= 3u64 {
+        let ddx = clean[(m - 1u64) * 2u64] - clean[0u64]
+        let ddz = clean[(m - 1u64) * 2u64 + 1u64] - clean[1u64]
+        if ddx * ddx + ddz * ddz <= 1.0e-18 {
+            let cut = Vec.with_capacity<f64>((m - 1u64) * 2u64)
+            let q2 = 0u64
+            while q2 + 1u64 < m {
+                cut.push(clean[q2 * 2u64])
+                cut.push(clean[q2 * 2u64 + 1u64])
+                q2 += 1u64
+            }
+            return cut
+        }
+    }
+    clean
+}
+
+priv fn rn_poly_bbox(poly: [f64]) -> [f64; 4] {
+    let b: [f64; 4] = [1.0e30, 1.0e30, -1.0e30, -1.0e30]
+    let n = poly.len() / 2u64
+    let i = 0u64
+    while i < n {
+        let x = poly[i * 2u64]
+        let z = poly[i * 2u64 + 1u64]
+        if x < b[0] { b[0] = x }
+        if z < b[1] { b[1] = z }
+        if x > b[2] { b[2] = x }
+        if z > b[3] { b[3] = z }
+        i += 1u64
+    }
+    b
+}
+
+priv fn rn_bbox_touch(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Subtracts convex clip triangle `tri` (6 coords, CCW or CW) from a list of
+/// convex polygons; returns the remaining (outside) convex pieces.
+priv fn rn_pieces_sub_tri(pieces: Vec<Vec<f64>>, tri: [f64; 6]) -> Vec<Vec<f64>> {
+    let out = Vec.with_capacity<Vec<f64>>(pieces.len() + 2u64)
+    let tb: [f64; 4] = [
+        std.f64.min(tri[0], std.f64.min(tri[2], tri[4])),
+        std.f64.min(tri[1], std.f64.min(tri[3], tri[5])),
+        std.f64.max(tri[0], std.f64.max(tri[2], tri[4])),
+        std.f64.max(tri[1], std.f64.max(tri[3], tri[5]))
+    ]
+    let pi = 0u64
+    while pi < pieces.len() {
+        let piece = pieces[pi].clone()
+        let pb = rn_poly_bbox(piece.view_of())
+        if !rn_bbox_touch(pb, tb) {
+            out.push(piece)
+            pi += 1u64
+            continue
+        }
+        // sequential half-plane splits: outside pieces collected, inside
+        // remainder continues against the next edge of the triangle
+        let mut_cur = Vec.with_capacity<Vec<f64>>(2u64)
+        mut_cur.push(piece)
+        let e = 0u64
+        while e < 3u64 && mut_cur.len() > 0u64 {
+            let ax = tri[e * 2u64]
+            let az = tri[e * 2u64 + 1u64]
+            let bxj = (e + 1u64) % 3u64
+            let bx = tri[bxj * 2u64]
+            let bz = tri[bxj * 2u64 + 1u64]
+            let next_in = Vec.with_capacity<Vec<f64>>(mut_cur.len() + 1u64)
+            let ci = 0u64
+            while ci < mut_cur.len() {
+                let p = mut_cur[ci]
+                let outside = rn_clip_poly_side(p.clone(), ax, az, bx, bz, false)
+                if outside.len() >= 6u64 && ring_area_xz(outside.view_of()) > 1.0e-9 {
+                    out.push(outside)
+                }
+                let inside = rn_clip_poly_side(p, ax, az, bx, bz, true)
+                if inside.len() >= 6u64 && ring_area_xz(inside.view_of()) > 1.0e-9 {
+                    next_in.push(inside)
+                }
+                ci += 1u64
+            }
+            mut_cur = next_in
+            e += 1u64
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// Clips the strip mesh against every junction polygon (triangulated ring
+/// triangles): strip triangles that touch junction polygons are subtracted
+/// exactly (convex piece fan), untouched triangles keep their exact vertices
+/// so mouth seams stay bit-identical. Deterministic.
+priv fn rn_clip_strips_to_junctions(
+    move strips: RoadStripMesh,
+    junctions: Vec<Junction>,
+    hf: Heightfield,
+    lift: f64,
+    tile: f64
+) -> RoadStripMesh {
+    let nj = junctions.len()
+    if nj == 0u64 { return strips }
+    let jtris = Vec.with_capacity<Vec<f64>>(nj)
+    let jbox = Vec.with_capacity<[f64; 4]>(nj)
+    let jj = 0u64
+    while jj < nj {
+        let ring = junctions[jj].ring_xz.view_of()
+        let n = ring.len() / 2u64
+        let xs = Vec.with_capacity<f64>(n)
+        let zs = Vec.with_capacity<f64>(n)
+        let q = 0u64
+        while q < n {
+            xs.push(ring[q * 2u64])
+            zs.push(ring[q * 2u64 + 1u64])
+            q += 1u64
+        }
+        let idx = rn_ear_clip(xs.view_of(), zs.view_of(), n)
+        let tris = Vec.with_capacity<f64>(idx.len() * 2u64)
+        let t = 0u64
+        let nt = idx.len() / 3u64
+        while t < nt {
+            let ia = idx[t * 3u64]
+            let ib = idx[t * 3u64 + 1u64]
+            let ic = idx[t * 3u64 + 2u64]
+            tris.push(xs[ia]); tris.push(zs[ia])
+            tris.push(xs[ib]); tris.push(zs[ib])
+            tris.push(xs[ic]); tris.push(zs[ic])
+            t += 1u64
+        }
+        jtris.push(tris)
+        jbox.push(rn_poly_bbox(ring))
+        jj += 1u64
+    }
+    // Spatial bucketing (v0.6.0): uniform grid over the junction bboxes so a
+    // strip triangle only tests junctions whose bbox shares a grid cell. The
+    // candidate list is kept in ascending junction order, so hit testing and
+    // exact subtraction visit junctions in the same order as an unindexed scan
+    // (output stays byte-deterministic; bucketing only removes comparisons).
+    let gmin_x = 1.0e30
+    let gmin_z = 1.0e30
+    let gmax_x = -1.0e30
+    let gmax_z = -1.0e30
+    let gb = 0u64
+    while gb < nj {
+        let b = jbox[gb]
+        if b[0] < gmin_x { gmin_x = b[0] }
+        if b[1] < gmin_z { gmin_z = b[1] }
+        if b[2] > gmax_x { gmax_x = b[2] }
+        if b[3] > gmax_z { gmax_z = b[3] }
+        gb += 1u64
+    }
+    let cell_m = 32.0
+    let span_x = (gmax_x - gmin_x) / cell_m
+    let span_z = (gmax_z - gmin_z) / cell_m
+    let gnx = if span_x < 1.0 { 1u64 } else if span_x > 255.0 { 255u64 } else { span_x.to_u64() + 1u64 }
+    let gnz = if span_z < 1.0 { 1u64 } else if span_z > 255.0 { 255u64 } else { span_z.to_u64() + 1u64 }
+    let gx0 = gmin_x - 1.0e-3
+    let gz0 = gmin_z - 1.0e-3
+    let cells = Vec.with_capacity<Vec<u64>>(gnx * gnz)
+    let ci = 0u64
+    while ci < gnx * gnz {
+        cells.push(Vec.with_capacity<u64>(0u64))
+        ci += 1u64
+    }
+    let jg = 0u64
+    while jg < nj {
+        let b = jbox[jg]
+        let ix0 = clamp_f64(std.f64.floor((b[0] - gx0) / cell_m), 0.0, (gnx - 1u64).to_f64()).to_u64()
+        let ix1 = clamp_f64(std.f64.floor((b[2] - gx0) / cell_m), 0.0, (gnx - 1u64).to_f64()).to_u64()
+        let iz0 = clamp_f64(std.f64.floor((b[1] - gz0) / cell_m), 0.0, (gnz - 1u64).to_f64()).to_u64()
+        let iz1 = clamp_f64(std.f64.floor((b[3] - gz0) / cell_m), 0.0, (gnz - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                cells[iz * gnx + ix].push(jg)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        jg += 1u64
+    }
+    let seen = Vec.with_capacity<u64>(nj)
+    let si = 0u64
+    while si < nj {
+        seen.push(0u64)
+        si += 1u64
+    }
+    let mut_stamp = 0u64
+
+    // Fast path when no strip triangle overlaps any junction polygon: return
+    // the original mesh untouched (byte-identical to v0.5.0 for clean nets).
+    let positions = strips.positions.clone()
+    let normals = strips.normals.clone()
+    let uvs = strips.uvs.clone()
+    let indices = Vec.with_capacity<u32>(strips.indices.len())
+    let mut_b = strips.bounds
+    let mut_tris = 0u64
+    let mut_touched = false
+    let nt = strips.indices.len() / 3u64
+    let t = 0u64
+    while t < nt {
+        let i0 = strips.indices[t * 3u64].to_u64()
+        let i1 = strips.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = strips.indices[t * 3u64 + 2u64].to_u64()
+        let ax = strips.positions[i0 * 3u64].to_f64()
+        let az = strips.positions[i0 * 3u64 + 2u64].to_f64()
+        let bx = strips.positions[i1 * 3u64].to_f64()
+        let bz = strips.positions[i1 * 3u64 + 2u64].to_f64()
+        let cx = strips.positions[i2 * 3u64].to_f64()
+        let cz = strips.positions[i2 * 3u64 + 2u64].to_f64()
+        let tb0: [f64; 4] = [
+            std.f64.min(ax, std.f64.min(bx, cx)), std.f64.min(az, std.f64.min(bz, cz)),
+            std.f64.max(ax, std.f64.max(bx, cx)), std.f64.max(az, std.f64.max(bz, cz))
+        ]
+        // collect candidate junctions from the grid cells this triangle spans
+        mut_stamp += 1u64
+        let cand = Vec.with_capacity<u64>(4u64)
+        let qix0 = clamp_f64(std.f64.floor((tb0[0] - gx0) / cell_m), 0.0, (gnx - 1u64).to_f64()).to_u64()
+        let qix1 = clamp_f64(std.f64.floor((tb0[2] - gx0) / cell_m), 0.0, (gnx - 1u64).to_f64()).to_u64()
+        let qiz0 = clamp_f64(std.f64.floor((tb0[1] - gz0) / cell_m), 0.0, (gnz - 1u64).to_f64()).to_u64()
+        let qiz1 = clamp_f64(std.f64.floor((tb0[3] - gz0) / cell_m), 0.0, (gnz - 1u64).to_f64()).to_u64()
+        let qiz = qiz0
+        while qiz <= qiz1 {
+            let qix = qix0
+            while qix <= qix1 {
+                let list = cells[qiz * gnx + qix]
+                let q = 0u64
+                while q < list.len() {
+                    let jid = list[q]
+                    if seen[jid] != mut_stamp {
+                        seen[jid] = mut_stamp
+                        cand.push(jid)
+                    }
+                    q += 1u64
+                }
+                qix += 1u64
+            }
+            qiz += 1u64
+        }
+        // insertion sort -> ascending junction order (deterministic subtraction)
+        let s1 = 1u64
+        while s1 < cand.len() {
+            let v = cand[s1]
+            let k = s1
+            while k > 0u64 && cand[k - 1u64] > v {
+                cand[k] = cand[k - 1u64]
+                k -= 1u64
+            }
+            cand[k] = v
+            s1 += 1u64
+        }
+        let mut_hit = false
+        let jci = 0u64
+        while jci < cand.len() {
+            let j = cand[jci]
+            if rn_bbox_touch(tb0, jbox[j]) {
+                let list = jtris[j]
+                let k = 0u64
+                while k + 6u64 <= list.len() {
+                    let tb1: [f64; 4] = [
+                        std.f64.min(list[k], std.f64.min(list[k + 2u64], list[k + 4u64])),
+                        std.f64.min(list[k + 1u64], std.f64.min(list[k + 3u64], list[k + 5u64])),
+                        std.f64.max(list[k], std.f64.max(list[k + 2u64], list[k + 4u64])),
+                        std.f64.max(list[k + 1u64], std.f64.max(list[k + 3u64], list[k + 5u64]))
+                    ]
+                    if rn_bbox_touch(tb0, tb1) {
+                        let tri_s: [f64; 6] = [ax, az, bx, bz, cx, cz]
+                        let tri_b: [f64; 6] = [list[k], list[k + 1u64], list[k + 2u64], list[k + 3u64], list[k + 4u64], list[k + 5u64]]
+                        if tri_overlap_area_xz(tri_s, tri_b) > 1.0e-4 { mut_hit = true }
+                    }
+                    k += 6u64
+                }
+            }
+            jci += 1u64
+        }
+        if !mut_hit {
+            indices.push(strips.indices[t * 3u64])
+            indices.push(strips.indices[t * 3u64 + 1u64])
+            indices.push(strips.indices[t * 3u64 + 2u64])
+            mut_tris += 1u64
+        } else {
+            mut_touched = true
+            let pieces = Vec.with_capacity<Vec<f64>>(2u64)
+            let start = Vec.with_capacity<f64>(6u64)
+            start.push(ax); start.push(az)
+            start.push(bx); start.push(bz)
+            start.push(cx); start.push(cz)
+            pieces.push(start)
+            let mut_pieces = pieces
+            let jc2 = 0u64
+            while jc2 < cand.len() {
+                let j2 = cand[jc2]
+                if rn_bbox_touch(tb0, jbox[j2]) && mut_pieces.len() > 0u64 {
+                    let list = jtris[j2]
+                    let k = 0u64
+                    while k + 6u64 <= list.len() && mut_pieces.len() > 0u64 {
+                        let tri: [f64; 6] = [list[k], list[k + 1u64], list[k + 2u64], list[k + 3u64], list[k + 4u64], list[k + 5u64]]
+                        mut_pieces = rn_pieces_sub_tri(mut_pieces, tri)
+                        k += 6u64
+                    }
+                }
+                jc2 += 1u64
+            }
+            let pi = 0u64
+            while pi < mut_pieces.len() {
+                let poly = mut_pieces[pi]
+                let pn = poly.len() / 2u64
+                if pn >= 3u64 {
+                    let base = (positions.len() / 3u64).to_u32()
+                    let vq = 0u64
+                    while vq < pn {
+                        let nb = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf,
+                            poly[vq * 2u64], poly[vq * 2u64 + 1u64], lift, tile)
+                        mut_b = nb
+                        vq += 1u64
+                    }
+                    let fq = 1u64
+                    while fq + 1u64 < pn {
+                        indices.push(base)
+                        indices.push(base + (fq).to_u32())
+                        indices.push(base + (fq + 1u64).to_u32())
+                        mut_tris += 1u64
+                        fq += 1u64
+                    }
+                }
+                pi += 1u64
+            }
+        }
+        t += 1u64
+    }
+    let _touched = mut_touched
+    RoadStripMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: mut_tris,
+        verts: positions.len() / 3u64,
+        strips: strips.strips,
+        seam_verts: strips.seam_verts,
+        length_m: strips.length_m,
+        bounds: mut_b,
+    }
+}
+
 /// Builds the carriageway quad strips for every non-path half-way, clipped to
 /// the junction seams: row 0 is the junction A mouth cross-section (the two
 /// seam corner vertices of the junction's approach), interior rows every
@@ -1819,13 +3371,14 @@ pub fn trimmed_road_strips(
                 && junctions[jb].approaches[ab].half_id == hs && !junctions[jb].approaches[ab].at_from
             let trim_a = if ok_a { junctions[ja].approaches[aa].trim_m } else { 0.0 }
             let trim_b = if ok_b { junctions[jb].approaches[ab].trim_m } else { 0.0 }
+            let internal = rn_nodes_internal(junctions, network, hs)
             let pts = network.half_ways[hs].points_xz.view_of()
             let dense = if opts.smooth { rn_densify(pts, step, true) } else { rn_copy_xz(pts) }
             let total = rn_poly_len(dense.view_of())
             let s0 = trim_a
             let s1 = total - trim_b
             let avail = s1 - s0
-            if total > 1.0e-6 && avail >= 0.5 {
+            if !internal && total > 1.0e-6 && avail >= 0.5 {
                 let nseg0 = std.f64.ceil(avail / step)
                 let nseg = if nseg0 < 1.0 { 1u64 } else { nseg0.to_u64() }
                 let stepa = avail / nseg.to_f64()
@@ -1971,7 +3524,7 @@ pub fn trimmed_road_strips(
         }
         hs += 1u64
     }
-    RoadStripMesh {
+    let built = RoadStripMesh {
         positions: positions,
         normals: normals,
         uvs: uvs,
@@ -1983,6 +3536,7 @@ pub fn trimmed_road_strips(
         length_m: mut_len,
         bounds: mut_b,
     }
+    rn_clip_strips_to_junctions(move built, junctions, hf, lift, tile)
 }
 
 // ---------------------------------------------------------------- kerb + sidewalk
@@ -1990,6 +3544,12 @@ pub fn trimmed_road_strips(
 /// Match radius (metres) from a `DroppedKerb` centre to the kerb path: a zone
 /// applies to a loop when its centre lies within this distance of the loop.
 pub const DROPPED_KERB_MATCH_M: f64 = 3.0
+/// Recommended default half-length (metres, arc distance along the kerb) of a
+/// `DroppedKerb` zone (`kerb_opts_add_zone`): **3.4 m** since v0.6.0 (Wave 12
+/// spike 0R: 2.2 → 3.4 m so a dropped-kerb zone reads ≥ 3 px at capture
+/// scale; flat span 6.8 m, total with 1.5 m ramps 9.8 m). Callers pass the
+/// half-length explicitly; this constant is the documented option default.
+pub const DROPPED_KERB_HALF_LEN_M: f64 = 3.4
 
 /// A dropped-kerb zone (e.g. at a crosswalk): the kerb height is flattened to
 /// `dropped_height_m` within `half_len_m` arc distance of the kerb loop point
@@ -2001,12 +3561,15 @@ pub struct DroppedKerb {
     pub half_len_m: f64,
 }
 
-/// Kerb + sidewalk options for `trimmed_kerb_sidewalk`. Defaults: kerb 0.18 m
-/// wide × 0.12 m high (`kerb_width_m` clamps to 0.15–0.30, `kerb_height_m` to
-/// 0.02–0.50), sidewalk 2.0 m (`sidewalk_width_m` clamps to 1.7–2.2) with
-/// 0.02 m crown, base lift 0.02 m (sidewalk sits `kerb_height_m` above the
-/// kerb base so the curb edge joins the kerb top flush), dropped-kerb height
-/// 0.02 m with a 1.0 m ramp, junction arcs on, no dropped zones.
+/// Kerb + sidewalk options for `trimmed_kerb_sidewalk`. Defaults (v0.6.0):
+/// kerb **0.24 m** wide × 0.12 m high (`kerb_width_m` clamps to 0.15–0.30,
+/// `kerb_height_m` to 0.02–0.50 — widened 0.18 → 0.24 so the kerb face reads
+/// ≥ 3 px at capture scale), sidewalk 2.0 m (`sidewalk_width_m` clamps to
+/// 1.7–2.2) with 0.02 m crown, base lift 0.02 m (sidewalk sits
+/// `kerb_height_m` above the kerb base so the curb edge joins the kerb top
+/// flush), dropped-kerb height 0.02 m with a **1.5 m** ramp (1.0 → 1.5 m in
+/// v0.6.0; use `DROPPED_KERB_HALF_LEN_M` = 3.4 m for zone half-length),
+/// junction arcs on, no dropped zones.
 pub struct KerbSidewalkOpts {
     pub kerb_width_m: f64,
     pub kerb_height_m: f64,
@@ -2022,19 +3585,20 @@ pub struct KerbSidewalkOpts {
 /// Default kerb + sidewalk options (see field docs).
 pub fn KerbSidewalkOpts.default() -> KerbSidewalkOpts {
     KerbSidewalkOpts {
-        kerb_width_m: 0.18,
+        kerb_width_m: 0.24,
         kerb_height_m: 0.12,
         sidewalk_width_m: 2.0,
         crown_m: 0.02,
         lift_m: 0.02,
         dropped_height_m: 0.02,
-        dropped_ramp_m: 1.0,
+        dropped_ramp_m: 1.5,
         junction_arcs: true,
         zones: Vec.with_capacity<DroppedKerb>(0u64),
     }
 }
 
-/// Appends a dropped-kerb zone centred at `(x, z)` with half-length `half_len_m`.
+/// Appends a dropped-kerb zone centred at `(x, z)` with half-length `half_len_m`
+/// (see `DROPPED_KERB_HALF_LEN_M` = 3.4 m for the v0.6.0 default).
 pub fn kerb_opts_add_zone(mut opts: KerbSidewalkOpts, x: f64, z: f64, half_len_m: f64) {
     opts.zones.push(DroppedKerb { x: x, z: z, half_len_m: half_len_m })
 }
@@ -2043,7 +3607,8 @@ pub fn kerb_opts_add_zone(mut opts: KerbSidewalkOpts, x: f64, z: f64, half_len_m
 /// band `RibbonMesh` (6-column kerb / 3-column sidewalk, `u` along length for
 /// the kerb as in `kerb_ribbon_mesh`), number of kerb chains (`paths`),
 /// closed loops (`closed_loops`), fillet arcs followed (`corner_arcs`) and
-/// dropped-kerb zones applied (`dropped_kerbs`).
+/// dropped-kerb zones applied (`dropped_kerbs`) and sharp kerb-nose chamfers
+/// applied (`kerb_chamfers`, spike 0R: 0.6 m chamfer on blunt noses).
 pub struct KerbSidewalkMesh {
     pub kerb: RibbonMesh,
     pub sidewalk: RibbonMesh,
@@ -2051,6 +3616,7 @@ pub struct KerbSidewalkMesh {
     pub closed_loops: u64,
     pub corner_arcs: u64,
     pub dropped_kerbs: u64,
+    pub kerb_chamfers: u64,
 }
 
 priv struct RnEdge {
@@ -2131,6 +3697,57 @@ priv fn rn_reverse_pairs(pts: [f64]) -> Vec<f64> {
         i += 1u64
     }
     out
+}
+
+/// Spike 0R kerb detail: 0.6 m chamfer on blunt kerb noses — a vertex whose
+/// incoming/outgoing boundary directions turn more than 120 degrees (hairpin
+/// nose) with both adjacent segments at least 1.3 m long is replaced by two
+/// stations 0.6 m back along each side. Returns `(new_path, chamfer_count)`.
+priv fn rn_chamfer_path(pts: [f64], closed: bool) -> (Vec<f64>, u64) {
+    let n = pts.len() / 2u64
+    let out = Vec.with_capacity<f64>(n * 2u64 + 8u64)
+    let mut_count = 0u64
+    if n < 3u64 { return (rn_copy_xz(pts), 0u64) }
+    let step = 0.6
+    let i = 0u64
+    while i < n {
+        let has_prev = if closed { true } else { i > 0u64 }
+        let has_next = if closed { true } else { i + 1u64 < n }
+        let cx = pts[i * 2u64]
+        let cz = pts[i * 2u64 + 1u64]
+        let mut_done = false
+        if has_prev && has_next {
+            let ip = (i + n - 1u64) % n
+            let inx = (i + 1u64) % n
+            let ax = pts[ip * 2u64]
+            let az = pts[ip * 2u64 + 1u64]
+            let bx = pts[inx * 2u64]
+            let bz = pts[inx * 2u64 + 1u64]
+            let l1x = cx - ax
+            let l1z = cz - az
+            let l1 = std.f64.sqrt(l1x * l1x + l1z * l1z)
+            let l2x = bx - cx
+            let l2z = bz - cz
+            let l2 = std.f64.sqrt(l2x * l2x + l2z * l2z)
+            if l1 > 1.0e-9 && l2 > 1.0e-9 && l1 >= step * 2.0 && l2 >= step * 2.0 {
+                let dot = (l1x / l1) * (l2x / l2) + (l1z / l1) * (l2z / l2)
+                if dot < -0.5 {
+                    out.push(cx - (l1x / l1) * step)
+                    out.push(cz - (l1z / l1) * step)
+                    out.push(cx + (l2x / l2) * step)
+                    out.push(cz + (l2z / l2) * step)
+                    mut_count += 1u64
+                    mut_done = true
+                }
+            }
+        }
+        if !mut_done {
+            out.push(cx)
+            out.push(cz)
+        }
+        i += 1u64
+    }
+    (out, mut_count)
 }
 
 /// Builds kerb + sidewalk ribbons along the road-edge boundary of the network:
@@ -2246,7 +3863,7 @@ pub fn trimmed_kerb_sidewalk(
                 && junctions[ja].approaches[aa].half_id == hs && junctions[ja].approaches[aa].at_from
             let ok_b = jb < nj && ab < junctions[jb].approaches.len()
                 && junctions[jb].approaches[ab].half_id == hs && !junctions[jb].approaches[ab].at_from
-            if ok_a && ok_b {
+            if ok_a && ok_b && ja != jb {
                 let ap_a = junctions[ja].approaches[aa]
                 let ap_b = junctions[jb].approaches[ab]
                 let trim_a = ap_a.trim_m
@@ -2310,6 +3927,7 @@ pub fn trimmed_kerb_sidewalk(
     }
     let paths = Vec.with_capacity<Vec<f64>>(0u64)
     let closeds = Vec.with_capacity<bool>(0u64)
+    let keep_orient = Vec.with_capacity<bool>(0u64)
     let e0 = 0u64
     while e0 < edges.len() {
         if used_e[e0] == 0u8 {
@@ -2420,9 +4038,55 @@ pub fn trimmed_kerb_sidewalk(
                     paths.push(mut_path)
                 }
                 closeds.push(mut_closed)
+                keep_orient.push(false)
             }
         }
         e0 += 1u64
+    }
+
+    // Closed-loop ways (self-loop half-way, no junction at the loop node):
+    // emit the loop road's two kerb boundary loops (left edge reversed so the
+    // road lies on the left, right edge as built) as closed kerb paths. Their
+    // orientation is preserved (`keep_orient`) so the kerb offset goes away
+    // from the road on both the outer and the inner loop.
+    let hl = 0u64
+    while hl < nh {
+        let hwlp = network.half_ways[hl]
+        if hwlp.from == hwlp.to {
+            let cls = hwlp.class
+            let wfull = hwlp.width_m
+            if !road_is_path_class(cls) && wfull > 0.5 {
+                let hwv = wfull * 0.5
+                let pts = hwlp.points_xz.view_of()
+                let dense = rn_densify(pts, step, true)
+                let dn = dense.len() / 2u64
+                let mut_cn = dn
+                if dn >= 2u64 {
+                    let dx = dense[(dn - 1u64) * 2u64] - dense[0u64]
+                    let dz = dense[(dn - 1u64) * 2u64 + 1u64] - dense[1u64]
+                    if dx * dx + dz * dz <= 1.0e-9 { mut_cn = dn - 1u64 }
+                }
+                if mut_cn >= 3u64 {
+                    let ringp = Vec.with_capacity<f64>(mut_cn * 2u64)
+                    let q = 0u64
+                    while q < mut_cn {
+                        ringp.push(dense[q * 2u64])
+                        ringp.push(dense[q * 2u64 + 1u64])
+                        q += 1u64
+                    }
+                    let lp = rn_offset_loop(ringp.view_of(), -hwv, true)
+                    let rp = rn_offset_loop(ringp.view_of(), hwv, true)
+                    let lr = rn_reverse_pairs(lp.view_of())
+                    paths.push(lr)
+                    closeds.push(true)
+                    keep_orient.push(true)
+                    paths.push(rp)
+                    closeds.push(true)
+                    keep_orient.push(true)
+                }
+            }
+        }
+        hl += 1u64
     }
 
     // build kerb + sidewalk meshes
@@ -2441,10 +4105,14 @@ pub fn trimmed_kerb_sidewalk(
     let mut_drop = 0u64
     let mut_kerb_len = 0.0
     let mut_sw_len = 0.0
+    let mut_chamfers = 0u64
     let pi = 0u64
     while pi < paths.len() {
-        let pts = paths[pi].view_of()
+        let raw_pts = paths[pi].view_of()
         let closed = closeds[pi]
+        let (chamf_v, ch_n) = rn_chamfer_path(raw_pts, closed)
+        mut_chamfers += ch_n
+        let pts = chamf_v.view_of()
         let n = pts.len() / 2u64
         if n >= 2u64 {
             let arcs = Vec.with_capacity<f64>(n)
@@ -2665,6 +4333,7 @@ pub fn trimmed_kerb_sidewalk(
         closed_loops: mut_loops,
         corner_arcs: mut_ca,
         dropped_kerbs: mut_drop,
+        kerb_chamfers: mut_chamfers,
     }
 }
 
@@ -2897,12 +4566,13 @@ pub fn road_markings_trimmed(
             let tnode = network.nodes[network.half_ways[hs].to].id
             let (ok_a, trim_a, ja, aa) = rn_end_trim(junctions, fnode, hs, true)
             let (ok_b, trim_b, jb, ab) = rn_end_trim(junctions, tnode, hs, false)
+            let internal = rn_nodes_internal(junctions, network, hs)
             let pts = network.half_ways[hs].points_xz.view_of()
             let dense = rn_densify(pts, step, true)
             let total = rn_poly_len(dense.view_of())
             let s0 = trim_a + clip
             let s1 = total - trim_b - clip
-            if total > 1.0e-6 && s1 - s0 > 1.0e-6 {
+            if !internal && total > 1.0e-6 && s1 - s0 > 1.0e-6 {
                 // centre dashes
                 if road_class_has_center_line(cls, wfull) && opts.dash_m > 0.1 && opts.gap_m >= 0.0 {
                     let dash = opts.dash_m

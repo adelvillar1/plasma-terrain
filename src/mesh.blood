@@ -65,6 +65,13 @@ pub struct RingSpec {
 /// tris / 54,149 verts; baked textures 12.0 MiB per map (3.0 MiB far),
 /// 36 MiB albedo + normal + ORM upload (48 MiB with mips), 48 MiB raw with
 /// the separate roughness map; detail overlay adds 1.0 MiB.
+///
+/// **v0.6.0 distant-ring option:** `ring_specs_far_hires()` returns the same
+/// five rings with ring 4 baked at **2048×512** (3.1 m radial rows, 2.8 m arc
+/// at 900 m / 7.7 m at 2500 m; +9.0 MiB base → 53 MiB terrain upload before
+/// detail, +12 MiB with mips). Golden five-ring bake cost rises 1,321 ms →
+/// **4,842 ms** (build-time only; see docs/known-issues.md KI-3/KI-36). The
+/// default ladder stays 1024×256 so existing consumers/tests are unchanged.
 pub fn ring_specs_default() -> Vec<RingSpec> {
     let v = Vec.with_capacity<RingSpec>(5u64)
     v.push(RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 1024u64 })
@@ -72,6 +79,37 @@ pub fn ring_specs_default() -> Vec<RingSpec> {
     v.push(RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 512u64 })
     v.push(RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 320u64, rows: 32u64, skirt_m: 22.0, tex_w: 1024u64, tex_h: 256u64 })
     v.push(RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 512u64, rows: 48u64, skirt_m: 36.0, tex_w: 1024u64, tex_h: 256u64 })
+    v
+}
+
+/// Texture width of the v0.6.0 far-ring hi-res preset (ring 4).
+pub const FAR_RING_HIRES_TEX_W: u64 = 2048u64
+/// Texture height of the v0.6.0 far-ring hi-res preset (ring 4).
+pub const FAR_RING_HIRES_TEX_H: u64 = 512u64
+
+/// v0.6.0 far-ring hi-res preset: `ring_specs_default()` with ring 4's
+/// material texture raised to `FAR_RING_HIRES_TEX_W` × `FAR_RING_HIRES_TEX_H`
+/// (2048×512, +9.0 MiB base). Ring meshes are identical (512 segments × 48
+/// rows); only the baked far-ring maps change. Build-time bake cost
+/// ~4.8 s for the Golden five-ring set (vs ~1.3 s at 1024×256). Consumers
+/// enable it in the app phase; the library default stays 1024×256.
+pub fn ring_specs_far_hires() -> Vec<RingSpec> {
+    let v = Vec.with_capacity<RingSpec>(5u64)
+    let d = ring_specs_default()
+    let i = 0u64
+    while i < d.len() {
+        let s = d[i]
+        if s.ring_id == 4u64 {
+            v.push(RingSpec {
+                ring_id: s.ring_id, r0: s.r0, r1: s.r1, radial_exp: s.radial_exp,
+                segments: s.segments, rows: s.rows, skirt_m: s.skirt_m,
+                tex_w: FAR_RING_HIRES_TEX_W, tex_h: FAR_RING_HIRES_TEX_H,
+            })
+        } else {
+            v.push(s)
+        }
+        i += 1u64
+    }
     v
 }
 

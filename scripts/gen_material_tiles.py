@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Generate terrain v0.4.0 material tiles and detail tiles from CC0 scanned sources.
+"""Generate terrain material tiles and detail tiles from CC0 sources.
 
 Dev-only script (Pillow + numpy); tests never touch the network and never run
 this script — they read the committed PNGs under ``tests/fixtures/materials/``.
 
 Pipeline (per material kind in ``scripts/material_sources.json``):
 
-  1. Download the 1K-JPG maps from Poly Haven (CC0 1.0), verify the pinned
-     sha256 and cache them (``--cache``, default ``~/.hermes/cache/materials-src``).
+  1. Download the CC0 sources and verify every pinned sha256, caching them
+     under ``--cache`` (default ``~/.hermes/cache/materials-src``):
+       - Poly Haven 1K JPG maps (CC0 1.0) for dry / soil / scree / rock /
+         gravel / snow;
+       - ambientCG Grass004 1K-JPG zip (CC0 1.0) for the lawn grass tile
+         (members extracted from the verified archive).
   2. Rasterise to 512 x 512 tileable PNGs (2x2 tiled source -> Lanczos ->
      centre crop so the filter wraps across the seam):
        - ``mat_<kind>_albedo.png``  RGBA, sRGB diffuse, A = 255
@@ -20,11 +24,17 @@ Pipeline (per material kind in ``scripts/material_sources.json``):
          renormalised; green inverted (g' = 255 - g) because Poly Haven authors
          OpenGL (+Y up) maps while the library tile convention is T=+u, B=+v
          (rows), matching the procedural tiles' (-dh/du, -dh/dv, 1) normals.
+       - grass (ambientCG Grass004, v0.6.0 lawn art): after tone calibration,
+         green balance mean R = 0.86*G and B = 0.62*G (luma re-normalised to
+         0.40), normal XY x2.2, periodic clover (420) + weed (160) specks in
+         albedo / height / normal, and source roughness remapped to >= 0.75
+         (0.75 + 0.25*r) so the lawn stays matte.
   4. Derive ORM:
-       - roughness G  = source ``rough`` map resized to 512 (linear 0..1)
+       - roughness G  = source ``rough`` map resized to 512 (linear 0..1;
+                        grass remapped >= 0.75 as above)
        - AO R         = cavity from the height field: periodic box-blur
-                        (r = 6 px at 512) minus height, normalised by 0.35,
-                        AO = 1 - 0.55 * clamp(cav, 0, 1), clamped to 0.45..1.0
+                        (r = 8 px at 512) minus height, normalised by 0.22,
+                        AO = 1 - 0.70 * clamp(cav, 0, 1), clamped to 0.35..1.0
                         (the source AO map is not used; derivation is uniform)
        - metal B = 0 (dielectric ground), A = 255
   5. Height (normal alpha) = source ``disp`` map resized to 512 and stretched
@@ -49,6 +59,7 @@ import hashlib
 import json
 import os
 import urllib.request
+import zipfile
 
 import numpy as np
 from PIL import Image
@@ -63,7 +74,7 @@ ROCK_REPEATS = 4
 
 # kind -> (target luma, target mean saturation, normal XY scale)
 CALIB = {
-    "grass":  (0.430, 0.300, 2.10),
+    "grass":  (0.400, 0.420, 2.20),
     "dry":    (0.560, 0.330, 2.00),
     "soil":   (0.385, 0.280, 1.70),
     "scree":  (0.430, 0.210, 1.50),
@@ -71,6 +82,17 @@ CALIB = {
     "gravel": (0.415, 0.170, 1.20),
     "snow":   (0.880, 0.040, 1.60),
 }
+
+# Lawn art constants (v0.6.0, Wave 12 spike 0T — ambientCG Grass004).
+GRASS_TARGET_LUMA = 0.400
+GRASS_TARGET_SAT = 0.420
+GRASS_NORMAL_SCALE = 2.20
+GRASS_R_RATIO = 0.86   # mean R = 0.86 * mean G
+GRASS_B_RATIO = 0.62   # mean B = 0.62 * mean G
+GRASS_SPECKS_SEED = 1206
+GRASS_CLOVER_SPECKS = 420
+GRASS_WEED_SPECKS = 160
+GRASS_ROUGH_FLOOR = 0.75
 
 
 def sha256(path):
@@ -88,12 +110,43 @@ def fetch(url, dest, expected_sha):
         os.remove(dest)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "terrain-material-gen/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+    with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
         f.write(r.read())
     got = sha256(dest)
     if got != expected_sha:
         os.remove(dest)
         raise RuntimeError(f"sha256 mismatch for {url}: got {got}, want {expected_sha}")
+
+
+def prepare_source(entry, cache_root):
+    """Fetch + verify a source into ``cache_root/<asset>/``; returns the dir."""
+    asset = entry["asset"]
+    src_dir = os.path.join(cache_root, asset)
+    os.makedirs(src_dir, exist_ok=True)
+    if entry.get("source") == "ambientcg":
+        z = entry["zip"]
+        zip_name = z["url"].split("/")[-1].split("=")[-1]
+        zip_path = os.path.join(src_dir, zip_name)
+        fetch(z["url"], zip_path, z["sha256"])
+        with zipfile.ZipFile(zip_path) as zf:
+            for short, f in entry["files"].items():
+                dest = os.path.join(src_dir, f["member"])
+                if not os.path.exists(dest) or sha256(dest) != f["sha256"]:
+                    with zf.open(f["member"]) as r, open(dest, "wb") as w:
+                        w.write(r.read())
+                got = sha256(dest)
+                if got != f["sha256"]:
+                    raise RuntimeError(f"sha256 mismatch for {f['member']}: got {got}, want {f['sha256']}")
+    else:
+        for short, f in entry["files"].items():
+            dest = os.path.join(src_dir, f["url"].split("/")[-1])
+            fetch(f["url"], dest, f["sha256"])
+    return src_dir
+
+
+def source_file(entry, short):
+    f = entry["files"][short]
+    return f["member"] if "member" in f else f["url"].split("/")[-1]
 
 
 def _load_wrapped(img, n):
@@ -178,14 +231,72 @@ def calibrate_albedo(rgb, target_luma, target_sat):
     return rgb.astype(np.float32)
 
 
+def green_balance(rgb):
+    """Scale R and B so the spatial-mean channel ratios hit the lawn target."""
+    m = rgb.mean((0, 1))
+    g = max(float(m[1]), 1e-4)
+    r = rgb[..., 0] * (GRASS_R_RATIO * g / max(float(m[0]), 1e-4))
+    b = rgb[..., 2] * (GRASS_B_RATIO * g / max(float(m[2]), 1e-4))
+    out = np.stack([r, rgb[..., 1], b], axis=-1)
+    out = np.clip(out, 0.0, 1.0)
+    lum, _ = luma_sat(out)
+    gain = GRASS_TARGET_LUMA / max(float(lum.mean()), 1e-4)
+    out = np.clip(out * gain, 0.0, 1.0)
+    return out.astype(np.float32)
+
+
+def add_specks(alb, h, nx, ny, seed):
+    """Periodic clover (dark cool green) + weed (straw) specks on the 512 tile.
+
+    Returns updated ``(alb, h, nx, ny, clover_count, weed_count)``. Specks are
+    wrapped discs: clover adds a small height bump, weeds are nearly flat.
+    """
+    n = alb.shape[0]
+    rng = np.random.RandomState(seed)
+    mask_clover = np.zeros((n, n), dtype=np.float32)
+    mask_weed = np.zeros((n, n), dtype=np.float32)
+    yy, xx = np.mgrid[0:n, 0:n]
+    for family, count, rmin, rmax, acc in [
+            ("clover", GRASS_CLOVER_SPECKS, 1.2, 2.6, mask_clover),
+            ("weed", GRASS_WEED_SPECKS, 1.2, 3.0, mask_weed)]:
+        for _ in range(count):
+            cx = rng.uniform(0, n)
+            cy = rng.uniform(0, n)
+            r = rng.uniform(rmin, rmax)
+            dx = np.minimum(np.abs(xx - cx), n - np.abs(xx - cx))
+            dy = np.minimum(np.abs(yy - cy), n - np.abs(yy - cy))
+            d = np.sqrt(dx * dx + dy * dy)
+            m = np.clip((r - d) / max(0.6 * r, 0.5), 0.0, 1.0)
+            acc[:] = np.maximum(acc, m)
+    clover_tint = np.array([0.70, 0.94, 0.70], dtype=np.float32)
+    weed_tint = np.array([1.28, 1.20, 0.62], dtype=np.float32)
+    alb = alb * (1 - 0.85 * mask_clover[..., None]) + \
+        (alb * clover_tint[None, None, :]) * (0.85 * mask_clover[..., None])
+    alb = alb * (1 - 0.60 * mask_weed[..., None]) + \
+        (alb * weed_tint[None, None, :]) * (0.60 * mask_weed[..., None])
+    alb = np.clip(alb, 0.0, 1.0)
+    bump = 0.06 * mask_clover + 0.025 * mask_weed
+    h = np.clip(h + bump, 0.0, 1.0)
+    dhx = np.roll(bump, -1, axis=1) - np.roll(bump, 1, axis=1)
+    dhy = np.roll(bump, -1, axis=0) - np.roll(bump, 1, axis=0)
+    nx = nx - dhx * 4.0
+    ny = ny - dhy * 4.0
+    ln = np.sqrt(nx * nx + ny * ny + 1.0)
+    nx = nx / ln
+    ny = ny / ln
+    return alb, h, nx, ny, int(GRASS_CLOVER_SPECKS), int(GRASS_WEED_SPECKS)
+
+
 def derive_maps(src_dir, entry, kind):
     files = entry["files"]
-    diff = load_rgb(os.path.join(src_dir, files["diff"]["url"].split("/")[-1]))
-    nor = load_rgb(os.path.join(src_dir, files["nor_gl"]["url"].split("/")[-1]))
-    rough = load_gray(os.path.join(src_dir, files["rough"]["url"].split("/")[-1]))
-    disp = load_gray(os.path.join(src_dir, files["disp"]["url"].split("/")[-1]))
+    diff = load_rgb(os.path.join(src_dir, source_file(entry, "diff")))
+    nor = load_rgb(os.path.join(src_dir, source_file(entry, "nor_gl")))
+    rough = load_gray(os.path.join(src_dir, source_file(entry, "rough")))
+    disp = load_gray(os.path.join(src_dir, source_file(entry, "disp")))
     target_luma, target_sat, nscale = CALIB[kind]
     alb = calibrate_albedo(diff, target_luma, target_sat)
+    if kind == "grass":
+        alb = green_balance(alb)
     h = normalise_height(disp)
 
     # normal: decode, scale XY, renormalise, GL +Y -> library v-down (negate y)
@@ -207,6 +318,13 @@ def derive_maps(src_dir, entry, kind):
         nz = np.where(bad, 1.0, nz)
     repaired = int(bad.sum())
 
+    rough_g = rough
+    speck_stats = None
+    if kind == "grass":
+        alb, h, nx, ny, nc, nw = add_specks(alb, h, nx, ny, GRASS_SPECKS_SEED)
+        rough_g = np.clip(GRASS_ROUGH_FLOOR + (1.0 - GRASS_ROUGH_FLOOR) * rough, 0.0, 1.0)
+        speck_stats = (nc, nw)
+
     albedo = np.zeros((TILE_N, TILE_N, 4), dtype=np.uint8)
     albedo[..., :3] = np.clip(alb * 255.0 + 0.5, 0, 255).astype(np.uint8)
     albedo[..., 3] = 255
@@ -218,10 +336,11 @@ def derive_maps(src_dir, entry, kind):
     ao = cavity_ao(h)
     orm = np.zeros((TILE_N, TILE_N, 4), dtype=np.uint8)
     orm[..., 0] = np.clip(ao * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    orm[..., 1] = np.clip(rough * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    orm[..., 1] = np.clip(rough_g * 255.0 + 0.5, 0, 255).astype(np.uint8)
     orm[..., 2] = 0
     orm[..., 3] = 255
-    return {"albedo": albedo, "normal": normal, "orm": orm, "h": h, "rough": rough, "ao": ao, "repaired": repaired}
+    return {"albedo": albedo, "normal": normal, "orm": orm, "h": h, "rough": rough_g,
+            "ao": ao, "repaired": repaired, "specks": speck_stats}
 
 
 def periodic_value_noise(seed, n, cells, octaves):
@@ -297,8 +416,11 @@ def build_detail_tiles(derived):
     return out
 
 
-def save_png(arr, path):
-    Image.fromarray(arr).save(path, format="PNG", optimize=True)
+def save_png(arr, path, optimize=True):
+    if optimize:
+        Image.fromarray(arr).save(path, format="PNG", optimize=True)
+    else:
+        Image.fromarray(arr).save(path)
     return os.path.getsize(path)
 
 
@@ -340,7 +462,6 @@ def write_sheet(derived, detail_tiles, path):
         hgt = Image.fromarray(arr[..., 3]).convert("RGB")
         dsheet.paste(n, (0, j * 512))
         dsheet.paste(hgt, (512, j * 512))
-        # second crop from the 2nd quadrant
         arr2 = detail_tiles[name][512:1024, 512:1024]
         dsheet.paste(Image.fromarray(arr2[..., :3]), (1024, j * 512))
         dsheet.paste(Image.fromarray(arr2[..., 3]).convert("RGB"), (1536, j * 512))
@@ -359,30 +480,45 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     derived = {}
     lines = []
-    lines.append("# Material tile sources — terrain v0.4.0 — CC0\n")
+    lines.append("# Material tile sources — terrain v0.6.0 — CC0\n")
     lines.append("All seven 512² material tiles and both 1024² detail tiles under this directory are")
-    lines.append("derived from Poly Haven scanned PBR textures, **CC0 1.0 Universal** (public domain).")
+    lines.append("derived from CC0 sources: six Poly Haven scanned PBR sets and ambientCG `Grass004`")
+    lines.append("(procedural PBR lawn tile) — **CC0 1.0 Universal** (public domain).")
     lines.append("No attribution is required; credit is given here for provenance.\n")
     lines.append("Generated by `scripts/gen_material_tiles.py` from `scripts/material_sources.json`")
     lines.append("(URL + pinned sha256 per map). Downloads are cached; tests never use the network.\n")
     for kind in ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]:
         entry = kinds[kind]
-        src_dir = os.path.join(args.cache, entry["asset"])
-        for short, f in entry["files"].items():
-            dest = os.path.join(src_dir, f["url"].split("/")[-1])
-            fetch(f["url"], dest, f["sha256"])
+        src_dir = prepare_source(entry, args.cache)
         d = derive_maps(src_dir, entry, kind)
         derived[kind] = d
-        b_a = save_png(d["albedo"], os.path.join(args.out, f"mat_{kind}_albedo.png"))
-        b_n = save_png(d["normal"], os.path.join(args.out, f"mat_{kind}_normal.png"))
-        b_o = save_png(d["orm"], os.path.join(args.out, f"mat_{kind}_orm.png"))
+        # Grass tiles are written with Pillow's default encoder so the
+        # committed bytes match the pinned Wave 12 spike 0T tile sha256
+        # (`1d3a39075e16f26a…` albedo, `51a09d4c8660c1c7…` normal); pixels are
+        # identical to an optimize=True save.
+        opt = kind != "grass"
+        b_a = save_png(d["albedo"], os.path.join(args.out, f"mat_{kind}_albedo.png"), opt)
+        b_n = save_png(d["normal"], os.path.join(args.out, f"mat_{kind}_normal.png"), opt)
+        b_o = save_png(d["orm"], os.path.join(args.out, f"mat_{kind}_orm.png"), opt)
         st = stats(d["albedo"])
-        lines.append(f"\n## {kind} — `{entry['asset']}` (Poly Haven, CC0)\n")
-        lines.append(f"- Source page: {entry['page']}  Licence: CC0 1.0")
-        for short, f in entry["files"].items():
-            lines.append(f"- `{short}`: {f['url']}  sha256 `{f['sha256']}` ({f['bytes']} B)")
+        if entry.get("source") == "ambientcg":
+            lines.append(f"\n## {kind} — `{entry['asset']}` (ambientCG, CC0)\n")
+            lines.append(f"- Source page: {entry['page']}  Licence: CC0 1.0 (ambientCG licence https://docs.ambientcg.com/license/)")
+            lines.append(f"- Archive: {entry['zip']['url']}  sha256 `{entry['zip']['sha256']}` ({entry['zip']['bytes']} B)")
+            for short, f in entry["files"].items():
+                lines.append(f"- `{short}` (`{f['member']}`): sha256 `{f['sha256']}` ({f['bytes']} B)")
+        else:
+            lines.append(f"\n## {kind} — `{entry['asset']}` (Poly Haven, CC0)\n")
+            lines.append(f"- Source page: {entry['page']}  Licence: CC0 1.0")
+            for short, f in entry["files"].items():
+                lines.append(f"- `{short}`: {f['url']}  sha256 `{f['sha256']}` ({f['bytes']} B)")
         cal = CALIB[kind]
         lines.append(f"- Calibration: target luma {cal[0]:.3f}, target saturation {cal[1]:.3f}, normal XY scale {cal[2]:.2f}")
+        if kind == "grass":
+            lines.append(f"- Lawn calibration: green balance mean R = {GRASS_R_RATIO:.2f}·G, B = {GRASS_B_RATIO:.2f}·G"
+                         f" (luma re-normalised {GRASS_TARGET_LUMA:.2f}), {GRASS_CLOVER_SPECKS} clover + {GRASS_WEED_SPECKS} weed"
+                         f" periodic specks (seed {GRASS_SPECKS_SEED}), roughness remapped >= {GRASS_ROUGH_FLOOR:.2f}"
+                         f" ({GRASS_ROUGH_FLOOR:.2f} + {1.0 - GRASS_ROUGH_FLOOR:.2f}·rough).")
         lines.append(f"- Normal sanitisation: {d['repaired']} degenerate source-normal pixels replaced by neutral (0,0,1).")
         lines.append(f"- Outputs: `mat_{kind}_albedo.png` ({b_a} B), `mat_{kind}_normal.png` ({b_n} B), "
                      f"`mat_{kind}_orm.png` ({b_o} B); luma mean {st['luma_mean']:.3f}, std {st['luma_std']:.3f}, "
@@ -403,13 +539,16 @@ def main():
     lines.append("- Albedo: source diffuse (1024², 2×2 tiled wrap-resize to 512² Lanczos), RGBA (A=255).")
     lines.append("- Tone calibration: chroma scaled about luma to the target mean saturation (clamped 0.15..3.0),")
     lines.append("  then exposure gain to the target mean sRGB luma (targets in the per-kind table above).")
+    lines.append("- Grass (ambientCG Grass004): after tone calibration, mean R/B are scaled to 0.86·G / 0.62·G with luma")
+    lines.append("  re-normalised to 0.40; 420 clover (dark cool green, +0.06 height bump) and 160 weed (straw, +0.025 bump)")
+    lines.append("  periodic disc specks (seed 1206) are stamped into albedo / height / normal; ORM G = 0.75 + 0.25·rough.")
     lines.append("- Height (normal alpha): source displacement -> 512² wrap-resize, p1..p99 stretched to 0..1, A = round(255·h).")
     lines.append("- Normal RGB: source nor_gl -> 512² wrap-resize; XY scaled by the per-kind factor and renormalised;")
-    lines.append("  green inverted (g' = 255 − g) because Poly Haven authors OpenGL (+Y up) maps and the library")
+    lines.append("  green inverted (g' = 255 − g) because the source maps are OpenGL (+Y up) and the library")
     lines.append("  tile convention is T=+u, B=+v (rows).")
-    lines.append("- Roughness G: source rough -> 512² wrap-resize, linear 0..1.")
+    lines.append("- Roughness G: source rough -> 512² wrap-resize, linear 0..1 (grass remapped >= 0.75).")
     lines.append("- AO R: cavity from the height field — periodic box blur r=8 px (at 512) minus height, /0.22,")
-    lines.append("  AO = clamp(1 − 0.70·clamp(cav,0,1), 0.35, 1.0). The Poly Haven AO map is not used.")
+    lines.append("  AO = clamp(1 − 0.70·clamp(cav,0,1), 0.35, 1.0). The source AO map is not used.")
     lines.append("- Metal B = 0, alpha 255.")
     lines.append("- `detail_ground.png`: 8×8 repeats (4 m/repeat) of grass + soil 512 tiles resampled to 128 px cells,")
     lines.append("  blended by a periodic 4-cell 3-octave value-noise mask (seed 1401), normals averaged + renormalised.")

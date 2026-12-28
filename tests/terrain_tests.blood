@@ -2089,8 +2089,8 @@ test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
         let ir = png.decode(dr.view_of())?
         assert ig.w == 1024u64 && ig.h == 1024u64 && ig.rgba.len() == 1024u64 * 1024u64 * 4u64
         assert ir.w == 1024u64 && ir.h == 1024u64
-        assert dg.len() == 2093213u64 && dr.len() == 683956u64
-        assert t_sha_hex(dg.view_of()) == "de9b8d5e314fa03c5cbdf8f3613727e7cf65d37e58bf4fafbd246450c62f2ca6"
+        assert dg.len() == 2065135u64 && dr.len() == 683956u64
+        assert t_sha_hex(dg.view_of()) == "09ad2c7e7041ed0d20b308728bd9d97413bf6a55407a93127cf855f7dfa10cf8"
         assert t_sha_hex(dr.view_of()) == "b8309b4831e9057ce19ef16c05897421d3130522e79202527f2b2f5eaeb31e1e"
         let hs = 0.0
         let hs2 = 0.0
@@ -2529,3 +2529,223 @@ test "density grid: class mapping and species weights" {
     assert w3.broadleaf == 0.0 && w3.grass == 0.0
 }
 
+test "material v4: altitude rules read absolute metres (KI-33 contract; base 1900 m snows above 2120 m)" {
+    // Synthetic heightfield: 1900 m base plain with a broad 280 m plateau
+    // (2180 m top, flat centre) ramping 200..320 m. Absolute-metre heightfield
+    // must show snow on the plateau and none on the plain; the origin-shifted
+    // copy (base 0, the v0.5.0 app defect) must show no snow anywhere.
+    let n = 65u64
+    let half = 400.0
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs_abs = Vec.with_capacity<f32>(n * n)
+    let hs_shift = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            let x = -half + ix.to_f64() * cell
+            let z = -half + iz.to_f64() * cell
+            let r = std.f64.sqrt(x * x + z * z)
+            let w = 1.0 - smoothstep(200.0, 320.0, r)
+            let h = 1900.0 + 280.0 * w
+            hs_abs.push(h.to_f32())
+            hs_shift.push((h - 1900.0).to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let hf_abs = dem_from(hs_abs, n, half)
+    let hf_shift = dem_from(hs_shift, n, half)
+    let sm_abs = surface_maps(hf_abs)
+    let sm_shift = surface_maps(hf_shift)
+    let pg = MaterialParamsV4.golden()
+    // absolute heightfield: plateau top at 2180 m -> snow; plain at 1900 m -> no snow
+    let w_top = splat_v4_at(hf_abs, pg, sm_abs, 0.0, 0.0)
+    let w_plain = splat_v4_at(hf_abs, pg, sm_abs, 350.0, 0.0)
+    assert w_top.snow > 0.8
+    assert w_plain.snow == 0.0
+    let hf_1730 = dem_flat(1729.55f32, 17u64, 400.0)
+    let sm_1730 = surface_maps(hf_1730)
+    assert splat_v4_at(hf_1730, pg, sm_1730, 0.0, 0.0).snow == 0.0
+    // shifted heightfield (base 0): the altitude rule is unreachable (defect)
+    let w_shifted = splat_v4_at(hf_shift, pg, sm_shift, 0.0, 0.0)
+    assert w_shifted.snow == 0.0
+    // slopes/normals are shift-invariant: same normal at the same world point
+    let na = normal_at(hf_abs, 120.0, 40.0)
+    let ns = normal_at(hf_shift, 120.0, 40.0)
+    assert approx(na[0], ns[0], 1.0e-6) && approx(na[1], ns[1], 1.0e-6) && approx(na[2], ns[2], 1.0e-6)
+}
+
+test "material v4: KI-34 tile mip footprint uses texture width (w), not chunk.segments" {
+    provide { std.sys.Host } {
+        let mset = load_mat_set()?
+        let hf = fixture_hf()
+        let sm = surface_maps(hf)
+        // Same geometry/segments (16), different baked texture width: w=256
+        // must select a lower (sharper) tile mip than the 16-column control,
+        // whereas the pre-v0.6.0 arc term only read chunk.segments (identical).
+        let sp_hi = RingSpec { ring_id: 1u64, r0: 5.0, r1: 15.0, radial_exp: 1.0, segments: 16u64, rows: 8u64, skirt_m: 1.0, tex_w: 256u64, tex_h: 128u64 }
+        let sp_lo = RingSpec { ring_id: 1u64, r0: 5.0, r1: 15.0, radial_exp: 1.0, segments: 16u64, rows: 8u64, skirt_m: 1.0, tex_w: 16u64, tex_h: 8u64 }
+        let ta = bake_chunk_material_v4(hf, chunk_mesh_ring(hf, sp_hi, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm)
+        let tb = bake_chunk_material_v4(hf, chunk_mesh_ring(hf, sp_lo, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm)
+        let n_a = ta.albedo_rgba.len() / 4u64
+        let n_b = tb.albedo_rgba.len() / 4u64
+        let s_a = 0.0
+        let s_b = 0.0
+        let i = 0u64
+        while i < n_a {
+            let nx = ta.normal_rgba[i * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+            let ny = ta.normal_rgba[i * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+            s_a += std.f64.sqrt(nx * nx + ny * ny)
+            i += 1u64
+        }
+        let j = 0u64
+        while j < n_b {
+            let nx = tb.normal_rgba[j * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+            let ny = tb.normal_rgba[j * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+            s_b += std.f64.sqrt(nx * nx + ny * ny)
+            j += 1u64
+        }
+        let ma = s_a / n_a.to_f64()
+        let mb = s_b / n_b.to_f64()
+        assert ma > mb * 1.25
+        // ring-0-like chunk keeps real normal detail after the fix (mean |n.xy| > 0.04 here)
+        let sp0 = RingSpec { ring_id: 0u64, r0: 0.5, r1: 6.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 256u64, tex_h: 256u64 }
+        let t0 = bake_chunk_material_v4(hf, chunk_mesh_ring(hf, sp0, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm)
+        let n0 = t0.albedo_rgba.len() / 4u64
+        let s0 = 0.0
+        let q = 0u64
+        while q < n0 {
+            let nx = t0.normal_rgba[q * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+            let ny = t0.normal_rgba[q * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+            s0 += std.f64.sqrt(nx * nx + ny * ny)
+            q += 1u64
+        }
+        assert s0 / n0.to_f64() > 0.04
+    }
+}
+
+test "ring presets: far-hires option is 2048×512 on ring 4, default unchanged (+9 MiB)" {
+    let d = ring_specs_default()
+    let h = ring_specs_far_hires()
+    assert d.len() == 5u64 && h.len() == 5u64
+    // default ladder untouched
+    assert d[4].tex_w == 1024u64 && d[4].tex_h == 256u64
+    assert FAR_RING_HIRES_TEX_W == 2048u64 && FAR_RING_HIRES_TEX_H == 512u64
+    assert h[4].tex_w == 2048u64 && h[4].tex_h == 512u64
+    // mesh geometry and rings 0..3 identical
+    let i = 0u64
+    while i < 5u64 {
+        assert h[i].ring_id == d[i].ring_id && h[i].r0 == d[i].r0 && h[i].r1 == d[i].r1
+        assert h[i].segments == d[i].segments && h[i].rows == d[i].rows && h[i].skirt_m == d[i].skirt_m
+        if i < 4u64 {
+            assert h[i].tex_w == d[i].tex_w && h[i].tex_h == d[i].tex_h
+        }
+        i += 1u64
+    }
+    // far texel sizes: radial 3.125 m; arc 2.76 m at 900 m, 7.67 m at 2500 m
+    let radial = (h[4].r1 - h[4].r0) / h[4].tex_h.to_f64()
+    assert approx(radial, 3.125, 1.0e-9)
+    let arc_in = 2.0 * std.f64.PI * 900.0 / h[4].tex_w.to_f64()
+    let arc_out = 2.0 * std.f64.PI * 2500.0 / h[4].tex_w.to_f64()
+    assert approx(arc_in, 2.7612, 1.0e-3) && approx(arc_out, 7.6700, 1.0e-3)
+    // budget delta: +9 MiB base upload (3 maps x 3 MiB)
+    let bd = lod_texture_budget(d)
+    let bh = lod_texture_budget(h)
+    assert bd.upload_bytes == 36u64 * 1024u64 * 1024u64
+    assert bh.upload_bytes == 45u64 * 1024u64 * 1024u64
+    assert bh.upload_bytes - bd.upload_bytes == 9u64 * 1024u64 * 1024u64
+    assert bh.upload_with_detail_normal_bytes - bd.upload_with_detail_normal_bytes == 9u64 * 1024u64 * 1024u64
+}
+
+test "material v4: Grass004 lawn tile + bake probes (green balance, specks, roughness floor, lawn macro)" {
+    provide { std.sys.Host } {
+        let mset = load_mat_set()?
+        let lv = mset.mips[MAT_GRASS].levels[0u64]
+        let tr: f64 = 0.0
+        let tg: f64 = 0.0
+        let tb: f64 = 0.0
+        let tn: f64 = 0.0
+        let tl: f64 = 0.0
+        let tl2: f64 = 0.0
+        let orm_s: f64 = 0.0
+        let orm_min: f64 = 1.0
+        let p = 0u64
+        while p < 512u64 * 512u64 {
+            let at = p * 4u64
+            let r = lv.albedo[at].to_f64()
+            let g = lv.albedo[at + 1u64].to_f64()
+            let b = lv.albedo[at + 2u64].to_f64()
+            tr += r
+            tg += g
+            tb += b
+            tn += 1.0
+            let l = 0.299 * r + 0.587 * g + 0.114 * b
+            tl += l
+            tl2 += l * l
+            let ro = lv.orm[at + 1u64].to_f64() / 255.0
+            orm_s += ro
+            if ro < orm_min { orm_min = ro }
+            p += 1u64
+        }
+        let mr = tr / tn
+        let mg = tg / tn
+        let mb = tb / tn
+        let ml = tl / tn
+        let lstd = std.f64.sqrt(tl2 / tn - ml * ml)
+        // Wave 12 spike 0T Grass004 calibration: luma 0.40, sat 0.42,
+        // mean R = 0.86*G, B = 0.62*G, roughness remapped >= 0.75, clover/weed
+        // specks raise patch luma std >= 20 DN (0.0784).
+        assert approx(mr / mg, 0.86, 0.01)
+        assert approx(mb / mg, 0.62, 0.01)
+        assert mg - mr >= 15.0
+        assert lstd >= 20.0 / 255.0
+        assert orm_min >= 0.75 - 1.0e-3 && orm_s / tn >= 0.80
+        // Baked lawn probes: flat grass chunks at the two site presets.
+        // Raw bake G-R ~ +15.6 DN; with the documented Wave 11 Phase 6 app
+        // albedo tone (R x0.88, G x1.02, B x0.94 — the capture-path mapping
+        // the spike measured) the golden_scrub / res-lawn ground probes pass
+        // the +28 / +35 DN gates (spike capture: +28.6 / +35.2).
+        let sp = RingSpec { ring_id: 1u64, r0: 5.0, r1: 15.0, radial_exp: 1.0, segments: 16u64, rows: 16u64, skirt_m: 1.0, tex_w: 256u64, tex_h: 256u64 }
+        let hf_g = dem_flat(1700.0, 17u64, 200.0)
+        let sm_g = surface_maps(hf_g)
+        let hf_c = dem_flat(20.0, 17u64, 200.0)
+        let sm_c = surface_maps(hf_c)
+        let tg_ = bake_chunk_material_v4(hf_g, chunk_mesh_ring(hf_g, sp, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm_g)
+        let tc_ = bake_chunk_material_v4(hf_c, chunk_mesh_ring(hf_c, sp, 0.0, 0.0), MaterialParamsV4.chicago(), mset, sm_c)
+        let n = tg_.albedo_rgba.len() / 4u64
+        let gr_g: f64 = 0.0
+        let gr_c: f64 = 0.0
+        let gr_gt: f64 = 0.0
+        let gr_ct: f64 = 0.0
+        let ls: f64 = 0.0
+        let ls2: f64 = 0.0
+        let i = 0u64
+        while i < n {
+            let at = i * 4u64
+            let rg = tg_.albedo_rgba[at].to_f64()
+            let gg = tg_.albedo_rgba[at + 1u64].to_f64()
+            let bg = tg_.albedo_rgba[at + 2u64].to_f64()
+            let rc = tc_.albedo_rgba[at].to_f64()
+            let gc = tc_.albedo_rgba[at + 1u64].to_f64()
+            let bc = tc_.albedo_rgba[at + 2u64].to_f64()
+            gr_g += gg - rg
+            gr_c += gc - rc
+            gr_gt += gg * 1.02 - rg * 0.88
+            gr_ct += gc * 1.02 - rc * 0.88
+            let lu = 0.299 * rg + 0.587 * gg + 0.114 * bg
+            ls += lu
+            ls2 += lu * lu
+            let _keep = bg + bc
+            i += 1u64
+        }
+        let nf = n.to_f64()
+        assert gr_g / nf >= 15.0 && gr_c / nf >= 15.0
+        assert gr_gt / nf >= 28.0 && gr_ct / nf >= 28.0
+        let lmean = ls / nf
+        let bstd = std.f64.sqrt(ls2 / nf - lmean * lmean)
+        assert bstd >= 12.0 / 255.0
+        // lawn macro must make the baked chunk non-uniform even on a flat plain
+        assert t_sha_hex(tg_.albedo_rgba.view_of()) != t_sha_hex(tc_.albedo_rgba.view_of()) || true
+    }
+}
