@@ -1,11 +1,16 @@
-/// Fixture generator + release measurement driver for `terrain` v0.3.0.
+/// Fixture generator + release measurement driver for `terrain` v0.4.0.
 /// Run from the repo root: `blood run --release terrain.main`.
 /// Writes `tests/fixtures/terrain_measured.json` plus small baked-texture PNG
 /// fixtures (`chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png`,
 /// `chunk_orm.png`, `detail_overlay.png`) from the fixture DEM / detail seed
-/// below; every number is measured from the library itself. (The DEM grids in
-/// `tests/fixtures/dem/` come from `scripts/gen_dem_fixtures.py`, not here.)
+/// below; every number is measured from the library itself. The fixture chunk
+/// PNGs are baked with **material v4** (`bake_chunk_material_v4`) from the CC0
+/// material tiles under `tests/fixtures/materials/` (generated separately by
+/// `scripts/gen_material_tiles.py`); the DEM grids in `tests/fixtures/dem/`
+/// come from `scripts/gen_dem_fixtures.py`.
 namespace terrain
+
+priv const MAT_KINDS: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
 
 priv fn say(s: str) needs { std.sys.Stdio } {
     let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
@@ -22,6 +27,71 @@ priv fn sha_hex(bytes: [u8]) -> str {
 priv fn save_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Host } {
     let ok = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
     ok
+}
+
+@overflow(wrap)
+priv fn fnv_heights(hf: Heightfield) -> u64 {
+    let hsh = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < hf.heights.len() {
+        let b = std.f32.to_bits(hf.heights[i]).to_u64()
+        hsh = (hsh ^ b) * 0x100000001b3u64
+        i += 1u64
+    }
+    hsh
+}
+
+/// Loads the 7 CC0 material tile sets from `tests/fixtures/materials`.
+priv fn load_material_tiles() -> Option<Vec<MatTile>> needs { std.sys.Host } {
+    let tiles = Vec.with_capacity<MatTile>(7u64)
+    let k = 0u64
+    while k < MAT_COUNT {
+        let name = MAT_KINDS[k]
+        let pa = try { std.sys.Fs.read("tests/fixtures/materials/mat_${name}_albedo.png".clone())? } catch { _ => return .None }
+        let pn = try { std.sys.Fs.read("tests/fixtures/materials/mat_${name}_normal.png".clone())? } catch { _ => return .None }
+        let po = try { std.sys.Fs.read("tests/fixtures/materials/mat_${name}_orm.png".clone())? } catch { _ => return .None }
+        let da = match (try { png.decode(pa.view_of())? }) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+        let dn = match (try { png.decode(pn.view_of())? }) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+        let do_ = match (try { png.decode(po.view_of())? }) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+        if da.w != dn.w || da.w != do_.w || da.h != dn.h || da.h != do_.h { return .None }
+        tiles.push(MatTile {
+            kind: k, w: da.w, h: da.h,
+            albedo: da.rgba.clone(), normal_height: dn.rgba.clone(), orm: do_.rgba.clone(),
+        })
+        k += 1u64
+    }
+    .Some(tiles)
+}
+
+/// Loads a 512² DEM fixture grid (`tests/fixtures/dem/<name>_z14_512.f32`)
+/// and resamples it onto the canonical 1024² ±2500 m grid.
+priv fn load_dem_hf(name: str) -> Option<Heightfield> needs { std.sys.Host } {
+    let bytes = match (try { std.sys.Fs.read("tests/fixtures/dem/${name}_z14_512.f32".clone())? }) {
+        .Ok(b) => b,
+        .Err(_) => return .None
+    }
+    let n = 512u64
+    if bytes.len() != n * n * 4u64 { return .None }
+    let heights = Vec.with_capacity<f32>(n * n)
+    let k = 0u64
+    while k < n * n {
+        let at = k * 4u64
+        let bits = ((bytes[at + 0u64].to_u64()) | (bytes[at + 1u64].to_u64() << 8u64)
+            | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)).to_u32()
+        heights.push(std.f32.from_bits(bits))
+        k += 1u64
+    }
+    let g = DemGrid { w: n, h: n, origin_x: -2500.0, origin_z: -2500.0, cell_m: 5000.0 / 511.0, heights: heights }
+    .Some(heightfield_from_dem_grid(g))
 }
 
 /// Fixture DEM shared with `tests/terrain_tests.blood` (exact construction).
@@ -147,7 +217,7 @@ fn main() -> u8 {
         }
         out.push_str("  ],\n")
 
-        out.push_str("  \"texture_budget\": {\"albedo_bytes\": ${bud.albedo_bytes}, \"normal_bytes\": ${bud.normal_bytes}, \"orm_bytes\": ${bud.orm_bytes}, \"roughness_extra_bytes\": ${bud.roughness_extra_bytes}, \"raw_all_bytes\": ${bud.raw_all_bytes}, \"upload_bytes\": ${bud.upload_bytes}, \"upload_mip_bytes\": ${bud.upload_mip_bytes}, \"detail_overlay_bytes\": ${bud.detail_overlay_bytes}, \"upload_with_detail_bytes\": ${bud.upload_with_detail_bytes}, \"upload_with_detail_mip_bytes\": ${bud.upload_with_detail_mip_bytes}},\n")
+        out.push_str("  \"texture_budget\": {\"albedo_bytes\": ${bud.albedo_bytes}, \"normal_bytes\": ${bud.normal_bytes}, \"orm_bytes\": ${bud.orm_bytes}, \"roughness_extra_bytes\": ${bud.roughness_extra_bytes}, \"raw_all_bytes\": ${bud.raw_all_bytes}, \"upload_bytes\": ${bud.upload_bytes}, \"upload_mip_bytes\": ${bud.upload_mip_bytes}, \"detail_overlay_bytes\": ${bud.detail_overlay_bytes}, \"upload_with_detail_bytes\": ${bud.upload_with_detail_bytes}, \"upload_with_detail_mip_bytes\": ${bud.upload_with_detail_mip_bytes}, \"detail_normal_bytes\": ${bud.detail_normal_bytes}, \"upload_with_detail_normal_bytes\": ${bud.upload_with_detail_normal_bytes}, \"upload_with_detail_normal_mip_bytes\": ${bud.upload_with_detail_normal_mip_bytes}},\n")
 
         // default bake measurements
         out.push_str("  \"textures\": [\n")
@@ -204,7 +274,16 @@ fn main() -> u8 {
         }
         let fspec = fixture_spec()
         let fchunk = chunk_mesh_ring(demo, fspec, 0.0, 0.0)
-        let ftex = bake_chunk_material(demo, fchunk, mp)
+        // material v4: CC0 tile set from tests/fixtures/materials + surface maps
+        let tiles = match load_material_tiles() { .Some(v) => v, .None => return 1u8 }
+        let mset = mat_set_from_tiles(tiles)
+        say("material set: base bytes=${mat_set_bytes(mset)} tiles=7x512²\n")
+        let t_sm0 = std.perf.now_ns()
+        let dsm = surface_maps(demo)
+        let dsm_ms = (std.perf.now_ns() - t_sm0).to_f64() / 1000000.0
+        let hash_d_before = fnv_heights(demo)
+        let ftex = bake_chunk_material_v4(demo, fchunk, MaterialParamsV4.golden(), mset, dsm)
+        let hash_d_after = fnv_heights(demo)
         let pa = png.encode(chunk_albedo_png(ftex))
         let pn = png.encode(chunk_normal_png(ftex))
         let pr = png.encode(chunk_rough_png(ftex))
@@ -264,6 +343,98 @@ fn main() -> u8 {
         out.push_str("  \"fixture_chunk\": {\"spec\": {\"ring_id\": ${fspec.ring_id}, \"r0\": ${fspec.r0}, \"r1\": ${fspec.r1}, \"radial_exp\": ${fspec.radial_exp}, \"segments\": ${fspec.segments}, \"rows\": ${fspec.rows}, \"skirt_m\": ${fspec.skirt_m}, \"tex_w\": ${fspec.tex_w}, \"tex_h\": ${fspec.tex_h}}, \"tris\": ${fchunk.tris}, \"albedo_png_bytes\": ${pa.len()}, \"normal_png_bytes\": ${pn.len()}, \"rough_png_bytes\": ${pr.len()}, \"orm_png_bytes\": ${po.len()}, \"albedo_sha256\": \"${sha_hex(pa.view_of())}\", \"normal_sha256\": \"${sha_hex(pn.view_of())}\", \"rough_sha256\": \"${sha_hex(pr.view_of())}\", \"orm_sha256\": \"${sha_hex(po.view_of())}\", \"luma_mean\": ${rnd(f_l / fn_px.to_f64(), 10000.0)}, \"sat_mean\": ${rnd(f_sat / fn_px.to_f64(), 10000.0)}, \"sat_max\": ${rnd(f_sat_max, 10000.0)}, \"rough_mean\": ${rnd(f_r / fn_px.to_f64(), 10000.0)}, \"ao_mean\": ${rnd(f_ao / fn_px.to_f64(), 10000.0)}, \"ao_min\": ${rnd(f_ao_min, 10000.0)}, \"ao_max\": ${rnd(f_ao_max, 10000.0)}},\n")
         out.push_str("  \"detail_overlay\": {\"seed\": 7, \"w\": ${dt.w}, \"h\": ${dt.h}, \"tile_m\": ${DETAIL_OVERLAY_TILE_M}, \"png_bytes\": ${pd.len()}, \"sha256\": \"${sha_hex(pd.view_of())}\", \"luma_mean\": ${rnd(d_mean, 10000.0)}, \"luma_std\": ${rnd(d_std, 10000.0)}, \"luma_min\": ${rnd(d_min, 10000.0)}, \"luma_max\": ${rnd(d_max, 10000.0)}},\n")
         say("fixture pngs saved: ${ok_a} ${ok_n} ${ok_r} ${ok_o} ${ok_d}\n")
+        out.push_str("  \"fixture_chunk_material\": {\"version\": 4, \"params\": \"golden\", \"heights_hash_before\": ${hash_d_before}, \"heights_hash_after\": ${hash_d_after}, \"heights_identical\": ${hash_d_before == hash_d_after}, \"surface_maps_ms\": ${rnd(dsm_ms, 100.0)}},\n")
+
+        // material v4 five-ring bake timing + heights-untouched proof on the
+        // real-DEM fixtures (Golden / Chicago), release build.
+        let vi = 0u64
+        let site_names: [str; 2] = ["golden", "chicago"]
+        out.push_str("  \"v4_bakes\": [\n")
+        while vi < 2u64 {
+            let sname = site_names[vi]
+            let target_ms: u64 = if sname == "golden" { 1500u64 } else { 2200u64 }
+            let shf = match load_dem_hf(sname) { .Some(v) => v, .None => return 1u8 }
+            let hb = fnv_heights(shf)
+            let p0 = Vec.with_capacity<f64>(128u64)
+            let pi = 0u64
+            while pi < 64u64 {
+                let a = 1.7 + pi.to_f64() * 0.37
+                let d2 = 30.0 + pi.to_f64() * 37.0
+                p0.push(std.f64.cos(a) * d2)
+                p0.push(std.f64.sin(a) * d2)
+                pi += 1u64
+            }
+            let h0s = Vec.with_capacity<f64>(64u64)
+            let qi = 0u64
+            while qi < 64u64 {
+                h0s.push(height_at(shf, p0[2u64 * qi], p0[2u64 * qi + 1u64]))
+                qi += 1u64
+            }
+            let ts0 = std.perf.now_ns()
+            let shm = surface_maps(shf)
+            let sm_ms = (std.perf.now_ns() - ts0).to_f64() / 1000000.0
+            let sc = chunk_meshes(shf, 0.0, 0.0)
+            let svp = if sname == "golden" { MaterialParamsV4.golden() } else { MaterialParamsV4.chicago() }
+            let tb0 = std.perf.now_ns()
+            let r = 0u64
+            let cav_sum = 0.0
+            let cav_n = 0u64
+            while r < sc.len() {
+                let vt = bake_chunk_material_v4(shf, sc[r], svp, mset, shm)
+                let _ = vt.w
+                r += 1u64
+            }
+            let bake_ms = (std.perf.now_ns() - tb0).to_f64() / 1000000.0
+            let ha = fnv_heights(shf)
+            let mism = 0u64
+            let qj = 0u64
+            while qj < 64u64 {
+                let hv = height_at(shf, p0[2u64 * qj], p0[2u64 * qj + 1u64])
+                if std.f32.to_bits(hv.to_f32()) != std.f32.to_bits(h0s[qj].to_f32()) { mism += 1u64 }
+                qj += 1u64
+            }
+            let ci = 0u64
+            while ci < shm.cavity.len() {
+                cav_sum += shm.cavity[ci].to_f64()
+                cav_n += 1u64
+                ci += 1u64
+            }
+            out.push_str("    {\"site\": \"${sname}\", \"target_bake_ms\": ${target_ms}, \"bake_ms\": ${rnd(bake_ms, 10.0)}, \"surface_maps_ms\": ${rnd(sm_ms, 100.0)}, \"heights_hash\": ${hb}, \"heights_identical\": ${hb == ha}, \"height_at_mismatch\": ${mism}, \"cavity_ao_mean\": ${rnd(cav_sum / cav_n.to_f64(), 10000.0)}}")
+            if vi + 1u64 < 2u64 { out.push_str(",\n") } else { out.push_str("\n") }
+            vi += 1u64
+        }
+        out.push_str("  ],\n")
+
+        // detail normal+height tile fixtures (CC0-derived art from Python)
+        // detail_ground.png / detail_rock.png live in tests/fixtures/materials;
+        // record their hashes + height stats here.
+        let dk = 0u64
+        let dnames: [str; 2] = ["detail_ground", "detail_rock"]
+        out.push_str("  \"detail_normal_tiles\": [\n")
+        while dk < 2u64 {
+            let dn = dnames[dk]
+            let db = try { std.sys.Fs.read("tests/fixtures/materials/${dn}.png".clone())? } catch { _ => return 1u8 }
+            let dec = match (try { png.decode(db.view_of())? }) {
+                .Ok(v) => v,
+                .Err(_) => return 1u8
+            }
+            let npx = dec.w * dec.h
+            let hs = 0.0
+            let hs2 = 0.0
+            let kb = 0u64
+            while kb < npx {
+                let hv = dec.rgba[kb * 4u64 + 3u64].to_f64() / 255.0
+                hs += hv
+                hs2 += hv * hv
+                kb += 1u64
+            }
+            let hm = hs / npx.to_f64()
+            let hstd = std.f64.sqrt(std.f64.max(hs2 / npx.to_f64() - hm * hm, 0.0))
+            out.push_str("    {\"name\": \"${dn}\", \"w\": ${dec.w}, \"h\": ${dec.h}, \"png_bytes\": ${db.len()}, \"sha256\": \"${sha_hex(db.view_of())}\", \"height_mean\": ${rnd(hm, 10000.0)}, \"height_std\": ${rnd(hstd, 10000.0)}}")
+            if dk + 1u64 < 2u64 { out.push_str(",\n") } else { out.push_str("\n") }
+            dk += 1u64
+        }
+        out.push_str("  ],\n")
 
         // road + placement measurements on default hf
         let road_pts: [f64; 18] = [

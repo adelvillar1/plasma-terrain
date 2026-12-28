@@ -119,6 +119,9 @@ pub fn placement_ok(hf: Heightfield, x: f64, z: f64, rules: PlacementRules) -> b
 /// Parameters for density maps (`tree_density`, `grass_density`). Trees use
 /// the grove gate (clumped stands); grass uses a gentler slope limit and no
 /// grove gate. Add roads/pads with `density_add_polyline` / `density_add_pad`.
+/// Optional `grid` (set with `density_set_grid`) multiplies the tree density
+/// by a per-cell vegetation density grid in `tree_density_grid`; when `.None`
+/// (default) the behaviour is byte-identical to v0.3.
 pub struct DensityParams {
     /// Slope (`1 - n.y`) where density reaches zero (fades from 0.7x).
     pub max_slope: f64
@@ -137,10 +140,13 @@ pub struct DensityParams {
     /// Flat road-segment list `[ax, az, bx, bz, ...]`.
     pub roads_xz: Vec<f64>
     pub pads: Vec<BuildingPad>
+    /// Optional vegetation density grid (default `.None` = uniform scatter).
+    pub grid: Option<DensityGrid>
 }
 
 /// Default density params: tree slope limit 0.20, grove threshold 0.48 with
-/// 0.10 feather, 6 m road buffer (+14 m ramp), 3 m pad buffer (+8 m ramp).
+/// 0.10 feather, 6 m road buffer (+14 m ramp), 3 m pad buffer (+8 m ramp),
+/// no density grid.
 pub fn DensityParams.default() -> DensityParams {
     DensityParams {
         max_slope: 0.20,
@@ -157,6 +163,7 @@ pub fn DensityParams.default() -> DensityParams {
         seed: 1u64,
         roads_xz: Vec.with_capacity<f64>(0u64),
         pads: Vec.with_capacity<BuildingPad>(0u64),
+        grid: .None,
     }
 }
 
@@ -230,6 +237,276 @@ pub fn grass_density(hf: Heightfield, params: DensityParams, x: f64, z: f64) -> 
     let pad_f = buffer_factor(pads_distance(x, z, params.pads), params.pad_buffer_m, params.pad_soft_m)
     let d = slope_f * alt_f * patch_f * road_f * pad_f
     clamp_f64(d, 0.0, 1.0).to_f32()
+}
+
+// ---------------------------------------------------------------- vegetation density grid
+
+/// Land-cover class index: no data / unknown.
+pub const CLASS_NONE: u8 = 0u8
+/// Land-cover class index: grass / lawn / meadow.
+pub const CLASS_GRASS: u8 = 1u8
+/// Land-cover class index: scrub / shrub.
+pub const CLASS_SCRUB: u8 = 2u8
+/// Land-cover class index: trees / woodland.
+pub const CLASS_TREE: u8 = 3u8
+/// Land-cover class index: built-up / impervious.
+pub const CLASS_BUILT: u8 = 4u8
+/// Land-cover class index: water.
+pub const CLASS_WATER: u8 = 5u8
+
+/// Class name for a `CLASS_*` index (`"none"`, `"grass"`, `"scrub"`, `"tree"`,
+/// `"built"`, `"water"`).
+pub fn class_name(class: u8) -> str {
+    if class == CLASS_GRASS { "grass" }
+    else if class == CLASS_SCRUB { "scrub" }
+    else if class == CLASS_TREE { "tree" }
+    else if class == CLASS_BUILT { "built" }
+    else if class == CLASS_WATER { "water" }
+    else { "none" }
+}
+
+/// Density factor per cover class used by `density_from_cells` (max-per-cell
+/// rule): tree 1.0, scrub 0.6, grass 0.2, built/water/none 0.0.
+pub fn class_factor(class: u8) -> f64 {
+    if class == CLASS_TREE { 1.0 }
+    else if class == CLASS_SCRUB { 0.6 }
+    else if class == CLASS_GRASS { 0.2 }
+    else { 0.0 }
+}
+
+/// One vegetation sample polygon for `density_from_cells`: a closed ring in
+/// world XZ (`[x0, z0, x1, z1, ...]`, implicit closing edge), the tree density
+/// it implies at full coverage (`base_trees_per_ha`), and its cover class.
+pub struct DensityCellSample {
+    pub ring_xz: Vec<f64>
+    pub base_trees_per_ha: f64
+    pub class: u8
+}
+
+/// A regular vegetation density grid (row-major, Z outer). `cells` holds the
+/// normalised tree density `clamp(trees_per_ha / ref_trees_per_ha, 0, 1)` at
+/// each cell; `classes` holds the `CLASS_*` cover class per cell. Cell
+/// `(ix, iy)` covers `[origin + ix*cell_m, origin + (ix+1)*cell_m]` with its
+/// sample point at the cell centre.
+pub struct DensityGrid {
+    pub w: u64
+    pub h: u64
+    pub origin_x: f64
+    pub origin_z: f64
+    pub cell_m: f64
+    pub cells: Vec<f32>
+    pub classes: Vec<u8>
+    pub ref_trees_per_ha: f64
+}
+
+/// True when `grid` has consistent dimensions, positive cell size, finite
+/// origin, positive reference density and `w * h` cells/classes.
+pub fn density_grid_valid(grid: view DensityGrid) -> bool {
+    grid.w >= 1u64 && grid.h >= 1u64
+        && grid.cells.len() == grid.w * grid.h
+        && grid.classes.len() == grid.w * grid.h
+        && grid.cell_m > 0.0 && std.f64.is_finite(grid.cell_m)
+        && std.f64.is_finite(grid.origin_x) && std.f64.is_finite(grid.origin_z)
+        && grid.ref_trees_per_ha > 0.0 && std.f64.is_finite(grid.ref_trees_per_ha)
+}
+
+/// Ray-casting point-in-ring test for a flat `[x0, z0, ...]` ring.
+priv fn ring_contains(ring: [f64], x: f64, z: f64) -> bool {
+    let n = ring.len() / 2u64
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    let i = 0u64
+    while i < n {
+        let xi = ring[i * 2u64]
+        let zi = ring[i * 2u64 + 1u64]
+        let xj = ring[j * 2u64]
+        let zj = ring[j * 2u64 + 1u64]
+        let crosses = ((zi > z) != (zj > z))
+            && (x < (xj - xi) * (z - zi) / (zj - zi) + xi)
+        if crosses { inside = !inside }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+/// Builds a `DensityGrid` from cover polygons with the **max-per-cell rule**:
+/// for each cell, every sample's coverage is estimated by 5×5 sub-cell
+/// point-in-polygon samples, its candidate density is
+/// `coverage * base_trees_per_ha * class_factor(class)`, and the cell takes
+/// the maximum candidate across samples (never the sum — nested polygons such
+/// as a park polygon inside a woodland polygon must not double count). The
+/// stored cell value is `clamp(max_candidate / ref_trees_per_ha, 0, 1)`; the
+/// cell class is the class of the winning candidate, or (when every candidate
+/// is zero, e.g. water/built with factor 0) the class of the sample with the
+/// largest coverage. Distinct samples with equal candidates keep the earlier
+/// one (deterministic). Pure and total.
+pub fn density_from_cells(
+    w: u64,
+    h: u64,
+    origin_x: f64,
+    origin_z: f64,
+    cell_m: f64,
+    ref_trees_per_ha: f64,
+    samples: Vec<DensityCellSample>,
+) -> DensityGrid {
+    let ww = if w < 1u64 { 1u64 } else { w }
+    let hh = if h < 1u64 { 1u64 } else { h }
+    let cm = if cell_m > 0.0 { cell_m } else { 1.0 }
+    let ref_ha = if ref_trees_per_ha > 0.0 { ref_trees_per_ha } else { 100.0 }
+    let cells = Vec.with_capacity<f32>(ww * hh)
+    let classes = Vec.with_capacity<u8>(ww * hh)
+    let iy = 0u64
+    while iy < hh {
+        let ix = 0u64
+        while ix < ww {
+            let cx0 = origin_x + ix.to_f64() * cm
+            let cz0 = origin_z + iy.to_f64() * cm
+            let best_score = 0.0
+            let best_class: u8 = CLASS_NONE
+            let best_cov = 0.0
+            let cov_class: u8 = CLASS_NONE
+            let si = 0u64
+            while si < samples.len() {
+                let smp = samples[si]
+                let count: f64 = 0.0
+                let jz = 0i64
+                while jz < 5i64 {
+                    let jx = 0i64
+                    while jx < 5i64 {
+                        let px = cx0 + (jx.to_f64() + 0.5) / 5.0 * cm
+                        let pz = cz0 + (jz.to_f64() + 0.5) / 5.0 * cm
+                        if ring_contains(smp.ring_xz.view_of(), px, pz) { count += 1.0 }
+                        jx += 1i64
+                    }
+                    jz += 1i64
+                }
+                let cov = count / 25.0
+                if cov > best_cov {
+                    best_cov = cov
+                    cov_class = smp.class
+                }
+                let score = cov * smp.base_trees_per_ha * class_factor(smp.class)
+                if score > best_score {
+                    best_score = score
+                    best_class = smp.class
+                }
+                si += 1u64
+            }
+            let norm = clamp_f64(best_score / ref_ha, 0.0, 1.0)
+            cells.push(norm.to_f32())
+            classes.push(if best_score > 0.0 { best_class } else { cov_class })
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    DensityGrid {
+        w: ww, h: hh, origin_x: origin_x, origin_z: origin_z, cell_m: cm,
+        cells: cells, classes: classes, ref_trees_per_ha: ref_ha,
+    }
+}
+
+/// Bilinearly sampled normalised tree density `[0, 1]` at world `(x, z)`;
+/// returns 0 outside the grid rectangle. NaN maps to the first cell.
+pub fn density_at(grid: view DensityGrid, x: f64, z: f64) -> f32 {
+    if grid.w < 1u64 || grid.h < 1u64 || grid.cells.len() != grid.w * grid.h || grid.cell_m <= 0.0 {
+        return 0.0
+    }
+    let fx = (x - grid.origin_x) / grid.cell_m - 0.5
+    let fz = (z - grid.origin_z) / grid.cell_m - 0.5
+    let maxx = (grid.w - 1u64).to_f64()
+    let maxz = (grid.h - 1u64).to_f64()
+    if fx < -0.5 || fx > maxx + 0.5 || fz < -0.5 || fz > maxz + 0.5 { return 0.0 }
+    let cx = clamp_f64(fx, 0.0, maxx)
+    let cz = clamp_f64(fz, 0.0, maxz)
+    let x0 = std.f64.floor(cx).to_u64()
+    let z0 = std.f64.floor(cz).to_u64()
+    let x1 = if x0 + 1u64 < grid.w { x0 + 1u64 } else { x0 }
+    let z1 = if z0 + 1u64 < grid.h { z0 + 1u64 } else { z0 }
+    let tx = cx - x0.to_f64()
+    let tz = cz - z0.to_f64()
+    let a = grid.cells[z0 * grid.w + x0].to_f64() * (1.0 - tx) + grid.cells[z0 * grid.w + x1].to_f64() * tx
+    let b = grid.cells[z1 * grid.w + x0].to_f64() * (1.0 - tx) + grid.cells[z1 * grid.w + x1].to_f64() * tx
+    clamp_f64(a * (1.0 - tz) + b * tz, 0.0, 1.0).to_f32()
+}
+
+/// Trees per hectare at `(x, z)` = `density_at(grid, x, z) * ref_trees_per_ha`.
+pub fn density_trees_per_ha_at(grid: view DensityGrid, x: f64, z: f64) -> f32 {
+    (density_at(grid, x, z).to_f64() * grid.ref_trees_per_ha).to_f32()
+}
+
+/// Cover class (`CLASS_*`) of the grid cell containing `(x, z)`; `CLASS_NONE`
+/// outside the grid or for an invalid/empty grid.
+pub fn class_at(grid: view DensityGrid, x: f64, z: f64) -> u8 {
+    if grid.w < 1u64 || grid.h < 1u64 || grid.classes.len() != grid.w * grid.h || grid.cell_m <= 0.0 {
+        return CLASS_NONE
+    }
+    if x < grid.origin_x || z < grid.origin_z { return CLASS_NONE }
+    let fx = (x - grid.origin_x) / grid.cell_m
+    let fz = (z - grid.origin_z) / grid.cell_m
+    if fx < 0.0 || fz < 0.0 { return CLASS_NONE }
+    let ix = fx.to_u64()
+    let iz = fz.to_u64()
+    if ix >= grid.w || iz >= grid.h { return CLASS_NONE }
+    grid.classes[iz * grid.w + ix]
+}
+
+/// Attaches `grid` to `params` so `tree_density_grid` multiplies the base
+/// density by the grid term.
+pub fn density_set_grid(mut params: DensityParams, move grid: DensityGrid) {
+    params.grid = .Some(move grid)
+}
+
+/// Removes any attached density grid from `params` (back to uniform scatter).
+pub fn density_clear_grid(mut params: DensityParams) {
+    params.grid = .None
+}
+
+/// Species weights for a cover class (shared mapping with flora v0.7.0
+/// `species_mix_for(class, cell)`): tree → 62 % broadleaf / 26 % conifer /
+/// 10 % shrub / 2 % grass; scrub → 10 / 5 / 65 / 20; grass → 0 / 0 / 10 / 90;
+/// built, water and none → all zero. Sums to 1 for vegetation classes.
+@derive(Copy)
+pub struct SpeciesWeights {
+    pub broadleaf: f64
+    pub conifer: f64
+    pub shrub: f64
+    pub grass: f64
+}
+
+/// Species weights for a `CLASS_*` value (see `SpeciesWeights`).
+pub fn class_species_weights(class: u8) -> SpeciesWeights {
+    if class == CLASS_TREE {
+        SpeciesWeights { broadleaf: 0.62, conifer: 0.26, shrub: 0.10, grass: 0.02 }
+    } else if class == CLASS_SCRUB {
+        SpeciesWeights { broadleaf: 0.10, conifer: 0.05, shrub: 0.65, grass: 0.20 }
+    } else if class == CLASS_GRASS {
+        SpeciesWeights { broadleaf: 0.0, conifer: 0.0, shrub: 0.10, grass: 0.90 }
+    } else {
+        SpeciesWeights { broadleaf: 0.0, conifer: 0.0, shrub: 0.0, grass: 0.0 }
+    }
+}
+
+/// Species weights at world `(x, z)` from the grid cell's cover class.
+pub fn species_weights_at(grid: view DensityGrid, x: f64, z: f64) -> SpeciesWeights {
+    class_species_weights(class_at(grid, x, z))
+}
+
+/// Tree density with the optional density-grid term: equals `tree_density`
+/// byte-identically when `params.grid` is `.None`; otherwise
+/// `tree_density * density_at(grid, x, z)` clamped to `[0, 1]` (0 outside the
+/// grid rectangle).
+pub fn tree_density_grid(hf: Heightfield, params: DensityParams, x: f64, z: f64) -> f32 {
+    let base = tree_density(hf, params, x, z)
+    match params.grid {
+        .Some(g) => {
+            if base <= 0.0 { 0.0 } else {
+                clamp_f64(base.to_f64() * density_at(g, x, z).to_f64(), 0.0, 1.0).to_f32()
+            }
+        }
+        .None => base,
+    }
 }
 
 /// Result of `pad_fit`: footprint height stats and a suggested flat pad.

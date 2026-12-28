@@ -108,6 +108,40 @@ priv fn fixture_hf() -> Heightfield {
     }
 }
 
+@overflow(wrap)
+priv fn fnv_hf(hf: Heightfield) -> u64 {
+    let hsh = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < hf.heights.len() {
+        let b = std.f32.to_bits(hf.heights[i]).to_u64()
+        hsh = (hsh ^ b) * 0x100000001b3u64
+        i += 1u64
+    }
+    hsh
+}
+
+/// Loads the 7 committed CC0 material tile sets (`materials/mat_*.png`).
+priv fn load_mat_set() -> MatSet needs { std.sys.Host } fails { std.sys.IoError, png.Error } {
+    let kinds: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
+    let tiles = Vec.with_capacity<MatTile>(7u64)
+    let k = 0u64
+    while k < 7u64 {
+        let name = kinds[k]
+        let ba = load_bytes("materials/mat_${name}_albedo.png")?
+        let bn = load_bytes("materials/mat_${name}_normal.png")?
+        let bo = load_bytes("materials/mat_${name}_orm.png")?
+        let da = png.decode(ba.view_of())?
+        let dn = png.decode(bn.view_of())?
+        let do_ = png.decode(bo.view_of())?
+        tiles.push(MatTile {
+            kind: k, w: da.w, h: da.h,
+            albedo: da.rgba.clone(), normal_height: dn.rgba.clone(), orm: do_.rgba.clone(),
+        })
+        k += 1u64
+    }
+    mat_set_from_tiles(tiles)
+}
+
 /// Loads a committed 512² DEM fixture grid (`tests/fixtures/dem/<name>`).
 priv fn load_dem_fixture(name: str) -> DemGrid needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = load_bytes("dem/${name}")?
@@ -873,23 +907,31 @@ test "material: gravel/path bands appear and all weights stay normalized and bou
 // ---------------------------------------------------------------- baking
 
 test "bake: fixture chunk matches committed PNG bytes and material ranges" {
+    // v0.4.0: the fixture chunk PNGs are baked with material v4
+    // (`bake_chunk_material_v4`) from the committed CC0 material tiles.
+    provide { std.sys.Host } {
     let dem_opt = fixture_dem_opt()
     let has_dem = match dem_opt { .Some(_) => true, .None => false }
     assert has_dem
     let hf = fixture_hf()
     let chunk = chunk_mesh_ring(hf, t_fixture_spec(), 0.0, 0.0)
     assert chunk.tris == 320u64
-    let tex = bake_chunk_material(hf, chunk, MaterialParams.default())
+    let mset = load_mat_set()?
+    let sm = surface_maps(hf)
+    let hash_before = fnv_hf(hf)
+    let tex = bake_chunk_material_v4(hf, chunk, MaterialParamsV4.golden(), mset, sm)
+    let hash_after = fnv_hf(hf)
+    assert hash_before == hash_after
     assert tex.w == 64u64 && tex.h == 40u64
     assert tex.albedo_rgba.len() == 64u64 * 40u64 * 4u64
     assert tex.normal_rgba.len() == tex.albedo_rgba.len()
     assert tex.roughness_rgba.len() == tex.albedo_rgba.len()
     assert tex.orm_rgba.len() == tex.albedo_rgba.len()
     let st = tex_stats(tex)
-    assert st.luma_mean > 0.25 && st.luma_mean < 0.50
-    assert st.luma_std > 0.03
+    assert st.luma_mean > 0.28 && st.luma_mean < 0.56
+    assert st.luma_std > 0.02
     assert st.sat_mean < 0.46
-    assert st.sat_max <= 0.52
+    assert st.sat_max <= 0.55
     assert finite(st.mean_r + st.mean_g + st.mean_b)
     // alpha channels are opaque on albedo and roughness; ORM ranges
     let i = 0u64
@@ -898,10 +940,17 @@ test "bake: fixture chunk matches committed PNG bytes and material ranges" {
         assert tex.roughness_rgba[i * 4u64 + 3u64] == 255u8
         let ao = tex.orm_rgba[i * 4u64].to_f64() / 255.0
         let og = tex.orm_rgba[i * 4u64 + 1u64]
-        assert ao >= 0.595 && ao <= 1.0
+        assert ao >= 0.345 && ao <= 1.0
         assert og == tex.roughness_rgba[i * 4u64]
         assert tex.orm_rgba[i * 4u64 + 2u64] == 0u8
         assert tex.orm_rgba[i * 4u64 + 3u64] == 255u8
+        // tangent normals decode to (near-)unit vectors pointing +Z
+        let nx = tex.normal_rgba[i * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+        let ny = tex.normal_rgba[i * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+        let nz = tex.normal_rgba[i * 4u64 + 2u64].to_f64() / 255.0 * 2.0 - 1.0
+        let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        assert nl > 0.85 && nl < 1.15
+        assert nz > 0.0
         i += 1u64
     }
     // PNG encoding is deterministic and matches committed fixtures.
@@ -909,7 +958,6 @@ test "bake: fixture chunk matches committed PNG bytes and material ranges" {
     let pn = png.encode(chunk_normal_png(tex))
     let pr = png.encode(chunk_rough_png(tex))
     let po = png.encode(chunk_orm_png(tex))
-    provide { std.sys.Host } {
         let fa = load_bytes("chunk_albedo.png")?
         let fnb = load_bytes("chunk_normal.png")?
         let fr = load_bytes("chunk_rough.png")?
@@ -1059,6 +1107,12 @@ test "budget: default LOD textures fit raw/upload/mip memory budgets" {
     assert b.detail_overlay_bytes == 1048576u64
     assert b.upload_with_detail_bytes == b.upload_bytes + 1048576u64
     assert b.upload_with_detail_mip_bytes == b.upload_mip_bytes + 1048576u64 + 1048576u64 / 3u64
+    // v0.4.0: 2 x 1024² detail normal+height tiles (8.0 MiB) -> 44.0 MiB runtime
+    assert b.detail_normal_bytes == 8388608u64
+    assert b.upload_with_detail_normal_bytes == 46137344u64
+    assert b.upload_with_detail_normal_bytes == b.upload_bytes + 8u64 * mb
+    assert b.upload_with_detail_normal_bytes == 44u64 * mb
+    assert b.upload_with_detail_normal_mip_bytes == b.upload_mip_bytes + 8388608u64 + 8388608u64 / 3u64
     // fixture measured values agree
     provide { std.sys.Host } {
         let tx = load_text("terrain_measured.json")?
@@ -1913,3 +1967,565 @@ test "ribbon: sidewalk follows height_at with crown, curb-edge join, 200 tris pe
         t += 1u64
     }
 }
+
+// ---------------------------------------------------------------- v0.4.0: material v4, CC0 tiles, detail normal tiles, density grid
+
+test "material v4: procedural fallback tiles are deterministic, periodic and bounded" {
+    let k = 0u64
+    while k < MAT_COUNT {
+        let a = mat_tile_new(k, 5u64, 48u64)
+        let b = mat_tile_new(k, 5u64, 48u64)
+        assert a.w == 48u64 && a.h == 48u64
+        assert t_sha_hex(a.albedo.view_of()) == t_sha_hex(b.albedo.view_of())
+        assert t_sha_hex(a.normal_height.view_of()) == t_sha_hex(b.normal_height.view_of())
+        assert t_sha_hex(a.orm.view_of()) == t_sha_hex(b.orm.view_of())
+        assert a.albedo.len() == 48u64 * 48u64 * 4u64
+        let i = 0u64
+        while i < 48u64 * 48u64 {
+            assert a.albedo[i * 4u64 + 3u64] == 255u8
+            assert a.orm[i * 4u64 + 2u64] == 0u8
+            assert a.orm[i * 4u64 + 3u64] == 255u8
+            let ao = a.orm[i * 4u64].to_f64() / 255.0
+            assert ao >= 0.44 && ao <= 1.0
+            let rz = a.normal_height[i * 4u64 + 2u64].to_f64() / 255.0 * 2.0 - 1.0
+            assert rz > 0.0
+            i += 1u64
+        }
+        let m = mat_tile_mips(a)
+        assert m.kind == k && m.levels.len() >= 4u64
+        assert m.levels[0u64].n == 48u64
+        assert m.levels[1u64].n == 24u64
+        let lv = tile_mip_level(m, k, mat_tile_m(k) * 4.0)
+        assert lv >= 2u64
+        let kd = mat_tile_m(k)
+        assert kd >= 2.0 && kd <= 8.0
+        assert mat_height_amp_m(k) > 0.0 && mat_normal_scale(k) > 0.0
+        k += 1u64
+    }
+    let ms = mat_set_new(3u64, 48u64)
+    assert ms.mips.len() == MAT_COUNT
+    assert mat_set_bytes(ms) == MAT_COUNT * 3u64 * 48u64 * 48u64 * 4u64
+    // tile names cover the 7 kinds
+    assert mat_name(MAT_GRASS) == "grass" && mat_name(MAT_DRY) == "dry"
+    assert mat_name(MAT_SOIL) == "soil" && mat_name(MAT_SCREE) == "scree"
+    assert mat_name(MAT_ROCK) == "rock" && mat_name(MAT_GRAVEL) == "gravel"
+    assert mat_name(MAT_SNOW) == "snow"
+}
+
+test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
+    provide { std.sys.Host } {
+        let ms = load_mat_set()?
+        assert ms.mips.len() == MAT_COUNT
+        assert mat_set_bytes(ms) == 22020096u64
+        let k = 0u64
+        while k < MAT_COUNT {
+            let lv = ms.mips[k].levels[0u64]
+            assert lv.albedo.len() == 512u64 * 512u64 * 4u64
+            assert lv.normal_height.len() == 512u64 * 512u64 * 4u64
+            assert lv.orm.len() == 512u64 * 512u64 * 4u64
+            // every 16th pixel: opaque albedo, valid normal, ORM ranges, metal 0
+            let p = 0u64
+            let lsum = 0.0
+            let asum = 0.0
+            let rsum = 0.0
+            let cnt = 0u64
+            let hmin = 255u8
+            let hmax = 0u8
+            while p < 512u64 * 512u64 {
+                let at = p * 4u64
+                assert lv.albedo[at + 3u64] == 255u8
+                let r = lv.albedo[at].to_f64() / 255.0
+                let g = lv.albedo[at + 1u64].to_f64() / 255.0
+                let bl = lv.albedo[at + 2u64].to_f64() / 255.0
+                lsum += 0.299 * r + 0.587 * g + 0.114 * bl
+                let nx = lv.normal_height[at].to_f64() / 255.0 * 2.0 - 1.0
+                let ny = lv.normal_height[at + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+                let nz = lv.normal_height[at + 2u64].to_f64() / 255.0 * 2.0 - 1.0
+                let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                assert nl > 0.7 && nl < 1.3
+                assert nz > 0.0
+                let ao = lv.orm[at].to_f64() / 255.0
+                assert ao >= 0.34 && ao <= 1.0
+                let ro = lv.orm[at + 1u64].to_f64() / 255.0
+                assert ro >= 0.05 && ro <= 1.0
+                assert lv.orm[at + 2u64] == 0u8
+                assert lv.orm[at + 3u64] == 255u8
+                let hb = lv.normal_height[at + 3u64]
+                if hb < hmin { hmin = hb }
+                if hb > hmax { hmax = hb }
+                lsum += 0.0
+                asum += ao
+                rsum += ro
+                cnt += 1u64
+                p += 16u64
+            }
+            let lm = lsum / cnt.to_f64()
+            assert lm > 0.25 && lm < 0.90
+            assert asum / cnt.to_f64() > 0.55
+            assert rsum / cnt.to_f64() > 0.25
+            assert hmax - hmin > 100u8
+            // tileable: wrap-edge albedo step is comparable to interior steps
+            let seam = 0.0
+            let ints = 0.0
+            let j = 0u64
+            while j < 512u64 {
+                let c0 = lv.albedo[(j * 512u64) * 4u64].to_f64()
+                let cl = lv.albedo[(j * 512u64 + 511u64) * 4u64].to_f64()
+                let c1 = lv.albedo[(j * 512u64 + 1u64) * 4u64].to_f64()
+                let r0 = lv.albedo[j * 4u64].to_f64()
+                let rl = lv.albedo[((511u64) * 512u64 + j) * 4u64].to_f64()
+                let r1 = lv.albedo[(512u64 + j) * 4u64].to_f64()
+                seam += std.f64.abs(cl - c0) + std.f64.abs(rl - r0)
+                ints += std.f64.abs(c1 - c0) + std.f64.abs(r1 - r0)
+                j += 1u64
+            }
+            assert seam <= 2.4 * ints + 3000.0
+            k += 1u64
+        }
+        // committed 1024² detail normal+height tiles
+        let dg = load_bytes("materials/detail_ground.png")?
+        let dr = load_bytes("materials/detail_rock.png")?
+        let ig = png.decode(dg.view_of())?
+        let ir = png.decode(dr.view_of())?
+        assert ig.w == 1024u64 && ig.h == 1024u64 && ig.rgba.len() == 1024u64 * 1024u64 * 4u64
+        assert ir.w == 1024u64 && ir.h == 1024u64
+        assert dg.len() == 2093213u64 && dr.len() == 683956u64
+        assert t_sha_hex(dg.view_of()) == "de9b8d5e314fa03c5cbdf8f3613727e7cf65d37e58bf4fafbd246450c62f2ca6"
+        assert t_sha_hex(dr.view_of()) == "b8309b4831e9057ce19ef16c05897421d3130522e79202527f2b2f5eaeb31e1e"
+        let hs = 0.0
+        let hs2 = 0.0
+        let n = 1024u64 * 1024u64
+        let i = 0u64
+        while i < n {
+            let hv = ig.rgba[i * 4u64 + 3u64].to_f64() / 255.0
+            hs += hv
+            hs2 += hv * hv
+            i += 1u64
+        }
+        let hm = hs / n.to_f64()
+        let hstd = std.f64.sqrt(std.f64.max(hs2 / n.to_f64() - hm * hm, 0.0))
+        assert hm > 0.35 && hm < 0.65
+        assert hstd > 0.10
+    }
+}
+
+test "material v4: surface_maps deterministic, bounded, heights untouched" {
+    let hf = fixture_hf()
+    let hb = fnv_hf(hf)
+    let pts = Vec.with_capacity<f64>(64u64)
+    let q = 0u64
+    while q < 32u64 {
+        let x = -150.0 + q.to_f64() * 9.3
+        let z = -140.0 + q.to_f64() * 8.1
+        pts.push(x)
+        pts.push(z)
+        q += 1u64
+    }
+    let h0 = Vec.with_capacity<f64>(32u64)
+    let s = 0u64
+    while s < 32u64 {
+        h0.push(height_at(hf, pts[2u64 * s], pts[2u64 * s + 1u64]))
+        s += 1u64
+    }
+    let a = surface_maps(hf)
+    let ha = fnv_hf(hf)
+    assert hb == ha
+    let b = surface_maps(hf)
+    assert a.w == 24u64 && a.h == 24u64
+    assert approx(a.cell_m, 400.0 / 23.0, 1.0e-9)
+    let i = 0u64
+    while i < a.w * a.h {
+        assert finite(a.curvature[i].to_f64())
+        assert a.flow[i] >= 0.0 && a.flow[i] <= 1.0
+        assert a.cavity[i] >= 0.40 && a.cavity[i] <= 1.0
+        assert a.macro[i] >= 0.0 && a.macro[i] <= 1.0
+        assert a.macro2[i] >= 0.0 && a.macro2[i] <= 1.0
+        assert a.curvature[i] == b.curvature[i]
+        assert a.flow[i] == b.flow[i]
+        assert a.cavity[i] == b.cavity[i]
+        assert a.macro[i] == b.macro[i]
+        i += 1u64
+    }
+    let t = 0u64
+    while t < 32u64 {
+        let hv = height_at(hf, pts[2u64 * t], pts[2u64 * t + 1u64])
+        assert std.f32.to_bits(hv.to_f32()) == std.f32.to_bits(h0[t].to_f32())
+        t += 1u64
+    }
+}
+
+test "material v4: splat weights normalized; slope, altitude, dry and flow masks respond" {
+    let flat = dem_flat(20.0, 17u64, 400.0)
+    let ramp = dem_ramp(1.2, 0.0, 17u64, 400.0)
+    let high = dem_flat(2300.0, 17u64, 400.0)
+    let sm_f = surface_maps(flat)
+    let sm_r = surface_maps(ramp)
+    let sm_h = surface_maps(high)
+    let p = MaterialParamsV4.default()
+    let pg = MaterialParamsV4.golden()
+    // normalized sums everywhere
+    let worst = 0.0
+    let ix = 0u64
+    while ix < 9u64 {
+        let iz = 0u64
+        while iz < 9u64 {
+            let x = -300.0 + ix.to_f64() * 75.0
+            let z = -300.0 + iz.to_f64() * 75.0
+            let w = splat_v4_at(flat, p, sm_f, x, z)
+            let sum = w.grass + w.dry + w.soil + w.scree + w.rock + w.gravel + w.snow
+            worst = std.f64.max(worst, std.f64.abs(sum - 1.0))
+            assert w.grass >= 0.0 && w.grass <= 1.0
+            assert w.scree >= 0.0 && w.scree <= 1.0 && w.rock >= 0.0 && w.rock <= 1.0
+            iz += 1u64
+        }
+        ix += 1u64
+    }
+    assert worst < 1.0e-6
+    // steep ramp -> rock dominates; high flat with golden -> snow dominates
+    let wr = splat_v4_at(ramp, p, sm_r, 0.0, 0.0)
+    assert wr.rock > 0.6
+    let wh = splat_v4_at(high, pg, sm_h, 0.0, 0.0)
+    assert wh.snow > 0.8
+    // flat chicago-like -> mostly grass/dry/soil, no snow when disabled
+    let wf = splat_v4_at(flat, p, sm_f, 0.0, 0.0)
+    assert wf.snow == 0.0
+    assert wf.grass + wf.dry + wf.soil > 0.8
+    // dry_bias increases dry weight
+    let p_dry = MaterialParamsV4 { dry_bias: 0.45, ..p }
+    let d0 = 0.0
+    let d1 = 0.0
+    let j = 0u64
+    while j < 25u64 {
+        let x = -300.0 + j.to_f64() * 25.0
+        let z = 120.0 - j.to_f64() * 7.0
+        d0 += splat_v4_at(flat, p, sm_f, x, z).dry
+        d1 += splat_v4_at(flat, p_dry, sm_f, x, z).dry
+        j += 1u64
+    }
+    assert d1 > d0 + 0.05
+}
+
+test "material v4: bake deterministic, heights byte-identical, ORM/normal valid" {
+    provide { std.sys.Host } {
+        let hf = fixture_hf()
+        let hb = fnv_hf(hf)
+        let pts = Vec.with_capacity<f64>(64u64)
+        let q = 0u64
+        while q < 32u64 {
+            pts.push(-160.0 + q.to_f64() * 9.7)
+            pts.push(-130.0 + q.to_f64() * 7.9)
+            q += 1u64
+        }
+        let h0 = Vec.with_capacity<f64>(32u64)
+        let s = 0u64
+        while s < 32u64 {
+            h0.push(height_at(hf, pts[2u64 * s], pts[2u64 * s + 1u64]))
+            s += 1u64
+        }
+        let mset = load_mat_set()?
+        let sm = surface_maps(hf)
+        let chunk = chunk_mesh_ring(hf, t_fixture_spec(), 0.0, 0.0)
+        let t1 = bake_chunk_material_v4(hf, chunk, MaterialParamsV4.golden(), mset, sm)
+        let ha = fnv_hf(hf)
+        assert hb == ha
+        let t = 0u64
+        while t < 32u64 {
+            let hv = height_at(hf, pts[2u64 * t], pts[2u64 * t + 1u64])
+            assert std.f32.to_bits(hv.to_f32()) == std.f32.to_bits(h0[t].to_f32())
+            t += 1u64
+        }
+        let t2 = bake_chunk_material_v4(hf, chunk, MaterialParamsV4.golden(), mset, sm)
+        assert t_sha_hex(t1.albedo_rgba.view_of()) == t_sha_hex(t2.albedo_rgba.view_of())
+        assert t_sha_hex(t1.normal_rgba.view_of()) == t_sha_hex(t2.normal_rgba.view_of())
+        assert t_sha_hex(t1.orm_rgba.view_of()) == t_sha_hex(t2.orm_rgba.view_of())
+        let st = tex_stats(t1)
+        assert st.luma_mean > 0.28 && st.luma_mean < 0.56
+        assert st.sat_mean < 0.46
+        assert approx(chunk_mean_roughness(t1).to_f64(), st.rough_mean, 1.0e-4)
+        // chicago preset (snow off) bakes too and is deterministic
+        let tc = bake_chunk_material_v4(hf, chunk, MaterialParamsV4.chicago(), mset, sm)
+        let stc = tex_stats(tc)
+        assert stc.luma_mean > 0.25 && stc.luma_mean < 0.60
+        assert t_sha_hex(tc.albedo_rgba.view_of()) == t_sha_hex(bake_chunk_material_v4(hf, chunk, MaterialParamsV4.chicago(), mset, sm).albedo_rgba.view_of())
+    }
+}
+
+test "material v4: triplanar cliff projection switches sampling only on steep texels" {
+    provide { std.sys.Host } {
+        let mset = load_mat_set()?
+        // synthetic 35-degree plane (slope_at ~0.18)
+        let n = 64u64
+        let half = 120.0
+        let cell = 2.0 * half / (n - 1u64).to_f64()
+        let hs = Vec.with_capacity<f32>(n * n)
+        let iz = 0u64
+        while iz < n {
+            let ix = 0u64
+            while ix < n {
+                let x = -half + ix.to_f64() * cell
+                let z = -half + iz.to_f64() * cell
+                hs.push((1000.0 + 0.7002 * x + 0.02 * std.f64.sin(z * 0.11)).to_f32())
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        let steep = match heightfield_from_dem(move hs, 0.0, 0.0, half, n) {
+            .Some(v) => v,
+            .None => fallback_hf()
+        }
+        assert slope_deg_at(steep, 0.0, 0.0) > 30.0
+        let sm_s = surface_maps(steep)
+        let spec = RingSpec { ring_id: 1u64, r0: 5.0, r1: 40.0, radial_exp: 1.5, segments: 16u64, rows: 6u64, skirt_m: 3.0, tex_w: 40u64, tex_h: 28u64 }
+        let ch_s = chunk_mesh_ring(steep, spec, 0.0, 0.0)
+        let base = MaterialParamsV4 {
+            rock_slope: 0.06, rock_soft: 0.03, cliff_slope: 0.06, path_amount: 0.0,
+            macro_strength: 0.0, meso_strength: 0.0, micro_strength: 0.0, flow_strength: 0.0,
+            ..MaterialParamsV4.default()
+        }
+        let tri = MaterialParamsV4 { triplanar: true, ..base }
+        let pla = MaterialParamsV4 { triplanar: false, ..base }
+        let ta = bake_chunk_material_v4(steep, ch_s, tri, mset, sm_s)
+        let tb = bake_chunk_material_v4(steep, ch_s, pla, mset, sm_s)
+        assert t_sha_hex(ta.albedo_rgba.view_of()) != t_sha_hex(tb.albedo_rgba.view_of())
+        assert t_sha_hex(ta.normal_rgba.view_of()) != t_sha_hex(tb.normal_rgba.view_of())
+        // flat ground: no cliff texels -> triplanar on/off identical
+        let flat = dem_flat(20.0, 17u64, 400.0)
+        let sm_f = surface_maps(flat)
+        let ch_f = chunk_mesh_ring(flat, spec, 0.0, 0.0)
+        let fa = bake_chunk_material_v4(flat, ch_f, tri, mset, sm_f)
+        let fb = bake_chunk_material_v4(flat, ch_f, pla, mset, sm_f)
+        assert t_sha_hex(fa.albedo_rgba.view_of()) == t_sha_hex(fb.albedo_rgba.view_of())
+        assert t_sha_hex(fa.normal_rgba.view_of()) == t_sha_hex(fb.normal_rgba.view_of())
+    }
+}
+
+test "material v4: detail normal tiles — procedural fallback and material-derived rebuild" {
+    let p0 = detail_normal_tile(42u64, 96u64, 0u64)
+    let p0b = detail_normal_tile(42u64, 96u64, 0u64)
+    let p1 = detail_normal_tile(42u64, 96u64, 1u64)
+    assert p0.w == 96u64 && p0.h == 96u64 && p0.rgba.len() == 96u64 * 96u64 * 4u64
+    assert t_sha_hex(p0.rgba.view_of()) == t_sha_hex(p0b.rgba.view_of())
+    assert t_sha_hex(p0.rgba.view_of()) != t_sha_hex(p1.rgba.view_of())
+    let img = png.encode(detail_normal_png(p0))
+    let dec = png.decode(img.view_of())?
+    assert dec.w == 96u64 && dec.h == 96u64
+    assert t_sha_hex(dec.rgba.view_of()) == t_sha_hex(p0.rgba.view_of())
+    provide { std.sys.Host } {
+        let mset = load_mat_set()?
+        let g = detail_tile_from_materials(mset, 0u64, 96u64)
+        let gb = detail_tile_from_materials(mset, 0u64, 96u64)
+        let r = detail_tile_from_materials(mset, 1u64, 96u64)
+        assert g.w == 96u64 && g.h == 96u64 && g.rgba.len() == 96u64 * 96u64 * 4u64
+        assert t_sha_hex(g.rgba.view_of()) == t_sha_hex(gb.rgba.view_of())
+        assert t_sha_hex(g.rgba.view_of()) != t_sha_hex(r.rgba.view_of())
+        // normals valid and height alpha varies
+        let hs = 0.0
+        let hs2 = 0.0
+        let i = 0u64
+        while i < 96u64 * 96u64 {
+            let nx = g.rgba[i * 4u64].to_f64() / 255.0 * 2.0 - 1.0
+            let ny = g.rgba[i * 4u64 + 1u64].to_f64() / 255.0 * 2.0 - 1.0
+            let nz = g.rgba[i * 4u64 + 2u64].to_f64() / 255.0 * 2.0 - 1.0
+            let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            assert nl > 0.85 && nl < 1.15 && nz > 0.0
+            let hv = g.rgba[i * 4u64 + 3u64].to_f64() / 255.0
+            hs += hv
+            hs2 += hv * hv
+            i += 1u64
+        }
+        let hm = hs / (96u64 * 96u64).to_f64()
+        let hstd = std.f64.sqrt(std.f64.max(hs2 / (96u64 * 96u64).to_f64() - hm * hm, 0.0))
+        assert hm > 0.2 && hm < 0.8
+        assert hstd > 0.02
+        assert DETAIL_NORMAL_SIZE == 1024u64 && approx(DETAIL_NORMAL_TILE_M, 32.0, 1.0e-9)
+        assert DETAIL_GROUND_REPEATS == 8u64 && DETAIL_ROCK_REPEATS == 4u64
+        assert png.encode(detail_normal_png(g)).len() > 1000u64
+    }
+}
+
+test "material v4: DEM fixture height hashes pinned and measured v4 rows present" {
+    provide { std.sys.Host } {
+        let hfs = load_dem_fixture("golden_z14_512.f32")?
+        let hfc = load_dem_fixture("chicago_z14_512.f32")?
+        let hfg = heightfield_from_dem_grid(hfs)
+        let hfc2 = heightfield_from_dem_grid(hfc)
+        assert fnv_hf(hfg) == 12492395923984373128u64
+        assert fnv_hf(hfc2) == 17359076287340344659u64
+        let tx = load_text("terrain_measured.json")?
+        assert tx.lines().len() >= 35u64
+    }
+}
+
+test "density grid: from_cells, bilinear query, outside bounds and validity" {
+    let ring = Vec.with_capacity<f64>(8u64)
+    ring.push(0.0); ring.push(0.0); ring.push(200.0); ring.push(0.0)
+    ring.push(200.0); ring.push(200.0); ring.push(0.0); ring.push(200.0)
+    let samples = Vec.with_capacity<DensityCellSample>(1u64)
+    samples.push(DensityCellSample { ring_xz: ring, base_trees_per_ha: 120.0, class: CLASS_TREE })
+    let g = density_from_cells(4u64, 3u64, 0.0, 0.0, 100.0, 120.0, samples)
+    assert density_grid_valid(g)
+    assert g.w == 4u64 && g.h == 3u64
+    assert g.cells.len() == 12u64 && g.classes.len() == 12u64
+    // cells 0 and 1 fully covered -> 1.0; cells 2..3 empty -> 0.0
+    assert approx(g.cells[0u64].to_f64(), 1.0, 1.0e-6)
+    assert approx(g.cells[1u64].to_f64(), 1.0, 1.0e-6)
+    assert g.cells[2u64] == 0.0f32 && g.cells[3u64] == 0.0f32
+    assert g.classes[0u64] == CLASS_TREE && g.classes[1u64] == CLASS_TREE
+    assert g.classes[2u64] == CLASS_NONE
+    // cell centre queries
+    assert approx(density_at(g, 50.0, 50.0).to_f64(), 1.0, 1.0e-6)
+    assert approx(density_at(g, 250.0, 50.0).to_f64(), 0.0, 1.0e-6)
+    // boundary between cell 1 (1.0) and cell 2 (0.0) -> bilinear midpoint 0.5
+    assert density_at(g, 200.0, 50.0) > 0.05f32 && density_at(g, 200.0, 50.0) < 0.95f32
+    assert approx(density_at(g, 200.0, 50.0).to_f64(), 0.5, 0.25)
+    // outside the grid rectangle -> 0 and CLASS_NONE
+    assert density_at(g, -5.0, 50.0) == 0.0f32
+    assert density_at(g, 450.0, 50.0) == 0.0f32
+    assert class_at(g, 50.0, 50.0) == CLASS_TREE
+    assert class_at(g, 250.0, 50.0) == CLASS_NONE
+    assert class_at(g, -5.0, 50.0) == CLASS_NONE
+    assert approx(density_trees_per_ha_at(g, 50.0, 50.0).to_f64(), 120.0, 1.0e-3)
+    // set / clear grid on params
+    let dp = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    let hf = dem_flat(20.0, 17u64, 400.0)
+    let a = tree_density(hf, dp, 50.0, 50.0)
+    let b = tree_density_grid(hf, dp, 50.0, 50.0)
+    assert std.f32.to_bits(a) == std.f32.to_bits(b)
+    let dg = density_from_cells(4u64, 3u64, 0.0, 0.0, 100.0, 120.0, samples2())
+    density_set_grid(mut dp, move dg)
+    let c = tree_density_grid(hf, dp, 50.0, 50.0)
+    assert std.f32.to_bits(a) == std.f32.to_bits(c)
+    density_clear_grid(mut dp)
+    let d = tree_density_grid(hf, dp, 50.0, 50.0)
+    assert std.f32.to_bits(a) == std.f32.to_bits(d)
+}
+
+priv fn samples2() -> Vec<DensityCellSample> {
+    let ring = Vec.with_capacity<f64>(8u64)
+    ring.push(0.0); ring.push(0.0); ring.push(200.0); ring.push(0.0)
+    ring.push(200.0); ring.push(200.0); ring.push(0.0); ring.push(200.0)
+    let samples = Vec.with_capacity<DensityCellSample>(1u64)
+    samples.push(DensityCellSample { ring_xz: ring, base_trees_per_ha: 120.0, class: CLASS_TREE })
+    samples
+}
+
+priv fn rect_ring(x0: f64, z0: f64, x1: f64, z1: f64) -> Vec<f64> {
+    let r = Vec.with_capacity<f64>(8u64)
+    r.push(x0); r.push(z0); r.push(x1); r.push(z0); r.push(x1); r.push(z1); r.push(x0); r.push(z1)
+    r
+}
+
+test "density grid: max-per-cell rule — nested polygons never double count" {
+    // two identical nested tree polygons at base 60 / ref 100: max => 0.6, not 1.0
+    let s = Vec.with_capacity<DensityCellSample>(2u64)
+    s.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 60.0, class: CLASS_TREE })
+    s.push(DensityCellSample { ring_xz: rect_ring(20.0, 10.0, 180.0, 90.0), base_trees_per_ha: 60.0, class: CLASS_TREE })
+    let g = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s)
+    assert std.f64.abs(g.cells[0u64].to_f64() - 0.6) < 0.02
+    assert std.f64.abs(g.cells[1u64].to_f64() - 0.6) < 0.02
+    assert g.classes[0u64] == CLASS_TREE
+
+    // overlapping classes: tree 100 over the left cell, scrub 60 over both cells
+    let s2 = Vec.with_capacity<DensityCellSample>(2u64)
+    s2.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 100.0, 100.0), base_trees_per_ha: 100.0, class: CLASS_TREE })
+    s2.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 60.0, class: CLASS_SCRUB })
+    let g2 = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s2)
+    assert approx(g2.cells[0u64].to_f64(), 1.0, 0.02)
+    assert g2.classes[0u64] == CLASS_TREE
+    assert std.f64.abs(g2.cells[1u64].to_f64() - 0.36) < 0.02
+    assert g2.classes[1u64] == CLASS_SCRUB
+
+    // water polygon: density 0, class water
+    let s3 = Vec.with_capacity<DensityCellSample>(1u64)
+    s3.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 100.0, class: CLASS_WATER })
+    let g3 = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s3)
+    assert g3.cells[0u64] == 0.0f32 && g3.cells[1u64] == 0.0f32
+    assert g3.classes[0u64] == CLASS_WATER
+
+    // grass park (500 * 0.2 = 100) beats a small tree patch (20 * 1.0 = 20) in that cell
+    let s4 = Vec.with_capacity<DensityCellSample>(2u64)
+    s4.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 500.0, class: CLASS_GRASS })
+    s4.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 100.0, 100.0), base_trees_per_ha: 20.0, class: CLASS_TREE })
+    let g4 = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s4)
+    assert g4.classes[0u64] == CLASS_GRASS
+    assert approx(g4.cells[0u64].to_f64(), 1.0, 0.02)
+    // determinism: same inputs give identical cell/class bytes
+    let s5 = Vec.with_capacity<DensityCellSample>(1u64)
+    s5.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 50.0, class: CLASS_TREE })
+    let ga = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s5)
+    let s6 = Vec.with_capacity<DensityCellSample>(1u64)
+    s6.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 50.0, class: CLASS_TREE })
+    let gb = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s6)
+    assert ga.cells[0u64] == gb.cells[0u64] && ga.cells[1u64] == gb.cells[1u64]
+    assert ga.classes[0u64] == gb.classes[0u64]
+}
+
+test "density grid: tree_density_grid identity without grid and multiplication with grid" {
+    let hf = dem_flat(20.0, 17u64, 400.0)
+    let dp = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    let dpg = DensityParams { grove_threshold: -1.0, ..DensityParams.default() }
+    // grid 4x1 over x 0..400: cells 0..1 (0..200) density 1.0, cells 2..3 (200..400) 0.0
+    let samples = samples2()
+    let g = density_from_cells(4u64, 1u64, 0.0, 0.0, 100.0, 120.0, samples)
+    density_set_grid(mut dpg, move g)
+    let any = 0u64
+    let px = 0u64
+    while px < 8u64 {
+        let x = 20.0 + px.to_f64() * 50.0
+        let base = tree_density(hf, dp, x, 50.0)
+        let withg = tree_density_grid(hf, dpg, x, 50.0)
+        if x < 150.0 {
+            // fully covered cell -> equals base (byte-identical)
+            assert std.f32.to_bits(withg) == std.f32.to_bits(base)
+            if base > 0.0f32 { any += 1u64 }
+        } else if x > 260.0 {
+            assert withg == 0.0f32
+        } else if base > 0.0f32 {
+            // bilinear ramp across the 150..250 cell-centre span
+            assert withg < base && withg > 0.0f32
+        }
+        px += 1u64
+    }
+    assert any > 0u64
+    // outside the grid rectangle -> 0 with grid attached
+    assert tree_density_grid(hf, dpg, -50.0, 50.0) == 0.0f32
+    // determinism
+    let a = tree_density_grid(hf, dpg, 50.0, 40.0)
+    let b = tree_density_grid(hf, dpg, 50.0, 40.0)
+    assert std.f32.to_bits(a) == std.f32.to_bits(b)
+    // density_grid_valid rejects malformed grids
+    let bad = DensityGrid { w: 2u64, h: 2u64, origin_x: 0.0, origin_z: 0.0, cell_m: 100.0, cells: Vec.with_capacity<f32>(1u64), classes: Vec.with_capacity<u8>(4u64), ref_trees_per_ha: 100.0 }
+    assert !density_grid_valid(bad)
+}
+
+test "density grid: class mapping and species weights" {
+    assert class_name(CLASS_NONE) == "none" && class_name(CLASS_GRASS) == "grass"
+    assert class_name(CLASS_SCRUB) == "scrub" && class_name(CLASS_TREE) == "tree"
+    assert class_name(CLASS_BUILT) == "built" && class_name(CLASS_WATER) == "water"
+    assert class_name(9u8) == "none"
+    assert class_factor(CLASS_TREE) == 1.0 && class_factor(CLASS_SCRUB) == 0.6
+    assert class_factor(CLASS_GRASS) == 0.2 && class_factor(CLASS_BUILT) == 0.0
+    assert class_factor(CLASS_WATER) == 0.0 && class_factor(CLASS_NONE) == 0.0
+    let wt = class_species_weights(CLASS_TREE)
+    assert approx(wt.broadleaf + wt.conifer + wt.shrub + wt.grass, 1.0, 1.0e-9)
+    assert wt.broadleaf > wt.conifer && wt.conifer > wt.shrub
+    let ws = class_species_weights(CLASS_SCRUB)
+    assert approx(ws.broadleaf + ws.conifer + ws.shrub + ws.grass, 1.0, 1.0e-9)
+    assert ws.shrub > 0.6
+    let wg = class_species_weights(CLASS_GRASS)
+    assert approx(wg.broadleaf + wg.conifer + wg.shrub + wg.grass, 1.0, 1.0e-9)
+    assert wg.grass > 0.8
+    let wb = class_species_weights(CLASS_BUILT)
+    assert wb.broadleaf == 0.0 && wb.conifer == 0.0 && wb.shrub == 0.0 && wb.grass == 0.0
+    let ww = class_species_weights(CLASS_WATER)
+    assert ww.broadleaf == 0.0 && ww.grass == 0.0
+    // grid query returns the cell class weights
+    let s = Vec.with_capacity<DensityCellSample>(1u64)
+    s.push(DensityCellSample { ring_xz: rect_ring(0.0, 0.0, 200.0, 100.0), base_trees_per_ha: 100.0, class: CLASS_TREE })
+    let g = density_from_cells(2u64, 1u64, 0.0, 0.0, 100.0, 100.0, s)
+    let w2 = species_weights_at(g, 50.0, 50.0)
+    assert approx(w2.broadleaf, 0.62, 1.0e-9)
+    let w3 = species_weights_at(g, 450.0, 50.0)
+    assert w3.broadleaf == 0.0 && w3.grass == 0.0
+}
+

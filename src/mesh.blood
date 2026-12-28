@@ -417,12 +417,16 @@ pub fn chunks_verts(chunks: Vec<ChunkMesh>) -> u64 {
 // ---------------------------------------------------------------- texture budget
 
 /// Raw/mip texture memory estimate for a ring ladder (RGBA8 maps).
-/// `albedo_bytes + normal_bytes + orm_bytes` is what gpu3d v0.13 uploads for
-/// material v3 (roughness is also packed into the normal map alpha byte);
+/// `albedo_bytes + normal_bytes + orm_bytes` is what gpu3d v0.13+ uploads for
+/// material v3/v4 (roughness is also packed into the normal map alpha byte);
 /// `roughness_extra_bytes` is the separate roughness map when a consumer
-/// uploads it too; `detail_overlay_bytes` is the extra 512² world-UV detail
-/// overlay tile (`DETAIL_OVERLAY_SIZE² * 4` = 1.0 MiB) and the
+/// uploads it too; `detail_overlay_bytes` is the legacy 512² world-UV luma
+/// detail overlay tile (`DETAIL_OVERLAY_SIZE² * 4` = 1.0 MiB) and the
 /// `upload_with_detail*` fields fold it into the upload totals.
+/// v0.4.0 adds the 2 × 1024² detail normal+height tiles (gpu3d v0.14 slot 9
+/// normal mode + parallax alpha, `detail_normal_bytes` = 2 × 4 MiB = 8.0 MiB,
+/// replacing the 1 MiB luma overlay): runtime terrain base level is
+/// `upload_with_detail_normal_bytes` = 36.0 + 8.0 = **44.0 MiB**.
 @derive(Copy, Eq)
 pub struct TexBudget {
     pub albedo_bytes: u64
@@ -435,6 +439,9 @@ pub struct TexBudget {
     pub detail_overlay_bytes: u64
     pub upload_with_detail_bytes: u64
     pub upload_with_detail_mip_bytes: u64
+    pub detail_normal_bytes: u64
+    pub upload_with_detail_normal_bytes: u64
+    pub upload_with_detail_normal_mip_bytes: u64
 }
 
 /// Texture memory budget for `specs` (raw RGBA8 sizes; mips add 1/3).
@@ -447,6 +454,7 @@ pub fn lod_texture_budget(specs: Vec<RingSpec>) -> TexBudget {
     let upload = one_map * 3u64
     let upload_mip = upload + upload / 3u64
     let detail = DETAIL_OVERLAY_SIZE * DETAIL_OVERLAY_SIZE * 4u64
+    let detail_n = DETAIL_NORMAL_SIZE * DETAIL_NORMAL_SIZE * 4u64 * 2u64
     TexBudget {
         albedo_bytes: one_map,
         normal_bytes: one_map,
@@ -458,5 +466,8 @@ pub fn lod_texture_budget(specs: Vec<RingSpec>) -> TexBudget {
         detail_overlay_bytes: detail,
         upload_with_detail_bytes: upload + detail,
         upload_with_detail_mip_bytes: upload_mip + detail + detail / 3u64,
+        detail_normal_bytes: detail_n,
+        upload_with_detail_normal_bytes: upload + detail_n,
+        upload_with_detail_normal_mip_bytes: upload_mip + detail_n + detail_n / 3u64,
     }
 }

@@ -1,27 +1,26 @@
-# Known issues — terrain v0.3.0
+# Known issues — terrain v0.4.0
 
 ## Burn-down status (2026-12-27)
 
-18 KI rows (KI-1..KI-18) — 0 open, 18 accepted/documented.
-Version v0.3.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
-`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **36/36 passed**,
+26 KI rows (KI-1..KI-26) — 0 open, 26 accepted/documented.
+Version v0.4.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
+`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **48/48 passed**,
 release measurements in `tests/fixtures/terrain_measured.json` and
-`tests/fixtures/dem/NOTES.md`. v0.3.0 adds the **real-DEM heightfield path**
-(`DemGrid` → `heightfield_from_dem_grid`, absolute metres, `base_elevation`/
-`relief_m`, optional ≤1 m micro-detail; Chicago/Golden fixtures), per-chunk
-**ORM** maps (`orm_rgba`, `chunk_orm_png`), the 512² tileable **detail
-overlay** (gpu3d v0.13 slot 9 luma, 32 m world tile), the **far ring
-512 seg × 48 rows** + mid ring 320 × 32 (105,376 tris / 54,149 verts), and
-**kerb / sidewalk ribbons + `offset_polyline`** (shared guarded smoothing).
-Procedural heightfield, `drape_road`, placement and all v0.2 APIs/tests are
-kept; v0.2 chunk PNG hashes (albedo/normal/rough) are unchanged. The v0.1.0
-scratch render sheet (gpu3d v0.12 material v2, flora v0.4.0 trees) remains
-the visual-probe record (`~/.hermes/cache/scratch/wave9-terrain-render/out/`);
-no v0.3 scratch render was produced (vision belongs to app Phase 5/6).
+`tests/fixtures/NOTES.md`. v0.4.0 is Wave 11 Phase 4b: **material v4** — 7
+CC0-derived 512² tileable PBR materials (Poly Haven, CC0; procedural stamp
+generator kept as fallback), bake-time splat with slope/altitude/curvature/
+flow masks, triplanar cliff projection, DEM cavity AO, macro/meso/micro
+variation, heights byte-identical; 2 × 1024² detail normal+height tiles for
+gpu3d v0.14 slot 9 + parallax; **DensityGrid** (`density_from_cells` max-per-
+cell rule, `density_set_grid`, `density_at`, `class_at`, `species_weights_at`,
+`tree_density_grid`); z16 inset NOT implemented (source dead). Runtime terrain
+base 44.0 MiB (36 chunk + 8 detail); material tiles 21 MiB build-time only.
+v0.2/v0.3 APIs (`bake_chunk_material`, chunk PNG helpers, detail luma overlay,
+roads, ribbons, placement) unchanged and their tests still green.
 
 ### Open (0)
 
-### Accepted / documented (18)
+### Accepted / documented (26)
 
 - **KI-1 — Analytic erosion approximation, not a physical solver.**
   Shaping is domain-warped fBm + ridged multifractal (`ridge_mix`), high-
@@ -75,6 +74,10 @@ no v0.3 scratch render was produced (vision belongs to app Phase 5/6).
   pattern, but filtering/tiling differ at ring boundaries (subtle splat
   discontinuity possible on flat uniform ground). Accepted for v0.1; a shared
   detail atlas or triplanar detail pass is future work (Wave 9 next pass).
+  **Partially superseded in v0.4.0:** `bake_chunk_material_v4` adds bake-time
+  triplanar cliff projection (rock/scree on steep texels), tile-sampled
+  materials and band-limited world-anchored micro bands; polar mapping and
+  per-chunk seams remain (see KI-20, KI-25).
 - **KI-6 — Roads: simple markings, spline overshoot, no cut/fill.**
   `drape_road` produces one flush ribbon (5 columns: shoulder/edge/centre/
   edge/shoulder) with no embankment cut, retaining wall, bridge, tunnel or
@@ -210,6 +213,10 @@ no v0.3 scratch render was produced (vision belongs to app Phase 5/6).
   std 0.0823. One global tile serves all rings/materials (no per-material
   overlay atlas), and its grazing-band benefit (+68 % far std in the spike
   probe) has not been re-verified in a GPU render inside this library.
+  **Superseded in v0.4.0** by the 2 × 1024² detail normal+height tiles
+  (`detail_normal_tile` / `detail_tile_from_materials`, `detail_normal_png`,
+  gpu3d v0.14 slot 9 normal mode); the luma API stays for v0.3 consumers
+  (see KI-25).
 - **KI-17 — Kerb/sidewalk ribbons: limits and guarded smoothing.**
   `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` are open cross-section strips
   with no end caps, no intersections, no cut/fill or retaining walls, and no
@@ -235,3 +242,119 @@ no v0.3 scratch render was produced (vision belongs to app Phase 5/6).
   `kerb_ribbon_mesh`/`sidewalk_ribbon_mesh`, or add capped corner fan tris
   app-side; the library ships only the continuous strips and
   `offset_polyline`. Recorded as a documented skip rather than a silent gap.
+- **KI-19 — Material tiles are CC0-derived with documented tone calibration, not raw PBR.**
+  The 7 512² tiles in `tests/fixtures/materials/` come from 7 Poly Haven
+  photogrammetry sets (CC0 1.0; leafy_grass, grass_ground, farm_soil,
+  rocks_ground_03, rock_face_03, rock_ground, snow_02) rasterised by
+  `scripts/gen_material_tiles.py` (Pillow + numpy, network at generation only;
+  URLs + sha256 pinned in `scripts/material_sources.json`). Each tile is
+  **tone-calibrated**: chroma scaled about luma to a target mean saturation,
+  exposure gained to a target mean luma, normal XY scaled per material and
+  renormalised (weak grass/dry/soil/snow boosted 1.5–2.1×, harsh rock tamed
+  0.8×), ORM R is a height-cavity AO derived from the displacement map (box
+  blur r=8 / 0.22 · 0.70, clamp 0.35..1; the source AO map is unused), G is the
+  source roughness, B=0; height (normal A) is the p1..p99 displacement stretch;
+  green inverted (GL +Y up → library v-down). So albedo/roughness/AO are not
+  physical measurements and highlight/shadow response is not photometric.
+  Vision (1:1 2×2 sheets, honest): grass 3/5, dry 3/5, soil 3/5, scree 4/5,
+  rock 3/5, gravel 4/5, snow 3/5 (~3.3 avg; procedural fallback ~1.7/5) —
+  mid-grade rather than high-end: remaining complaints are fine-noise static on
+  grass/soil, soft ORM contrast and large-motif repetition of rock/snow at 2×2.
+  The procedural `mat_tile_new` generator stays as the offline fallback and
+  art-quality benchmark. Re-baking needs network + dev deps; tests read the
+  committed PNGs only.
+- **KI-20 — Triplanar cliff projection is a mechanism that is numerically neutral on Golden.**
+  `bake_chunk_material_v4` switches rock/scree sampling to (x,h)/(z,h) planes
+  on texels with `slope >= cliff_slope` (weight `w_cliff`, blended by |n.x|,
+  |n.z|). On the delivered Golden ladder cliffs (>30°) exist only in rings 3–4
+  (1.1 % / 9.8 % of texels) where the texel footprint is 8–33 m against the 8 m
+  rock tile, so the tile mip collapses and v4-with/without-triplanar output is
+  effectively identical (spike 0e: identical probe numbers; cliff/flat
+  high-frequency luma 0.62–0.68 ≤ 1.5; grazing stretch 1.00–1.04). A synthetic
+  35° plane does switch (along-slope energy +61 %). Height-plane u coordinate
+  uses raw world height `hgt / tile_m` (seamless only if height crosses a tile
+  multiple away from a visible cliff). No vertex-space triplanar, no slope-aware
+  normal blending beyond the 0.10 blend band; the cliff slopes still come from
+  the chunk normal map. Do not expect a visual gain on Golden's ring 3–4.
+- **KI-21 — Flow and curvature masks are DEM-derived approximations, not hydrology.**
+  `surface_maps(hf)` computes 3×3 Laplacian curvature (clamped borders),
+  cavity AO `1 − 0.55·clamp(curv/1.10)` (0.40..1, mean 0.980 Golden / 0.998
+  Chicago), a single-receiver D8 steepest-descent accumulation (ties/edges
+  clamped, topological queue, log-normalised `log2(1+acc)/log2(1+2500)`) and
+  two periodic 96² macro grids (~900 m / ~420 m wavelength). No rainfall,
+  soil, infiltration, multi-flow, depression filling or erosion; flow feeds
+  only soil/gravel splat weights and is suppressed on slopes > 0.16. Cost
+  40–41 ms release on the 1024² DEM fixtures. Heights are never written.
+- **KI-22 — Macro/meso/micro variation frequencies are fixed world-space rules.**
+  `bake_chunk_material_v4` multiplies albedo by macro (0.12 at 900/420 m),
+  meso (noise at 60/18/6 m; 0.26/0.20/0.14) and band-limited micro bands
+  (10/3.4/1.2/0.5 m, each faded with `smoothstep(2·foot, 4·foot, λ)` so rings
+  do not jump frequency), plus a mild warm/cool tint (0.12/0.06). Strengths are
+  parameters (`macro_strength`, `meso_strength`, `micro_strength`), not per-biome
+  or per-material; no seasonal/snow-depth modulation; no slope-aligned strata
+  shift beyond the rock tile's own bedding.
+- **KI-23 — z16 near-inset DEM NOT implemented (source dead).**
+  Wave 11 spike 0e measured Mapzen terrarium `s3.amazonaws.com/elevation-tiles-
+  prod/terrarium/16/{x}/{y}.png` → HTTP 404 for Chicago (16/16815/24357),
+  Golden (16/13613/24868) and SF; z15 = 200 (max zoom 15). z16 would have
+  spanned 455 m / 1.78 m posts (Chicago), 470 m / 1.84 m (Golden), 6 tiles for
+  ±300 m. z15 fallback seats within 0.004 m Chicago / 0.085 m Golden vs z14 but
+  adds only +2–3 % 30 m high-pass relief and would need a composite near
+  heightfield (512² ±300 m = 1.17 m posts, 1 MiB) threaded through every
+  `height_at` user. Dropped from Decision 8; no inset ring, mesh change or
+  `heightfield_from_dem_grid` near path exists. If near relief is needed later,
+  use `dem_micro_detail` (≤ 1 m, existing) or add a composite heightfield as a
+  separate change.
+- **KI-24 — DensityGrid is a coarse cover-class/density raster, not a scatter model.**
+  `DensityGrid` stores one normalised tree density (`trees_per_ha /
+  ref_trees_per_ha`, default ref from caller) and one `CLASS_*` (0 none, 1
+  grass, 2 scrub, 3 tree, 4 built, 5 water) per cell — no fractional class mix,
+  no `veg_fraction`/`mean_crown_m` fields yet. `density_from_cells` estimates
+  each sample's cell coverage with a 5×5 sub-cell point-in-polygon test (no
+  exact polygon-cell clipping), applies `class_factor` (tree 1.0, scrub 0.6,
+  grass 0.2, built/water/none 0) and takes the **max** candidate per sample per
+  cell (never sums nested polygons; class = winner, or largest-coverage class
+  when all candidates are zero). O(cells × samples × 25). `density_at` is
+  bilinear between cell centres and returns 0 outside the grid rectangle (the
+  grid extent therefore bounds scatter unless the caller pads it);
+  `class_at` is nearest-cell (no interpolation); species weights are a fixed
+  per-class table (tree 0.62/0.26/0.10/0.02, scrub 0.10/0.05/0.65/0.20, grass
+  0/0/0.10/0.90, built/water/none zero) shared with flora v0.7.0
+  `species_mix_for(class, cell)`. `tree_density_grid` multiplies `tree_density`
+  (grove gate still applies) by the grid term and equals `tree_density`
+  byte-identically when `params.grid` is `.None`. API note: `DensityParams`
+  gained a `grid: Option<DensityGrid>` field — struct-literal consumers must
+  add `grid: .None` (or use `DensityParams.default()`); `density_set_grid`
+  takes `mut params` + `move grid`.
+- **KI-25 — Detail normal tiles: 32 m world tile, no parallax on world-UV, art is mid-grade.**
+  2 × 1024² RGBA8 normal+height tiles (8.0 MiB base; 10.67 MiB with mips;
+  replacing the 1 MiB luma overlay → +7 MiB, terrain runtime 44.0 MiB) for
+  gpu3d v0.14 slot 9 `detail_normal = true`; alpha is normalised height
+  (0.5-centred) but gpu3d parallax only runs on mesh-UV surfaces (facade), not
+  world-UV terrain, so terrain gets normal perturbation only. Tiles cover 32 m
+  (`DETAIL_NORMAL_TILE_M`): ground blends grass+soil at 8 repeats (4 m),
+  rock repeats 4× (8 m), both sampled at the material mip matching the 3.1 cm
+  output texel. Committed art is generated in Python from the CC0 tiles
+  (detail_ground 2,093,213 B, detail_rock 683,956 B); `detail_tile_from_*
+  materials` is the pure Blood rebuild path (bilinear + periodic 4-cell mask,
+  not byte-identical to the Lanczos fixtures). Vision at 1:1 crops: rock normal
+  3/5 / height 2/5 (coherent facets, visible cell repetition at 4×4), ground
+  normal 2/5 / height 1/5 (fine grain/fizz rather than readable tufts — the
+  4 m repeat is the material's true world scale; chunk bake + world micro bands
+  break it up in-scene). No mips/aniso upload code here — the app must upload
+  with `texture_mip(..., mipmaps=true, aniso=true)`; `detail_strength` 0.5–0.7
+  and `detail_scale` 32 recommended. No per-biome detail tile. Scratch
+  software-lit sheet (wave11-t4-shot): Golden 2/5 → 3/5 with detail normal,
+  Chicago 1/5 → 2/5 (bare harness, no shadows/specular/AO; detail reads as
+  grain in the proxy) — see `tests/fixtures/NOTES.md`.
+- **KI-26 — Material tiles are build-time only; the library never uploads them.**
+  7 × 3 × 512² RGBA8 = 22,020,096 B (21.0 MiB raw; 15 MB PNG committed under
+  `tests/fixtures/materials/`); runtime terrain base level is 44.0 MiB (36 MiB
+  chunk albedo/normal/ORM + 8 MiB detail normal tiles), 61.5 MB with +33 % mips.
+  `mat_set_from_tiles` builds box-filtered mip chains in memory (baker only);
+  `mat_set_new` is the procedural fallback (48²-test size, 512² shipping);
+  `mat_set_bytes` reports base-level bytes. `gen_material_tiles.py` needs
+  network + Pillow + numpy and is documented dev-only — tests never run it;
+  the example exits 1 if the committed tile PNGs are missing. Re-baking with
+  different sources requires re-running the script and updating
+  `materials/SOURCES.md` + the fixture tests' pinned hashes.

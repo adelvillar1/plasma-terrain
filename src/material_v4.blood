@@ -1,0 +1,1798 @@
+/// Wave 11 terrain material system v4: 7 tileable PBR materials (procedural
+/// stamp generator as the offline/fallback source, CC0 scanned Poly Haven
+/// tiles loaded through `mat_set_from_tiles`), bake-time splat with slope /
+/// altitude / curvature / flow masks, triplanar cliff projection, DEM cavity
+/// AO, macro + meso + band-limited micro variation, and 1024² detail tiles in
+/// gpu3d v0.14 slot-9 normal+height mode. Heights are never modified (KI-14).
+/// Pure pixel code, deterministic; PNG encoding goes through `png`.
+namespace terrain
+
+// ---------------------------------------------------------------- kinds
+
+/// Material kind index: grass.
+pub const MAT_GRASS: u64 = 0u64
+/// Material kind index: dry / dormant grass.
+pub const MAT_DRY: u64 = 1u64
+/// Material kind index: bare soil.
+pub const MAT_SOIL: u64 = 2u64
+/// Material kind index: scree / loose rock fragments.
+pub const MAT_SCREE: u64 = 3u64
+/// Material kind index: rock / cliff.
+pub const MAT_ROCK: u64 = 4u64
+/// Material kind index: gravel.
+pub const MAT_GRAVEL: u64 = 5u64
+/// Material kind index: snow.
+pub const MAT_SNOW: u64 = 6u64
+/// Number of material kinds (7).
+pub const MAT_COUNT: u64 = 7u64
+
+/// World size (metres) covered by one repeat of each material tile.
+pub fn mat_tile_m(kind: u64) -> f64 {
+    if kind == MAT_GRASS { 4.0 }
+    else if kind == MAT_DRY { 4.0 }
+    else if kind == MAT_SOIL { 3.0 }
+    else if kind == MAT_SCREE { 5.0 }
+    else if kind == MAT_ROCK { 8.0 }
+    else if kind == MAT_GRAVEL { 2.5 }
+    else { 6.0 }
+}
+
+/// Micro-relief amplitude (metres) encoded around 0.5 in the height alpha.
+pub fn mat_height_amp_m(kind: u64) -> f64 {
+    if kind == MAT_GRASS { 0.050 }
+    else if kind == MAT_DRY { 0.045 }
+    else if kind == MAT_SOIL { 0.040 }
+    else if kind == MAT_SCREE { 0.075 }
+    else if kind == MAT_ROCK { 0.130 }
+    else if kind == MAT_GRAVEL { 0.022 }
+    else { 0.070 }
+}
+
+/// Normal-map slope multiplier per material (band-limits micro relief).
+pub fn mat_normal_scale(kind: u64) -> f64 {
+    if kind == MAT_GRASS { 0.55 }
+    else if kind == MAT_DRY { 0.50 }
+    else if kind == MAT_SOIL { 0.65 }
+    else if kind == MAT_SCREE { 0.75 }
+    else if kind == MAT_ROCK { 0.80 }
+    else if kind == MAT_GRAVEL { 0.80 }
+    else { 0.60 }
+}
+
+/// Material display name (`"grass"`, `"dry"`, `"soil"`, `"scree"`, `"rock"`,
+/// `"gravel"`, `"snow"`); unknown kinds return `"snow"`.
+pub fn mat_name(kind: u64) -> str {
+    if kind == MAT_GRASS { "grass" }
+    else if kind == MAT_DRY { "dry" }
+    else if kind == MAT_SOIL { "soil" }
+    else if kind == MAT_SCREE { "scree" }
+    else if kind == MAT_ROCK { "rock" }
+    else if kind == MAT_GRAVEL { "gravel" }
+    else { "snow" }
+}
+
+// ---------------------------------------------------------------- periodic primitives
+
+priv fn pmod(a: i64, p: i64) -> i64 {
+    let r = a % p
+    if r < 0i64 { r + p } else { r }
+}
+
+/// Periodic value noise on a `cells_x` x `cells_y` lattice over the unit tile.
+pub fn pnoise(seed: u64, u: f64, v: f64, cells_x: i64, cells_y: i64) -> f64 {
+    let pu = u * cells_x.to_f64()
+    let pv = v * cells_y.to_f64()
+    let uf = std.f64.floor(pu)
+    let vf = std.f64.floor(pv)
+    let iu = uf.to_i64()
+    let iv = vf.to_i64()
+    let tu = pu - uf
+    let tv = pv - vf
+    let su = tu * tu * tu * (tu * (tu * 6.0 - 15.0) + 10.0)
+    let sv = tv * tv * tv * (tv * (tv * 6.0 - 15.0) + 10.0)
+    let x0 = pmod(iu, cells_x)
+    let x1 = pmod(iu + 1i64, cells_x)
+    let z0 = pmod(iv, cells_y)
+    let z1 = pmod(iv + 1i64, cells_y)
+    let a = hash2i(x0, z0, seed)
+    let b = hash2i(x1, z0, seed)
+    let c = hash2i(x0, z1, seed)
+    let d = hash2i(x1, z1, seed)
+    let ab = a + (b - a) * su
+    let cd = c + (d - c) * su
+    ab + (cd - ab) * sv
+}
+
+/// Periodic fBm on the unit tile: `octaves` octaves from `base_cells` doubling.
+pub fn pfbm(seed: u64, u: f64, v: f64, base_cells: i64, octaves: u64) -> f64 {
+    let sum = 0.0
+    let amp = 1.0
+    let norm = 0.0
+    let cells = base_cells
+    let i = 0u64
+    while i < octaves {
+        sum += pnoise(seed_stream(seed, i), u, v, cells, cells) * amp
+        norm += amp
+        cells *= 2i64
+        amp *= 0.5
+        i += 1u64
+    }
+    sum / norm
+}
+
+/// Anisotropic periodic fBm (independent cell counts per axis).
+pub fn pfbm_aniso(seed: u64, u: f64, v: f64, cx: i64, cy: i64, octaves: u64) -> f64 {
+    let sum = 0.0
+    let amp = 1.0
+    let norm = 0.0
+    let i = 0u64
+    let mx = cx
+    let my = cy
+    while i < octaves {
+        sum += pnoise(seed_stream(seed, i), u, v, mx, my) * amp
+        norm += amp
+        mx = mx * 2i64
+        my = my * 2i64
+        amp *= 0.5
+        i += 1u64
+    }
+    sum / norm
+}
+
+priv struct Worley {
+    f1: f64
+    f2: f64
+    id: f64
+    cx: f64
+    cy: f64
+}
+
+/// Periodic Worley/cellular noise: (f1, f2, per-cell hash, offset vector).
+/// `angular > 0` blends Euclidean with an L1-ish angular metric so rock
+/// fragments read fractured rather than round.
+priv fn pworley(seed: u64, u: f64, v: f64, cells_x: i64, cells_y: i64, angular: f64) -> Worley {
+    let x = u * cells_x.to_f64()
+    let y = v * cells_y.to_f64()
+    let ix = std.f64.floor(x).to_i64()
+    let iy = std.f64.floor(y).to_i64()
+    let f1 = 1.0e9
+    let f2 = 1.0e9
+    let id = 0.0
+    let cx0 = 0.0
+    let cy0 = 0.0
+    let j = -1i64
+    while j <= 1i64 {
+        let i = -1i64
+        while i <= 1i64 {
+            let gx = ix + i
+            let gy = iy + j
+            let wx = pmod(gx, cells_x)
+            let wy = pmod(gy, cells_y)
+            let h1 = hash2i(wx, wy, seed)
+            let h2 = hash2i(wx, wy, seed_stream(seed, 77u64))
+            let h3 = hash2i(wx, wy, seed_stream(seed, 91u64))
+            let px = gx.to_f64() + 0.5 + (h1 - 0.5) * 0.86
+            let py = gy.to_f64() + 0.5 + (h2 - 0.5) * 0.86
+            let dx = std.f64.abs(x - px)
+            let dy = std.f64.abs(y - py)
+            let de = std.f64.sqrt(dx * dx + dy * dy)
+            let da = std.f64.max(dx, dy) * 0.70 + (dx + dy) * 0.30
+            let d = de + (da - de) * angular
+            if d < f1 {
+                f2 = f1
+                f1 = d
+                id = h3
+                cx0 = x - px
+                cy0 = y - py
+            } else if d < f2 {
+                f2 = d
+            }
+            i += 1i64
+        }
+        j += 1i64
+    }
+    Worley { f1: f1, f2: f2, id: id, cx: cx0, cy: cy0 }
+}
+
+// ---------------------------------------------------------------- palette
+
+priv fn m4_mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let k = clamp_f64(t, 0.0, 1.0)
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
+priv fn m4_scale3(a: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] * f, a[1] * f, a[2] * f]
+}
+
+priv fn c_g_deep() -> [f64; 3] { [0.322, 0.372, 0.258] }
+priv fn c_g_mid() -> [f64; 3] { [0.424, 0.472, 0.340] }
+priv fn c_g_olive() -> [f64; 3] { [0.502, 0.526, 0.386] }
+priv fn c_g_pale() -> [f64; 3] { [0.586, 0.590, 0.442] }
+priv fn c_dry() -> [f64; 3] { [0.592, 0.560, 0.420] }
+priv fn c_straw() -> [f64; 3] { [0.694, 0.654, 0.500] }
+priv fn c_dry_brown() -> [f64; 3] { [0.482, 0.430, 0.316] }
+priv fn c_soil_dark() -> [f64; 3] { [0.396, 0.340, 0.276] }
+priv fn c_soil_light() -> [f64; 3] { [0.514, 0.448, 0.360] }
+priv fn c_rock_dark() -> [f64; 3] { [0.248, 0.236, 0.216] }
+priv fn c_rock_light() -> [f64; 3] { [0.428, 0.400, 0.358] }
+priv fn c_strata_warm() -> [f64; 3] { [0.474, 0.408, 0.330] }
+priv fn c_strata_cool() -> [f64; 3] { [0.366, 0.374, 0.370] }
+priv fn c_scree() -> [f64; 3] { [0.420, 0.394, 0.350] }
+priv fn c_crack_dark() -> [f64; 3] { [0.182, 0.170, 0.154] }
+priv fn c_gravel_dark() -> [f64; 3] { [0.372, 0.346, 0.300] }
+priv fn c_gravel_light() -> [f64; 3] { [0.486, 0.458, 0.402] }
+priv fn c_snow_shade() -> [f64; 3] { [0.796, 0.826, 0.866] }
+priv fn c_snow_base() -> [f64; 3] { [0.872, 0.896, 0.926] }
+priv fn c_snow_hi() -> [f64; 3] { [0.940, 0.952, 0.966] }
+
+// ---------------------------------------------------------------- scatter canvas
+
+/// Per-tile working canvas: height in metres, linear albedo and roughness.
+pub struct TileCanvas {
+    pub n: u64
+    pub hr: Vec<f32>
+    pub cr: Vec<f32>
+    pub cg: Vec<f32>
+    pub cb: Vec<f32>
+    pub rough: Vec<f32>
+}
+
+priv fn m4_rnd(seed: u64, i: u64, k: u64) -> f64 {
+    hash2i(i.to_i64(), k.to_i64(), seed)
+}
+
+priv fn canvas_new(n: u64) -> TileCanvas {
+    let count = n * n
+    let hr = Vec.with_capacity<f32>(count)
+    let cr = Vec.with_capacity<f32>(count)
+    let cg = Vec.with_capacity<f32>(count)
+    let cb = Vec.with_capacity<f32>(count)
+    let rough = Vec.with_capacity<f32>(count)
+    let i = 0u64
+    while i < count {
+        hr.push(0.0f32)
+        cr.push(0.0f32)
+        cg.push(0.0f32)
+        cb.push(0.0f32)
+        rough.push(0.9f32)
+        i += 1u64
+    }
+    TileCanvas { n: n, hr: hr, cr: cr, cg: cg, cb: cb, rough: rough }
+}
+
+/// Stamps a (possibly rotated, elongated, angular) blob centred at pixel
+/// `(cx, cy)` with radii `(ra, rb)` px. `blend == 1` is height-max replace
+/// (stones: the taller surface wins, soft edges); `blend == 0` is alpha-over
+/// with additive micro height (blades, tufts, stains). Periodic in both axes.
+priv fn stamp(
+    mut c: TileCanvas, cx: f64, cy: f64, ra: f64, rb: f64, ang: f64,
+    col_r: f64, col_g: f64, col_b: f64, rough_v: f64,
+    h0: f64, tilt: f64, tx: f64, ty: f64, blend: u64, angular: f64, sharp: f64, alpha: f64,
+) {
+    let n = c.n
+    let nn = n.to_i64()
+    let cosv = std.f64.cos(ang)
+    let sinv = std.f64.sin(ang)
+    let rr = std.f64.max(ra, rb) + 1.5
+    let x0 = std.f64.floor(cx - rr).to_i64()
+    let x1 = std.f64.floor(cx + rr).to_i64()
+    let y0 = std.f64.floor(cy - rr).to_i64()
+    let y1 = std.f64.floor(cy + rr).to_i64()
+    let py = y0
+    while py <= y1 {
+        let px = x0
+        while px <= x1 {
+            let dx = px.to_f64() + 0.5 - cx
+            let dy = py.to_f64() + 0.5 - cy
+            let u = (dx * cosv + dy * sinv) / ra
+            let v = (-dx * sinv + dy * cosv) / rb
+            let au = std.f64.abs(u)
+            let av = std.f64.abs(v)
+            let eu = std.f64.sqrt(u * u + v * v)
+            let ang_d = std.f64.max(au, av) * 0.72 + (au + av) * 0.28
+            let d = eu + (ang_d - eu) * angular
+            if d < 1.0 {
+                let q0 = 1.0 - d * d
+                let plateau = smoothstep(1.0, 0.74, d)
+                let q = q0 + (plateau - q0) * sharp
+                let i = pmod(py, nn).to_u64() * n + pmod(px, nn).to_u64()
+                let shade = 1.0 + tilt * (u * tx + v * ty)
+                let nr = col_r * shade
+                let ng = col_g * shade
+                let nb = col_b * shade
+                if blend == 1u64 {
+                    let hcur = c.hr[i].to_f64()
+                    let hnew = h0 * q
+                    if hnew > hcur {
+                        let m = smoothstep(0.0, 0.20, 1.0 - d)
+                        c.hr[i] = (hcur + (hnew - hcur) * m).to_f32()
+                        c.cr[i] = (c.cr[i].to_f64() + (nr - c.cr[i].to_f64()) * m).to_f32()
+                        c.cg[i] = (c.cg[i].to_f64() + (ng - c.cg[i].to_f64()) * m).to_f32()
+                        c.cb[i] = (c.cb[i].to_f64() + (nb - c.cb[i].to_f64()) * m).to_f32()
+                        c.rough[i] = (c.rough[i].to_f64() + (rough_v - c.rough[i].to_f64()) * m).to_f32()
+                    }
+                } else {
+                    let a = alpha * smoothstep(1.0, 0.70, d)
+                    c.cr[i] = (c.cr[i].to_f64() + (nr - c.cr[i].to_f64()) * a).to_f32()
+                    c.cg[i] = (c.cg[i].to_f64() + (ng - c.cg[i].to_f64()) * a).to_f32()
+                    c.cb[i] = (c.cb[i].to_f64() + (nb - c.cb[i].to_f64()) * a).to_f32()
+                    c.rough[i] = (c.rough[i].to_f64() + (rough_v - c.rough[i].to_f64()) * a).to_f32()
+                    c.hr[i] = (c.hr[i].to_f64() + h0 * q * a).to_f32()
+                }
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn g_col(seed: u64, i: u64) -> [f64; 3] {
+    let t = m4_rnd(seed, i, 3u64)
+    let c0 = m4_mix3(c_g_deep(), c_g_mid(), smoothstep(0.16, 0.50, t))
+    let c1 = m4_mix3(c0, c_g_olive(), smoothstep(0.50, 0.82, t))
+    let c2 = m4_mix3(c1, c_g_pale(), smoothstep(0.82, 1.0, t) * 0.7)
+    let straw = m4_rnd(seed, i, 4u64)
+    let c3 = if straw > 0.92 { m4_mix3(c2, m4_mix3(c_dry(), c_straw(), m4_rnd(seed, i, 5u64)), 0.78) } else { c2 }
+    m4_scale3(c3, 0.80 + 0.40 * m4_rnd(seed, i, 6u64))
+}
+
+priv fn dry_col(seed: u64, i: u64) -> [f64; 3] {
+    let t = m4_rnd(seed, i, 3u64)
+    let c0 = m4_mix3(c_dry(), c_straw(), smoothstep(0.10, 0.80, t))
+    let c1 = m4_mix3(c0, c_dry_brown(), smoothstep(0.72, 1.0, m4_rnd(seed, i, 4u64)) * 0.55)
+    let grey = m4_rnd(seed, i, 5u64)
+    let c2 = if grey > 0.82 { m4_mix3(c1, c_soil_light(), 0.35) } else { c1 }
+    m4_scale3(c2, 0.80 + 0.38 * m4_rnd(seed, i, 6u64))
+}
+
+priv fn gravel_col(seed: u64, i: u64) -> [f64; 3] {
+    let t = m4_rnd(seed, i, 3u64)
+    let c0 = m4_mix3(c_gravel_dark(), c_gravel_light(), t)
+    let c1 = m4_mix3(c0, c_strata_warm(), m4_rnd(seed, i, 4u64) * 0.40)
+    let c2 = m4_mix3(c1, c_rock_light(), smoothstep(0.78, 1.0, m4_rnd(seed, i, 5u64)) * 0.5)
+    m4_scale3(c2, 0.86 + 0.30 * m4_rnd(seed, i, 6u64))
+}
+
+priv fn scree_col(seed: u64, i: u64) -> [f64; 3] {
+    let t = m4_rnd(seed, i, 3u64)
+    let c0 = m4_mix3(c_rock_dark(), c_rock_light(), 0.18 + 0.72 * t)
+    let c1 = m4_mix3(c0, c_strata_warm(), m4_rnd(seed, i, 4u64) * 0.36)
+    let c2 = m4_mix3(c1, c_strata_cool(), m4_rnd(seed, i, 5u64) * 0.30)
+    m4_scale3(c2, 0.86 + 0.30 * m4_rnd(seed, i, 6u64))
+}
+
+priv fn soil_col(seed: u64, i: u64) -> [f64; 3] {
+    let t = m4_rnd(seed, i, 3u64)
+    let c0 = m4_mix3(c_soil_dark(), c_soil_light(), t)
+    m4_scale3(c0, 0.88 + 0.26 * m4_rnd(seed, i, 6u64))
+}
+
+/// Paints the base surface for one material kind into the canvas.
+priv fn canvas_base(mut c: TileCanvas, kind: u64, seed: u64) {
+    let n = c.n
+    let count = n * n
+    let s1 = seed_stream(seed, 21u64)
+    let s2 = seed_stream(seed, 22u64)
+    let s3 = seed_stream(seed, 23u64)
+    let s4 = seed_stream(seed, 24u64)
+    let k = 0u64
+    while k < count {
+        let ix = k % n
+        let iy = k / n
+        let u = (ix.to_f64() + 0.5) / n.to_f64()
+        let v = (iy.to_f64() + 0.5) / n.to_f64()
+        let grain = pnoise(s4, u, v, 220i64, 220i64) - 0.5
+        if kind == MAT_GRASS {
+            let t = pfbm(s1, u, v, 7i64, 3u64)
+            let col = m4_mix3(m4_scale3(c_soil_dark(), 0.70), m4_scale3(c_g_deep(), 0.72), smoothstep(0.25, 0.80, t))
+            let f = 0.90 + 0.20 * pnoise(s2, u, v, 180i64, 180i64)
+            c.cr[k] = (col[0] * f).to_f32()
+            c.cg[k] = (col[1] * f).to_f32()
+            c.cb[k] = (col[2] * f).to_f32()
+            c.hr[k] = (-0.018 + 0.012 * (t - 0.5)).to_f32()
+            c.rough[k] = 0.94f32
+        } else if kind == MAT_DRY {
+            let t = pfbm(s1, u, v, 7i64, 3u64)
+            let col = m4_mix3(m4_scale3(c_soil_dark(), 0.82), m4_scale3(c_dry_brown(), 0.72), smoothstep(0.25, 0.80, t))
+            let f = 0.90 + 0.20 * pnoise(s2, u, v, 170i64, 170i64)
+            c.cr[k] = (col[0] * f).to_f32()
+            c.cg[k] = (col[1] * f).to_f32()
+            c.cb[k] = (col[2] * f).to_f32()
+            c.hr[k] = (-0.016 + 0.012 * (t - 0.5)).to_f32()
+            c.rough[k] = 0.95f32
+        } else if kind == MAT_SOIL {
+            let t = pfbm(s1, u, v, 9i64, 4u64)
+            let t2 = pfbm(s2, u, v, 34i64, 2u64)
+            let col = m4_mix3(c_soil_dark(), c_soil_light(), smoothstep(0.20, 0.82, 0.62 * t + 0.30 * t2 + 0.08))
+            let f = 0.94 + 0.12 * pnoise(s3, u, v, 190i64, 190i64)
+            c.cr[k] = (col[0] * f).to_f32()
+            c.cg[k] = (col[1] * f).to_f32()
+            c.cb[k] = (col[2] * f).to_f32()
+            c.hr[k] = (0.010 * (t - 0.5) + 0.004 * (t2 - 0.5)).to_f32()
+            c.rough[k] = 0.96f32
+        } else if kind == MAT_SCREE {
+            let t = pfbm(s1, u, v, 11i64, 3u64)
+            let col = m4_mix3(m4_scale3(c_soil_dark(), 0.92), m4_scale3(c_scree(), 0.80), smoothstep(0.25, 0.80, t))
+            let f = 0.90 + 0.20 * pnoise(s2, u, v, 200i64, 200i64)
+            c.cr[k] = (col[0] * f).to_f32()
+            c.cg[k] = (col[1] * f).to_f32()
+            c.cb[k] = (col[2] * f).to_f32()
+            c.hr[k] = (0.006 * (t - 0.5) + 0.002 * grain).to_f32()
+            c.rough[k] = 0.94f32
+        } else if kind == MAT_ROCK {
+            // irregular sedimentary bedding via warped 1D bands
+            let warp = (pfbm(s1, u, v, 3i64, 3u64) - 0.5) * 0.22
+            let vv = v + warp
+            let b1 = pnoise(s2, 0.37, vv, 1i64, 9i64)
+            let b2 = pnoise(s3, 0.61, vv, 1i64, 23i64)
+            let b3 = pnoise(s4, 0.13, vv, 1i64, 4i64)
+            let tone = clamp_f64(0.26 + 0.48 * b1 + 0.14 * b2 + 0.14 * b3, 0.0, 1.0)
+            let c0 = m4_mix3(c_rock_dark(), c_rock_light(), tone)
+            let c1 = m4_mix3(c0, c_strata_warm(), b3 * 0.30)
+            let c2 = m4_mix3(c1, c_strata_cool(), b2 * 0.22)
+            let f = 0.92 + 0.16 * pnoise(s4, u, v, 190i64, 190i64)
+            c.cr[k] = (c2[0] * f).to_f32()
+            c.cg[k] = (c2[1] * f).to_f32()
+            c.cb[k] = (c2[2] * f).to_f32()
+            c.hr[k] = (0.055 * (b1 - 0.5) + 0.022 * (b3 - 0.5) + 0.006 * (b2 - 0.5)).to_f32()
+            c.rough[k] = (0.82 + (b3 - 0.5) * 0.08).to_f32()
+        } else if kind == MAT_GRAVEL {
+            let t = pfbm(s1, u, v, 12i64, 3u64)
+            let col = m4_scale3(m4_mix3(c_gravel_dark(), c_soil_dark(), t), 0.66)
+            let f = 0.92 + 0.16 * pnoise(s2, u, v, 210i64, 210i64)
+            c.cr[k] = (col[0] * f).to_f32()
+            c.cg[k] = (col[1] * f).to_f32()
+            c.cb[k] = (col[2] * f).to_f32()
+            c.hr[k] = (0.0008 * grain).to_f32()
+            c.rough[k] = 0.93f32
+        } else {
+            let t = pfbm(s1, u, v, 4i64, 4u64)
+            let rp = pfbm_aniso(s2, u, v, 9i64, 30i64, 2u64)
+            let col = m4_mix3(c_snow_shade(), c_snow_base(), smoothstep(0.18, 0.60, 0.62 * t + 0.30 * rp + 0.08))
+            let c1 = m4_mix3(col, c_snow_hi(), smoothstep(0.60, 0.95, 0.60 * t + 0.30 * rp + 0.10))
+            let f = 0.97 + 0.06 * pnoise(s3, u, v, 150i64, 150i64)
+            c.cr[k] = (c1[0] * f).to_f32()
+            c.cg[k] = (c1[1] * f).to_f32()
+            c.cb[k] = (c1[2] * f).to_f32()
+            c.hr[k] = (0.050 * (t - 0.5) + 0.014 * (rp - 0.5) + 0.004 * grain).to_f32()
+            c.rough[k] = (0.60 + (t - 0.5) * 0.08).to_f32()
+        }
+        k += 1u64
+    }
+}
+
+/// Scatters the material's morphology (tufts, blades, clasts, clods, cracks).
+priv fn canvas_scatter(mut c: TileCanvas, kind: u64, seed: u64) {
+    let n = c.n
+    let nf = n.to_f64()
+    let px_scale = nf / 1024.0
+    let s = seed_stream(seed, 51u64)
+    if kind == MAT_GRASS {
+        // soft clump tone patches (macro variation inside the tile)
+        let i = 0u64
+        while i < 420u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let r = (24.0 + m4_rnd(s, i, 3u64) * 52.0) * px_scale
+            let col = g_col(s, i + 5000u64)
+            let kk = 0.78 + 0.30 * m4_rnd(s, i, 4u64)
+            stamp(mut c, cx, cy, r, r * (0.8 + 0.4 * m4_rnd(s, i, 5u64)), m4_rnd(s, i, 6u64) * 3.14159, col[0] * kk, col[1] * kk, col[2] * kk, 0.93, 0.014, 0.0, 0.0, 0.0, 0u64, 0.0, 0.20, 0.30)
+            i += 1u64
+        }
+        // tufts: blades fan out from tuft centres (natural clumping + bare gaps)
+        let t = 0u64
+        while t < 900u64 {
+            let tcx = m4_rnd(s, t, 101u64) * nf
+            let tcy = m4_rnd(s, t, 102u64) * nf
+            let bare = pfbm(s, tcx / nf, tcy / nf, 5i64, 2u64)
+            if bare > 0.30 {
+                let tsize = 0.65 + 0.65 * m4_rnd(s, t, 103u64)
+                let tcol = g_col(s, t + 9000u64)
+                let nb = 22u64 + (m4_rnd(s, t, 104u64) * 20.0).to_u64()
+                let b = 0u64
+                while b < nb {
+                    let bi = t * 64u64 + b
+                    let off = (m4_rnd(s, bi, 105u64) + m4_rnd(s, bi, 106u64) - 1.0) * 17.0 * px_scale * tsize
+                    let oang = m4_rnd(s, bi, 107u64) * 6.283185307
+                    let cx = tcx + std.f64.cos(oang) * off
+                    let cy = tcy + std.f64.sin(oang) * off
+                    let ang = oang + (m4_rnd(s, bi, 108u64) - 0.5) * 1.1
+                    let wide = m4_rnd(s, bi, 109u64) > 0.86
+                    let len = (if wide { 6.0 + m4_rnd(s, bi, 110u64) * 9.0 } else { 7.0 + m4_rnd(s, bi, 110u64) * 19.0 }) * px_scale * tsize
+                    let wid = (if wide { 1.9 + m4_rnd(s, bi, 111u64) * 1.5 } else { 0.65 + m4_rnd(s, bi, 111u64) * 1.0 }) * px_scale
+                    let cv = 0.74 + 0.52 * m4_rnd(s, bi, 112u64)
+                    stamp(mut c, cx, cy, len, wid, ang, tcol[0] * cv, tcol[1] * cv, tcol[2] * cv, 0.92, (0.008 + 0.022 * m4_rnd(s, bi, 113u64)), 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.92)
+                    b += 1u64
+                }
+            }
+            t += 1u64
+        }
+        // loose scattered blades
+        let j = 0u64
+        while j < 3600u64 {
+            let cx = m4_rnd(s, j, 11u64) * nf
+            let cy = m4_rnd(s, j, 12u64) * nf
+            let len = (5.5 + m4_rnd(s, j, 13u64) * 16.0) * px_scale
+            let wid = (0.6 + m4_rnd(s, j, 14u64) * 0.9) * px_scale
+            let ang = m4_rnd(s, j, 15u64) * 6.283185307
+            let col = g_col(s, j + 30000u64)
+            stamp(mut c, cx, cy, len, wid, ang, col[0], col[1], col[2], 0.92, (0.008 + 0.016 * m4_rnd(s, j, 16u64)), 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.88)
+            j += 1u64
+        }
+    } else if kind == MAT_DRY {
+        let i = 0u64
+        while i < 340u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let r = (26.0 + m4_rnd(s, i, 3u64) * 60.0) * px_scale
+            let col = dry_col(s, i + 7000u64)
+            let kk = 0.72 + 0.30 * m4_rnd(s, i, 4u64)
+            stamp(mut c, cx, cy, r, r * (0.8 + 0.4 * m4_rnd(s, i, 5u64)), m4_rnd(s, i, 6u64) * 3.14159, col[0] * kk, col[1] * kk, col[2] * kk, 0.94, 0.018, 0.0, 0.0, 0.0, 0u64, 0.0, 0.20, 0.30)
+            i += 1u64
+        }
+        // dry tufts: long stalks fanning from clump centres, some fallen flat
+        let t = 0u64
+        while t < 620u64 {
+            let tcx = m4_rnd(s, t, 201u64) * nf
+            let tcy = m4_rnd(s, t, 202u64) * nf
+            let bare = pfbm(s, tcx / nf, tcy / nf, 5i64, 2u64)
+            if bare > 0.32 {
+                let tsize = 0.70 + 0.60 * m4_rnd(s, t, 203u64)
+                let tcol = dry_col(s, t + 12000u64)
+                let nb = 16u64 + (m4_rnd(s, t, 204u64) * 22.0).to_u64()
+                let b = 0u64
+                while b < nb {
+                    let bi = t * 64u64 + b
+                    let off = (m4_rnd(s, bi, 205u64) + m4_rnd(s, bi, 206u64) - 1.0) * 22.0 * px_scale * tsize
+                    let oang = m4_rnd(s, bi, 207u64) * 6.283185307
+                    let cx = tcx + std.f64.cos(oang) * off
+                    let cy = tcy + std.f64.sin(oang) * off
+                    let fallen = m4_rnd(s, bi, 208u64) > 0.78
+                    let ang = if fallen { m4_rnd(s, bi, 209u64) * 6.283185307 } else { oang * 0.55 + 1.5708 * 0.45 + (m4_rnd(s, bi, 209u64) - 0.5) * 0.8 }
+                    let wide = m4_rnd(s, bi, 210u64) > 0.88
+                    let len = (if wide { 10.0 + m4_rnd(s, bi, 211u64) * 18.0 } else { 12.0 + m4_rnd(s, bi, 211u64) * 34.0 }) * px_scale * tsize
+                    let wid = (if wide { 1.7 + m4_rnd(s, bi, 212u64) * 1.3 } else { 0.65 + m4_rnd(s, bi, 212u64) * 0.85 }) * px_scale
+                    let cv = 0.74 + 0.50 * m4_rnd(s, bi, 213u64)
+                    stamp(mut c, cx, cy, len, wid, ang, tcol[0] * cv, tcol[1] * cv, tcol[2] * cv, 0.94, (0.006 + 0.016 * m4_rnd(s, bi, 214u64)), 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.92)
+                    b += 1u64
+                }
+            }
+            t += 1u64
+        }
+        let j = 0u64
+        while j < 3200u64 {
+            let cx = m4_rnd(s, j, 11u64) * nf
+            let cy = m4_rnd(s, j, 12u64) * nf
+            let len = (9.0 + m4_rnd(s, j, 13u64) * 26.0) * px_scale
+            let wid = (0.6 + m4_rnd(s, j, 14u64) * 0.8) * px_scale
+            let ang = m4_rnd(s, j, 15u64) * 6.283185307
+            let col = dry_col(s, j + 40000u64)
+            stamp(mut c, cx, cy, len, wid, ang, col[0], col[1], col[2], 0.94, (0.006 + 0.014 * m4_rnd(s, j, 16u64)), 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.9)
+            j += 1u64
+        }
+    } else if kind == MAT_SOIL {
+        // clods: smaller, angular, low tilt
+        let i = 0u64
+        while i < 2600u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let r = (3.0 + m4_rnd(s, i, 3u64) * 10.0) * px_scale
+            let r2 = r * (0.60 + 0.62 * m4_rnd(s, i, 4u64))
+            let col = soil_col(s, i)
+            let h0 = 0.006 + 0.020 * m4_rnd(s, i, 5u64) * (r / (13.0 * px_scale))
+            let tx = m4_rnd(s, i, 6u64) * 2.0 - 1.0
+            let ty = m4_rnd(s, i, 7u64) * 2.0 - 1.0
+            stamp(mut c, cx, cy, r, r2, m4_rnd(s, i, 8u64) * 3.14159, col[0], col[1], col[2], 0.955, h0, 0.12, tx, ty, 1u64, 0.45, 0.70, 1.0)
+            i += 1u64
+        }
+        // aggregate crumbs (many tiny granules)
+        let m = 0u64
+        while m < 11000u64 {
+            let cx = m4_rnd(s, m, 51u64) * nf
+            let cy = m4_rnd(s, m, 52u64) * nf
+            let r = (0.7 + m4_rnd(s, m, 53u64) * 2.4) * px_scale
+            let col = soil_col(s, m + 50000u64)
+            let kk = 0.78 + 0.44 * m4_rnd(s, m, 54u64)
+            stamp(mut c, cx, cy, r, r * (0.7 + 0.6 * m4_rnd(s, m, 55u64)), m4_rnd(s, m, 56u64) * 3.14159, col[0] * kk, col[1] * kk, col[2] * kk, 0.95, 0.0022, 0.0, 0.0, 0.0, 0u64, 0.3, 0.0, 0.62)
+            m += 1u64
+        }
+        // sparse embedded stones
+        let p = 0u64
+        while p < 220u64 {
+            let cx = m4_rnd(s, p, 31u64) * nf
+            let cy = m4_rnd(s, p, 32u64) * nf
+            let r = (2.0 + m4_rnd(s, p, 33u64) * 4.5) * px_scale
+            let col = gravel_col(s, p)
+            stamp(mut c, cx, cy, r, r * (0.7 + 0.5 * m4_rnd(s, p, 34u64)), m4_rnd(s, p, 35u64) * 3.14159, col[0], col[1], col[2], 0.86, 0.006 + 0.006 * m4_rnd(s, p, 36u64), 0.2, m4_rnd(s, p, 37u64) * 2.0 - 1.0, m4_rnd(s, p, 38u64) * 2.0 - 1.0, 1u64, 0.5, 0.86, 1.0)
+            p += 1u64
+        }
+        // hairline drying cracks: jagged polylines
+        let f = 0u64
+        while f < 26u64 {
+            let x0 = m4_rnd(s, f, 71u64) * nf
+            let y0 = m4_rnd(s, f, 72u64) * nf
+            let steps = (24.0 + m4_rnd(s, f, 73u64) * 70.0).to_u64()
+            let wid = (0.45 + m4_rnd(s, f, 74u64) * 0.5) * px_scale
+            let kx = 0u64
+            let xx = x0
+            let yy = y0
+            while kx < steps {
+                let jit = (m4_rnd(s, kx + f * 131u64, 76u64) - 0.5) * 1.3
+                stamp(mut c, xx, yy, wid, wid, 0.0, 0.46, 0.40, 0.33, 0.96, -0.004, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.26)
+                xx = xx + jit
+                yy = yy + 0.6 + 0.7 * m4_rnd(s, kx + f * 131u64, 79u64)
+                kx += 1u64
+            }
+            f += 1u64
+        }
+    } else if kind == MAT_SCREE {
+        // angular fragments: flat-topped chips, height-max replace, per-fragment tilt
+        let i = 0u64
+        while i < 2000u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let r = (5.0 + m4_rnd(s, i, 3u64) * 14.0) * px_scale
+            let r2 = r * (0.45 + 0.42 * m4_rnd(s, i, 4u64))
+            let col = scree_col(s, i)
+            let h0 = 0.014 + 0.038 * m4_rnd(s, i, 5u64) * (r / (19.0 * px_scale))
+            stamp(mut c, cx, cy, r, r2, m4_rnd(s, i, 8u64) * 6.283185307, col[0], col[1], col[2], 0.88, h0, 0.30, m4_rnd(s, i, 6u64) * 2.0 - 1.0, m4_rnd(s, i, 7u64) * 2.0 - 1.0, 1u64, 0.95, 0.92, 1.0)
+            i += 1u64
+        }
+        let m = 0u64
+        while m < 6500u64 {
+            let cx = m4_rnd(s, m, 41u64) * nf
+            let cy = m4_rnd(s, m, 42u64) * nf
+            let r = (1.3 + m4_rnd(s, m, 43u64) * 2.8) * px_scale
+            let col = scree_col(s, m + 90000u64)
+            stamp(mut c, cx, cy, r, r * (0.5 + 0.5 * m4_rnd(s, m, 44u64)), m4_rnd(s, m, 45u64) * 6.283185307, col[0], col[1], col[2], 0.90, 0.004 + 0.006 * m4_rnd(s, m, 46u64), 0.24, m4_rnd(s, m, 47u64) * 2.0 - 1.0, m4_rnd(s, m, 48u64) * 2.0 - 1.0, 1u64, 0.85, 0.80, 1.0)
+            m += 1u64
+        }
+    } else if kind == MAT_GRAVEL {
+        // cobbles then pebbles then sand
+        let i = 0u64
+        while i < 320u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let r = (9.0 + m4_rnd(s, i, 3u64) * 16.0) * px_scale
+            let col = gravel_col(s, i)
+            stamp(mut c, cx, cy, r, r * (0.62 + 0.35 * m4_rnd(s, i, 4u64)), m4_rnd(s, i, 8u64) * 3.14159, col[0], col[1], col[2], 0.845, 0.005 + 0.012 * (r / (24.0 * px_scale)), 0.22, m4_rnd(s, i, 6u64) * 2.0 - 1.0, m4_rnd(s, i, 7u64) * 2.0 - 1.0, 1u64, 0.35, 0.80, 1.0)
+            i += 1u64
+        }
+        let j = 0u64
+        while j < 5600u64 {
+            let cx = m4_rnd(s, j, 11u64) * nf
+            let cy = m4_rnd(s, j, 12u64) * nf
+            let r = (2.4 + m4_rnd(s, j, 13u64) * 4.8) * px_scale
+            let col = gravel_col(s, j + 20000u64)
+            stamp(mut c, cx, cy, r, r * (0.60 + 0.40 * m4_rnd(s, j, 14u64)), m4_rnd(s, j, 15u64) * 3.14159, col[0], col[1], col[2], 0.87, 0.0028 + 0.0044 * (r / (7.0 * px_scale)), 0.26, m4_rnd(s, j, 16u64) * 2.0 - 1.0, m4_rnd(s, j, 17u64) * 2.0 - 1.0, 1u64, 0.30, 0.78, 1.0)
+            j += 1u64
+        }
+        let m = 0u64
+        while m < 3600u64 {
+            let cx = m4_rnd(s, m, 51u64) * nf
+            let cy = m4_rnd(s, m, 52u64) * nf
+            let r = (0.9 + m4_rnd(s, m, 53u64) * 1.3) * px_scale
+            let col = gravel_col(s, m + 40000u64)
+            stamp(mut c, cx, cy, r, r, 0.0, col[0] * 0.8, col[1] * 0.8, col[2] * 0.8, 0.9, 0.0016, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.65)
+            m += 1u64
+        }
+    } else if kind == MAT_ROCK {
+        // mineral stains: soft dark vertical streaks
+        let i = 0u64
+        while i < 70u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let rb = (5.0 + m4_rnd(s, i, 3u64) * 11.0) * px_scale
+            let ra = (40.0 + m4_rnd(s, i, 4u64) * 160.0) * px_scale
+            let kk = 0.62 + 0.25 * m4_rnd(s, i, 5u64)
+            stamp(mut c, cx, cy, ra, rb, 3.14159 * 0.5, kk, kk * 1.0, kk * 0.97, 0.84, 0.0, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.16 + 0.16 * m4_rnd(s, i, 6u64))
+            i += 1u64
+        }
+        // pale lichen / mineral bloom spots
+        let l = 0u64
+        while l < 260u64 {
+            let cx = m4_rnd(s, l, 61u64) * nf
+            let cy = m4_rnd(s, l, 62u64) * nf
+            let r = (3.0 + m4_rnd(s, l, 63u64) * 11.0) * px_scale
+            let light = m4_rnd(s, l, 64u64) > 0.45
+            let kk = if light { 1.22 } else { 0.80 }
+            stamp(mut c, cx, cy, r, r * (0.6 + 0.6 * m4_rnd(s, l, 65u64)), m4_rnd(s, l, 66u64) * 3.14159, kk, kk * 1.02, kk * 0.94, 0.86, 0.0, 0.0, 0.0, 0.0, 0u64, 0.3, 0.0, 0.10 + 0.10 * m4_rnd(s, l, 67u64))
+            l += 1u64
+        }
+        // fractured blocks: angular stepped plates standing proud of the bedding
+        let b = 0u64
+        while b < 130u64 {
+            let cx = m4_rnd(s, b, 91u64) * nf
+            let cy = m4_rnd(s, b, 92u64) * nf
+            let r = (14.0 + m4_rnd(s, b, 93u64) * 58.0) * px_scale
+            let r2 = r * (0.40 + 0.42 * m4_rnd(s, b, 94u64))
+            let col = m4_mix3(c_rock_dark(), c_rock_light(), 0.20 + 0.62 * m4_rnd(s, b, 95u64))
+            let cw = m4_mix3(col, c_strata_warm(), m4_rnd(s, b, 96u64) * 0.30)
+            let h0 = 0.052 + 0.060 * m4_rnd(s, b, 97u64)
+            stamp(mut c, cx, cy, r, r2, m4_rnd(s, b, 98u64) * 3.14159, cw[0], cw[1], cw[2], 0.82, h0, 0.30, m4_rnd(s, b, 99u64) * 2.0 - 1.0, m4_rnd(s, b, 100u64) * 2.0 - 1.0, 1u64, 0.85, 0.86, 1.0)
+            b += 1u64
+        }
+        // fractures: jagged vertical joints walked as chained stamps (carve height)
+        let f = 0u64
+        while f < 110u64 {
+            let x0 = m4_rnd(s, f, 71u64) * nf
+            let y0 = m4_rnd(s, f, 72u64) * nf
+            let steps = (30.0 + m4_rnd(s, f, 73u64) * 90.0).to_u64()
+            let wid = (0.55 + m4_rnd(s, f, 74u64) * 1.1) * px_scale
+            let drift = (m4_rnd(s, f, 75u64) - 0.5) * 0.9
+            let kx = 0u64
+            let xx = x0
+            let yy = y0
+            while kx < steps {
+                let jit = (m4_rnd(s, kx + f * 131u64, 76u64) - 0.5) * 1.1
+                let col = 0.42 + 0.16 * m4_rnd(s, kx + f * 131u64, 77u64)
+                stamp(mut c, xx, yy, wid * (0.8 + 0.5 * m4_rnd(s, kx + f * 131u64, 78u64)), wid, 0.0, col, col * 0.97, col * 0.93, 0.80, -0.020, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.42)
+                xx = xx + jit + drift
+                yy = yy + 0.8 + 0.7 * m4_rnd(s, kx + f * 131u64, 79u64)
+                kx += 1u64
+            }
+            f += 1u64
+        }
+        // pitting
+        let p = 0u64
+        while p < 4200u64 {
+            let cx = m4_rnd(s, p, 81u64) * nf
+            let cy = m4_rnd(s, p, 82u64) * nf
+            let r = (0.8 + m4_rnd(s, p, 83u64) * 2.2) * px_scale
+            let dark = m4_rnd(s, p, 84u64) > 0.35
+            let kk = if dark { 0.52 + 0.18 * m4_rnd(s, p, 85u64) } else { 1.20 + 0.14 * m4_rnd(s, p, 85u64) }
+            stamp(mut c, cx, cy, r, r, 0.0, kk, kk * 0.98, kk * 0.95, 0.84, -0.003, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.30)
+            p += 1u64
+        }
+    } else {
+        // snow: wind-sculpted sastrugi ridges (soft elongated)
+        let i = 0u64
+        while i < 150u64 {
+            let cx = m4_rnd(s, i, 1u64) * nf
+            let cy = m4_rnd(s, i, 2u64) * nf
+            let ra = (40.0 + m4_rnd(s, i, 3u64) * 150.0) * px_scale
+            let rb = (3.0 + m4_rnd(s, i, 4u64) * 9.0) * px_scale
+            let kk = 0.965 + 0.05 * m4_rnd(s, i, 5u64)
+            stamp(mut c, cx, cy, ra, rb, (m4_rnd(s, i, 6u64) - 0.5) * 0.5, kk, kk, kk * 1.004, 0.60, 0.014 + 0.016 * m4_rnd(s, i, 7u64), 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.22)
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tile bake
+
+/// One baked material tile: `albedo` (sRGB RGBA, A=255), `normal_height`
+/// (tangent-space normal XY in RG, Z in B, micro-height in A, 0.5-centred)
+/// and `orm` (R AO, G roughness, B metal 0, A 255).
+pub struct MatTile {
+    pub kind: u64
+    pub w: u64
+    pub h: u64
+    pub albedo: Vec<u8>
+    pub normal_height: Vec<u8>
+    pub orm: Vec<u8>
+}
+
+/// Box blur of a square periodic f32 grid (separable, radius `r`).
+priv fn box_blur_sq(src: [f32], n: u64, r: i64) -> Vec<f32> {
+    let count = n * n
+    let tmp = Vec.with_capacity<f32>(count)
+    let g0 = 0u64
+    while g0 < count { tmp.push(0.0f32); g0 += 1u64 }
+    let inv = 1.0 / (2i64 * r + 1i64).to_f64()
+    let iy0 = 0u64
+    while iy0 < n {
+        let ix0 = 0u64
+        while ix0 < n {
+            let sum = 0.0
+            let d = -r
+            while d <= r {
+                let xx = pmod(ix0.to_i64() + d, n.to_i64()).to_u64()
+                sum += src[iy0 * n + xx].to_f64()
+                d += 1i64
+            }
+            tmp[iy0 * n + ix0] = (sum * inv).to_f32()
+            ix0 += 1u64
+        }
+        iy0 += 1u64
+    }
+    let dst = Vec.with_capacity<f32>(count)
+    let g1 = 0u64
+    while g1 < count { dst.push(0.0f32); g1 += 1u64 }
+    let ix1 = 0u64
+    while ix1 < n {
+        let iy1 = 0u64
+        while iy1 < n {
+            let sum = 0.0
+            let d = -r
+            while d <= r {
+                let yy = pmod(iy1.to_i64() + d, n.to_i64()).to_u64()
+                sum += tmp[yy * n + ix1].to_f64()
+                d += 1i64
+            }
+            dst[iy1 * n + ix1] = (sum * inv).to_f32()
+            iy1 += 1u64
+        }
+        ix1 += 1u64
+    }
+    dst
+}
+
+/// Builds the tileable material tile `kind` (MAT_*), `n` x `n` texels,
+/// deterministic in `seed`. Pure.
+pub fn mat_tile_new(kind: u64, seed: u64, n: u64) -> MatTile {
+    let nn = if n < 16u64 { 16u64 } else { n }
+    let count = nn * nn
+    let c = canvas_new(nn)
+    canvas_base(mut c, kind, seed)
+    canvas_scatter(mut c, kind, seed)
+    let hs = c.hr.clone()
+    let rr: i64 = if nn >= 512u64 { 5i64 } else if nn >= 256u64 { 3i64 } else { 1i64 }
+    let hs_b = box_blur_sq(hs.view_of(), nn, rr)
+    let hs_s = box_blur_sq(hs.view_of(), nn, 1i64)
+    let amp = mat_height_amp_m(kind)
+    let tile_m = mat_tile_m(kind)
+    let dx = tile_m / nn.to_f64()
+    let nscale = mat_normal_scale(kind)
+    let albedo = Vec.with_capacity<u8>(count * 4u64)
+    let normal_height = Vec.with_capacity<u8>(count * 4u64)
+    let orm = Vec.with_capacity<u8>(count * 4u64)
+    let j = 0u64
+    while j < count {
+        let ix = j % nn
+        let iy = j / nn
+        let xm = pmod(ix.to_i64() - 1i64, nn.to_i64()).to_u64()
+        let xp = pmod(ix.to_i64() + 1i64, nn.to_i64()).to_u64()
+        let ym = pmod(iy.to_i64() - 1i64, nn.to_i64()).to_u64()
+        let yp = pmod(iy.to_i64() + 1i64, nn.to_i64()).to_u64()
+        let dhdu = (hs_s[iy * nn + xp].to_f64() - hs_s[iy * nn + xm].to_f64()) / (2.0 * dx) * nscale
+        let dhdv = (hs_s[yp * nn + ix].to_f64() - hs_s[ym * nn + ix].to_f64()) / (2.0 * dx) * nscale
+        let mag = std.f64.sqrt(dhdu * dhdu + dhdv * dhdv)
+        let magc = if mag > 0.90 { 0.90 } else { mag }
+        let kf = if mag > 1.0e-9 { magc / mag } else { 0.0 }
+        let nx = -dhdu * kf
+        let ny = -dhdv * kf
+        let len = std.f64.sqrt(nx * nx + ny * ny + 1.0)
+        normal_height.push(u8c(nx / len * 0.5 + 0.5))
+        normal_height.push(u8c(ny / len * 0.5 + 0.5))
+        normal_height.push(u8c((1.0 / len) * 0.5 + 0.5))
+        let hv = hs[j].to_f64()
+        normal_height.push(u8c(0.5 + hv / (2.0 * amp)))
+        // baked cavity shading into albedo (soft) + ORM AO (crisper)
+        let cav = clamp_f64((hs_b[j].to_f64() - hv) / (amp * 1.2), -0.6, 1.0)
+        let shade = 1.0 - 0.36 * clamp_f64(cav, 0.0, 1.0) + 0.06 * clamp_f64(-cav, 0.0, 0.6)
+        albedo.push(u8c(c.cr[j].to_f64() * shade))
+        albedo.push(u8c(c.cg[j].to_f64() * shade))
+        albedo.push(u8c(c.cb[j].to_f64() * shade))
+        albedo.push(255u8)
+        let ao = clamp_f64(1.0 - clamp_f64(cav, 0.0, 1.0) * 0.55, 0.45, 1.0)
+        orm.push(u8c(ao))
+        orm.push(u8c(c.rough[j].to_f64()))
+        orm.push(0u8)
+        orm.push(255u8)
+        j += 1u64
+    }
+    MatTile { kind: kind, w: nn, h: nn, albedo: albedo, normal_height: normal_height, orm: orm }
+}
+
+/// PNG-ready views.
+pub fn mat_tile_albedo_png(t: MatTile) -> png.Image { png.Image { w: t.w, h: t.h, rgba: t.albedo.clone() } }
+pub fn mat_tile_normal_png(t: MatTile) -> png.Image { png.Image { w: t.w, h: t.h, rgba: t.normal_height.clone() } }
+pub fn mat_tile_orm_png(t: MatTile) -> png.Image { png.Image { w: t.w, h: t.h, rgba: t.orm.clone() } }
+
+// ---------------------------------------------------------------- mip chains
+
+pub struct TileLevel {
+    pub n: u64
+    pub albedo: Vec<u8>
+    pub normal_height: Vec<u8>
+    pub orm: Vec<u8>
+}
+
+pub struct MatTileMips {
+    pub kind: u64
+    pub levels: Vec<TileLevel>,
+}
+
+/// Box-filtered mip chain of a tile (level 0 = full size, halves until 8).
+pub fn mat_tile_mips(t: MatTile) -> MatTileMips {
+    let levels = Vec.with_capacity<TileLevel>(8u64)
+    let cur_w = Vec.with_capacity<u64>(1u64)
+    cur_w.push(t.w)
+    let alb = t.albedo.clone()
+    let nrm = t.normal_height.clone()
+    let orm = t.orm.clone()
+    levels.push(TileLevel { n: t.w, albedo: alb, normal_height: nrm, orm: orm })
+    let n = t.w
+    let a = t.albedo.clone()
+    let p = t.normal_height.clone()
+    let o = t.orm.clone()
+    let guard = 0u64
+    while n > 1u64 && guard < 12u64 {
+        let nn = if n > 2u64 { n / 2u64 } else { 1u64 }
+        let a2 = Vec.with_capacity<u8>(nn * nn * 4u64)
+        let n2 = Vec.with_capacity<u8>(nn * nn * 4u64)
+        let o2 = Vec.with_capacity<u8>(nn * nn * 4u64)
+        let y = 0u64
+        while y < nn {
+            let x = 0u64
+            while x < nn {
+                let c = 0u64
+                while c < 4u64 {
+                    let i00 = ((2u64 * y) * n + 2u64 * x) * 4u64 + c
+                    let i10 = ((2u64 * y) * n + 2u64 * x + 1u64) * 4u64 + c
+                    let i01 = ((2u64 * y + 1u64) * n + 2u64 * x) * 4u64 + c
+                    let i11 = ((2u64 * y + 1u64) * n + 2u64 * x + 1u64) * 4u64 + c
+                    a2.push(((a[i00].to_u64() + a[i10].to_u64() + a[i01].to_u64() + a[i11].to_u64()) / 4u64).to_u8())
+                    n2.push(((p[i00].to_u64() + p[i10].to_u64() + p[i01].to_u64() + p[i11].to_u64()) / 4u64).to_u8())
+                    o2.push(((o[i00].to_u64() + o[i10].to_u64() + o[i01].to_u64() + o[i11].to_u64()) / 4u64).to_u8())
+                    c += 1u64
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        levels.push(TileLevel { n: nn, albedo: a2.clone(), normal_height: n2.clone(), orm: o2.clone() })
+        n = nn
+        a = a2
+        p = n2
+        o = o2
+        guard += 1u64
+    }
+    MatTileMips { kind: t.kind, levels: levels }
+}
+
+/// Samples a mip level bilinearly (periodic wrap) into RGBA (0..1).
+pub fn tile_sample_rgba(buf: [u8], n: u64, u: f64, v: f64) -> [f64; 4] {
+    let nn = n.to_f64()
+    let x = u * nn - 0.5
+    let y = v * nn - 0.5
+    let xf = std.f64.floor(x)
+    let yf = std.f64.floor(y)
+    let ix = pmod(xf.to_i64(), n.to_i64()).to_u64()
+    let iy = pmod(yf.to_i64(), n.to_i64()).to_u64()
+    let ix1 = pmod(xf.to_i64() + 1i64, n.to_i64()).to_u64()
+    let iy1 = pmod(yf.to_i64() + 1i64, n.to_i64()).to_u64()
+    let tx = x - xf
+    let ty = y - yf
+    let i00 = (iy * n + ix) * 4u64
+    let i10 = (iy * n + ix1) * 4u64
+    let i01 = (iy1 * n + ix) * 4u64
+    let i11 = (iy1 * n + ix1) * 4u64
+    let c0 = (buf[i00].to_f64() * (1.0 - tx) + buf[i10].to_f64() * tx) * (1.0 - ty)
+        + (buf[i01].to_f64() * (1.0 - tx) + buf[i11].to_f64() * tx) * ty
+    let c1 = (buf[i00 + 1u64].to_f64() * (1.0 - tx) + buf[i10 + 1u64].to_f64() * tx) * (1.0 - ty)
+        + (buf[i01 + 1u64].to_f64() * (1.0 - tx) + buf[i11 + 1u64].to_f64() * tx) * ty
+    let c2 = (buf[i00 + 2u64].to_f64() * (1.0 - tx) + buf[i10 + 2u64].to_f64() * tx) * (1.0 - ty)
+        + (buf[i01 + 2u64].to_f64() * (1.0 - tx) + buf[i11 + 2u64].to_f64() * tx) * ty
+    let c3 = (buf[i00 + 3u64].to_f64() * (1.0 - tx) + buf[i10 + 3u64].to_f64() * tx) * (1.0 - ty)
+        + (buf[i01 + 3u64].to_f64() * (1.0 - tx) + buf[i11 + 3u64].to_f64() * tx) * ty
+    [c0 / 255.0, c1 / 255.0, c2 / 255.0, c3 / 255.0]
+}
+
+/// Picks the mip level whose texel size is closest to (not finer than) the
+/// bake footprint `foot_m` metres; returns the level index.
+pub fn tile_mip_level(mips: view MatTileMips, kind: u64, foot_m: f64) -> u64 {
+    let tile_m = mat_tile_m(kind)
+    let full = mips.levels[0u64].n
+    let px_m = tile_m / full.to_f64()
+    let ratio = if foot_m > px_m { foot_m / px_m } else { 1.0 }
+    let lvl_f = std.f64.log2(ratio)
+    let lvl = lvl_f.to_i64()
+    let max_l = mips.levels.len() - 1u64
+    if lvl < 0i64 { 0u64 } else if lvl.to_u64() > max_l { max_l } else { lvl.to_u64() }
+}
+
+
+// ---------------------------------------------------------------- surface maps
+
+/// DEM-derived per-node surface maps at the heightfield grid resolution:
+/// curvature (m, + = concave hollow), D8 flow accumulation (log-normalised
+/// 0..1), cavity AO (0..1, 1 = open), and two low-frequency macro-variation
+/// fields (0..1) sampled at ~900 m and ~420 m wavelength.
+pub struct SurfaceMaps {
+    pub w: u64
+    pub h: u64
+    pub origin_x: f64
+    pub origin_z: f64
+    pub cell_m: f64
+    pub curvature: Vec<f32>
+    pub flow: Vec<f32>
+    pub cavity: Vec<f32>
+    pub macro: Vec<f32>
+    pub macro2: Vec<f32>
+}
+
+priv fn sm_grid(seed: u64, n: u64, cells: i64, octaves: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n * n)
+    let k = 0u64
+    while k < n * n {
+        let ix = k % n
+        let iy = k / n
+        let u = (ix.to_f64() + 0.5) / n.to_f64()
+        let v = (iy.to_f64() + 0.5) / n.to_f64()
+        out.push(pfbm(seed, u, v, cells, octaves).to_f32())
+        k += 1u64
+    }
+    out
+}
+
+/// Bilinear sample of a small periodic grid at world `(x, z)` (clamped).
+priv fn sm_psample(buf: [f32], n: u64, x: f64, z: f64) -> f64 {
+    // world 0..1 via fmod so the field is periodic in world space
+    let u = x * 0.001 - std.f64.floor(x * 0.001)
+    let v = z * 0.001 - std.f64.floor(z * 0.001)
+    let fx = u * n.to_f64() - 0.5
+    let fy = v * n.to_f64() - 0.5
+    let x0 = std.f64.floor(fx)
+    let y0 = std.f64.floor(fy)
+    let i0 = pmod(x0.to_i64(), n.to_i64()).to_u64()
+    let j0 = pmod(y0.to_i64(), n.to_i64()).to_u64()
+    let i1 = pmod(x0.to_i64() + 1i64, n.to_i64()).to_u64()
+    let j1 = pmod(y0.to_i64() + 1i64, n.to_i64()).to_u64()
+    let tx = fx - x0
+    let ty = fy - y0
+    let a = buf[j0 * n + i0].to_f64() * (1.0 - tx) + buf[j0 * n + i1].to_f64() * tx
+    let b = buf[j1 * n + i0].to_f64() * (1.0 - tx) + buf[j1 * n + i1].to_f64() * tx
+    a * (1.0 - ty) + b * ty
+}
+
+priv fn clampi(i: i64, n: i64) -> u64 {
+    if i < 0i64 { 0u64 } else if i >= n { (n - 1i64).to_u64() } else { i.to_u64() }
+}
+
+/// Builds curvature, D8 flow accumulation, cavity AO and the macro fields from
+/// `hf` heights. Does not modify `hf`.
+pub fn surface_maps(hf: Heightfield) -> SurfaceMaps {
+    let n = hf.grid_n
+    let nn = n.to_i64()
+    let cell = 2.0 * hf.half_extent_m / (n - 1u64).to_f64()
+    let ox = hf.origin_x - hf.half_extent_m
+    let oz = hf.origin_z - hf.half_extent_m
+    let hv = hf.heights.view_of()
+    let count = n * n
+    let curvature = Vec.with_capacity<f32>(count)
+    let flow = Vec.with_capacity<f32>(count)
+    let cavity = Vec.with_capacity<f32>(count)
+    // pass 1: curvature + cavity; receiver for D8
+    let recv = Vec.with_capacity<i64>(count)
+    let indeg = Vec.with_capacity<u8>(count)
+    let acc = Vec.with_capacity<f32>(count)
+    let g = 0u64
+    while g < count {
+        recv.push(-1i64)
+        indeg.push(0u8)
+        acc.push(1.0f32)
+        g += 1u64
+    }
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            let i = iz * n + ix
+            let h = hv[i].to_f64()
+            let xm = clampi(ix.to_i64() - 1i64, nn)
+            let xp = clampi(ix.to_i64() + 1i64, nn)
+            let zm = clampi(iz.to_i64() - 1i64, nn)
+            let zp = clampi(iz.to_i64() + 1i64, nn)
+            let sum4 = hv[iz * n + xm].to_f64() + hv[iz * n + xp].to_f64()
+                + hv[zm * n + ix].to_f64() + hv[zp * n + ix].to_f64()
+            let sumd = hv[zm * n + xm].to_f64() + hv[zm * n + xp].to_f64()
+                + hv[zp * n + xm].to_f64() + hv[zp * n + xp].to_f64()
+            let c = h - (sum4 + 0.5 * sumd) / 6.0
+            curvature.push(c.to_f32())
+            let ao = clamp_f64(1.0 - clamp_f64(c / 1.10, 0.0, 1.0) * 0.55, 0.40, 1.0)
+            cavity.push(ao.to_f32())
+            // steepest downhill receiver (D8), deterministic neighbour order
+            let best_s = 0.0
+            let best_dir = 0i64
+            let k = 1i64
+            while k <= 8i64 {
+                let dx = if k == 1i64 || k == 5i64 || k == 8i64 { -1i64 } else if k == 4i64 || k == 7i64 { 0i64 } else { 1i64 }
+                let dz = if k <= 3i64 { -1i64 } else if k <= 5i64 { 0i64 } else { 1i64 }
+                let dxx = clampi(ix.to_i64() + dx, nn)
+                let dzz = clampi(iz.to_i64() + dz, nn)
+                if dxx == ix && dzz == iz { k += 1i64; continue }
+                let hn = hv[dzz * n + dxx].to_f64()
+                let dist = if dx == 0i64 || dz == 0i64 { 1.0 } else { 1.41421356237 }
+                let s = (h - hn) / (dist * cell)
+                if s > best_s {
+                    best_s = s
+                    best_dir = k
+                }
+                k += 1i64
+            }
+            if best_dir != 0i64 {
+                let dx = if best_dir == 1i64 || best_dir == 5i64 || best_dir == 8i64 { -1i64 } else if best_dir == 4i64 || best_dir == 7i64 { 0i64 } else { 1i64 }
+                let dz = if best_dir <= 3i64 { -1i64 } else if best_dir <= 5i64 { 0i64 } else { 1i64 }
+                let dxx = clampi(ix.to_i64() + dx, nn)
+                let dzz = clampi(iz.to_i64() + dz, nn)
+                let r = (dzz * n + dxx).to_i64()
+                recv[i] = r
+                let di = indeg[r.to_u64()].to_u64() + 1u64
+                indeg[r.to_u64()] = di.to_u8()
+            }
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    // pass 2: D8 accumulation via topological queue (in-degree zero first)
+    let queue = Vec.with_capacity<u64>(count)
+    let q0 = 0u64
+    while q0 < count {
+        if indeg[q0] == 0u8 { queue.push(q0) }
+        q0 += 1u64
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let cidx = queue[head]
+        head += 1u64
+        let r = recv[cidx]
+        if r >= 0i64 {
+            let ru = r.to_u64()
+            acc[ru] = (acc[ru].to_f64() + acc[cidx].to_f64()).to_f32()
+            let d = indeg[ru].to_u64() - 1u64
+            indeg[ru] = d.to_u8()
+            if d == 0u64 { queue.push(ru) }
+        }
+    }
+    let cap = 2500.0
+    let logcap = std.f64.log2(1.0 + cap)
+    let q1 = 0u64
+    while q1 < count {
+        let a = acc[q1].to_f64()
+        flow.push(clamp_f64(std.f64.log2(1.0 + a) / logcap, 0.0, 1.0).to_f32())
+        q1 += 1u64
+    }
+    let mg = sm_grid(seed_stream(0x5717u64, 1u64), 96u64, 3i64, 3u64)
+    let mg2 = sm_grid(seed_stream(0x5717u64, 2u64), 96u64, 5i64, 2u64)
+    let macro = Vec.with_capacity<f32>(count)
+    let macro2 = Vec.with_capacity<f32>(count)
+    let iz2 = 0u64
+    while iz2 < n {
+        let ix2 = 0u64
+        while ix2 < n {
+            let wx = ox + ix2.to_f64() * cell
+            let wz = oz + iz2.to_f64() * cell
+            // ~900 m and ~420 m wavelengths
+            macro.push(sm_psample(mg.view_of(), 96u64, wx * 1.111, wz * 1.111).to_f32())
+            macro2.push(sm_psample(mg2.view_of(), 96u64, wx * 2.381, wz * 2.381).to_f32())
+            ix2 += 1u64
+        }
+        iz2 += 1u64
+    }
+    SurfaceMaps {
+        w: n, h: n, origin_x: ox, origin_z: oz, cell_m: cell,
+        curvature: curvature, flow: flow, cavity: cavity, macro: macro, macro2: macro2,
+    }
+}
+
+/// Bilinear sample of a surface-map channel at world `(x, z)` (clamped).
+priv fn sm_at(buf: [f32], sm: view SurfaceMaps, x: f64, z: f64) -> f64 {
+    let fx = (x - sm.origin_x) / sm.cell_m
+    let fz = (z - sm.origin_z) / sm.cell_m
+    let maxi = (sm.w - 1u64).to_f64()
+    let cx = clamp_f64(fx, 0.0, maxi)
+    let cz = clamp_f64(fz, 0.0, maxi)
+    let x0 = std.f64.floor(cx).to_u64()
+    let z0 = std.f64.floor(cz).to_u64()
+    let x1 = if x0 + 1u64 < sm.w { x0 + 1u64 } else { x0 }
+    let z1 = if z0 + 1u64 < sm.h { z0 + 1u64 } else { z0 }
+    let tx = cx - x0.to_f64()
+    let tz = cz - z0.to_f64()
+    let a = buf[z0 * sm.w + x0].to_f64() * (1.0 - tx) + buf[z0 * sm.w + x1].to_f64() * tx
+    let b = buf[z1 * sm.w + x0].to_f64() * (1.0 - tx) + buf[z1 * sm.w + x1].to_f64() * tx
+    a * (1.0 - tz) + b * tz
+}
+
+// ---------------------------------------------------------------- v4 params + splat
+
+/// Wave 11 v4 material parameters (bake-time splat with triplanar cliffs,
+/// cavity AO, flow and macro variation). Heights are never modified.
+@derive(Copy)
+pub struct MaterialParamsV4 {
+    pub seed: u64
+    pub snow_enabled: bool
+    pub snow_alt_m: f64
+    pub snow_soft_m: f64
+    pub rock_slope: f64
+    pub rock_soft: f64
+    pub dry_bias: f64
+    pub path_amount: f64
+    pub normal_strength: f64
+    pub cliff_slope: f64
+    pub triplanar: bool
+    pub macro_strength: f64
+    pub meso_strength: f64
+    pub micro_strength: f64
+    pub cavity_strength: f64
+    pub flow_strength: f64
+}
+
+/// Default v4 params (Chicago-like: no snow, rock above slope 0.16).
+pub fn MaterialParamsV4.default() -> MaterialParamsV4 {
+    MaterialParamsV4 {
+        seed: 11u64,
+        snow_enabled: false,
+        snow_alt_m: 2150.0,
+        snow_soft_m: 12.0,
+        rock_slope: 0.16,
+        rock_soft: 0.045,
+        dry_bias: 0.0,
+        path_amount: 0.45,
+        normal_strength: 1.0,
+        cliff_slope: 0.16,
+        triplanar: true,
+        macro_strength: 0.12,
+        meso_strength: 1.0,
+        micro_strength: 1.0,
+        cavity_strength: 1.0,
+        flow_strength: 0.8,
+    }
+}
+
+/// Golden CO v4 preset: snow above 2120 m, rock from slope 0.080 (~22°, the
+/// v0.3 app threshold 0.17 left only 0.3 % of the near disc as rock),
+/// cliff triplanar from 0.080, slightly drier.
+pub fn MaterialParamsV4.golden() -> MaterialParamsV4 {
+    MaterialParamsV4 {
+        seed: 11u64,
+        snow_enabled: true,
+        snow_alt_m: 2120.0,
+        snow_soft_m: 14.0,
+        rock_slope: 0.080,
+        rock_soft: 0.050,
+        dry_bias: 0.02,
+        path_amount: 0.45,
+        normal_strength: 1.0,
+        cliff_slope: 0.080,
+        triplanar: true,
+        macro_strength: 0.12,
+        meso_strength: 1.0,
+        micro_strength: 1.0,
+        cavity_strength: 1.0,
+        flow_strength: 0.8,
+    }
+}
+
+/// Chicago lakefront v4 preset: snow off, rock above slope 0.16, cliff
+/// triplanar from 0.17.
+pub fn MaterialParamsV4.chicago() -> MaterialParamsV4 {
+    MaterialParamsV4 {
+        seed: 11u64,
+        snow_enabled: false,
+        snow_alt_m: 250.0,
+        snow_soft_m: 10.0,
+        rock_slope: 0.16,
+        rock_soft: 0.045,
+        dry_bias: 0.0,
+        path_amount: 0.45,
+        normal_strength: 1.0,
+        cliff_slope: 0.17,
+        triplanar: true,
+        macro_strength: 0.12,
+        meso_strength: 1.0,
+        micro_strength: 1.0,
+        cavity_strength: 1.0,
+        flow_strength: 0.8,
+    }
+}
+
+/// v4 splat weights (7 materials, sum = 1).
+@derive(Copy)
+pub struct SplatW {
+    pub grass: f64
+    pub dry: f64
+    pub soil: f64
+    pub scree: f64
+    pub rock: f64
+    pub gravel: f64
+    pub snow: f64
+}
+
+/// v4 splat weights at world `(x, z)`: rock by slope, scree belt below the
+/// rock line, snow by altitude, dry grass by regional noise, soil in concave
+/// hollows, gravel along sinuous path bands + D8 flow lines, grass remainder.
+pub fn splat_v4_at(
+    hf: Heightfield, params: MaterialParamsV4, sm: view SurfaceMaps, x: f64, z: f64,
+) -> SplatW {
+    let s = hash_u64(params.seed, hf.params.seed, 0x7E44A1u64)
+    let h = height_at(hf, x, z)
+    let slope = slope_at(hf, x, z)
+    let range = if hf.max_h > hf.min_h { hf.max_h - hf.min_h } else { 1.0 }
+    let alt01 = clamp_f64((h - hf.min_h) / range, 0.0, 1.0)
+    let reg = sm_at(sm.macro.view_of(), sm, x, z)
+    let reg2 = sm_at(sm.macro2.view_of(), sm, x, z)
+    let curv = sm_at(sm.curvature.view_of(), sm, x, z)
+    let flw = sm_at(sm.flow.view_of(), sm, x, z)
+    let brk = noise2(seed_stream(s, 3u64), x * 0.037, z * 0.037)
+    let fin = noise2(seed_stream(s, 4u64), x * 0.11, z * 0.11)
+
+    let rock_n = (brk - 0.5) * 0.10 + (reg - 0.5) * 0.05 + (fin - 0.5) * 0.02
+    let rock_s = smoothstep(params.rock_slope, params.rock_slope + params.rock_soft, slope + rock_n)
+    let hi_exp = smoothstep(params.snow_alt_m - 90.0, params.snow_alt_m - 40.0, h)
+        * 0.75 * smoothstep(0.52, 0.68, brk)
+    let rock_w0 = clamp_f64(rock_s + hi_exp * (1.0 - rock_s), 0.0, 1.0)
+
+    // scree belt: steep-ish ground below the cliff line, convex/ridge-biased
+    let scree_k = smoothstep(0.050, 0.135, slope + (brk - 0.5) * 0.05 + (reg - 0.5) * 0.03)
+        * (0.55 + 0.45 * smoothstep(0.32, 0.62, reg2 + 0.35 - 0.6 * clamp_f64(curv * 0.6, -0.5, 0.5)))
+
+    let snow_arg = (h + (reg - 0.5) * 22.0 + (brk - 0.5) * 10.0 + (fin - 0.5) * 5.0
+        - slope * 90.0 - params.snow_alt_m) / std.f64.max(params.snow_soft_m, 1.0)
+    let snow_k = if params.snow_enabled { smoothstep(0.0, 1.0, snow_arg) } else { 0.0 }
+
+    let dry_n = 0.44 * reg + 0.26 * brk + 0.14 * fin + 0.16 * alt01 + params.dry_bias
+    let dry_k = smoothstep(0.545, 0.600, dry_n)
+
+    // soil in concave hollows and around flow lines; suppressed on ridges
+    let hollow = clamp_f64(curv / 0.9, 0.0, 1.0)
+    let soil_k = smoothstep(0.34, 0.72, 0.70 * hollow + 0.30 * brk + 0.18 * flw) * 0.85
+        * (1.0 - 0.5 * dry_k)
+
+    let path_n = fbm2(seed_stream(s, 12u64), x * 0.0065 + 3.1, z * 0.0065 - 1.7, 3u64)
+    let path_band = 1.0 - smoothstep(0.003, 0.012, std.f64.abs(path_n - 0.5))
+    let flat = 1.0 - smoothstep(0.08, 0.16, slope)
+    let flow_k = smoothstep(0.62, 0.88, flw) * params.flow_strength * flat
+    let gravel_w = clamp_f64(
+        (path_band * params.path_amount * (0.45 + 0.55 * brk) + flow_k * 0.8) * flat * (0.40 + 0.60 * dry_k + 0.3),
+        0.0, 1.0,
+    )
+
+    let w_rock = clamp_f64(rock_w0 * (1.0 - gravel_w * 0.35), 0.0, 1.0)
+    let w_gravel = clamp_f64(gravel_w * (1.0 - w_rock), 0.0, 1.0)
+    let rem = clamp_f64(1.0 - w_rock - w_gravel, 0.0, 1.0)
+    let w_scree = clamp_f64(scree_k * rem, 0.0, 1.0)
+    let rem2 = rem - w_scree
+    let dk = dry_k * (1.0 - soil_k * 0.4)
+    let sk = soil_k * (1.0 - dry_k * 0.4)
+    let dsk = dk + sk
+    let inv_scale = if dsk > 1.0 { 1.0 / dsk } else { 1.0 }
+    let dkn = dk * inv_scale
+    let skn = sk * inv_scale
+    let w_dry = dkn * rem2
+    let w_soil = skn * rem2
+    let w_grass = rem2 * clamp_f64(1.0 - dkn - skn, 0.0, 1.0)
+    let ns = 1.0 - snow_k
+    SplatW {
+        grass: w_grass * ns, dry: w_dry * ns, soil: w_soil * ns, scree: w_scree * ns,
+        rock: w_rock * ns, gravel: w_gravel * ns, snow: snow_k,
+    }
+}
+
+// ---------------------------------------------------------------- tile set + bake
+
+/// Mip-chained material tiles for all 7 kinds.
+pub struct MatSet {
+    pub mips: Vec<MatTileMips>
+}
+
+/// Builds a `MatSet` from caller-supplied base-level tiles (e.g. the committed
+/// CC0 PNG fixtures decoded by the example). Tiles are matched to kinds by
+/// `kind`; any missing kind falls back to a 16×16 procedural tile (seed 11).
+/// Box-filtered mip chains are built for every tile. Pure and deterministic.
+pub fn mat_set_from_tiles(tiles: Vec<MatTile>) -> MatSet {
+    let mips = Vec.with_capacity<MatTileMips>(MAT_COUNT)
+    let k = 0u64
+    while k < MAT_COUNT {
+        let found = false
+        let i = 0u64
+        while i < tiles.len() {
+            if tiles[i].kind == k {
+                mips.push(mat_tile_mips(tiles[i]))
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            mips.push(mat_tile_mips(mat_tile_new(k, 11u64, 16u64)))
+        }
+        k += 1u64
+    }
+    MatSet { mips: mips }
+}
+
+/// Builds the full material set (7 tiles + mip chains), `n` x `n` texels.
+pub fn mat_set_new(seed: u64, n: u64) -> MatSet {
+    let mips = Vec.with_capacity<MatTileMips>(7u64)
+    let k = 0u64
+    while k < MAT_COUNT {
+        mips.push(mat_tile_mips(mat_tile_new(k, seed, n)))
+        k += 1u64
+    }
+    MatSet { mips: mips }
+}
+
+/// Raw bytes of the 3 shipped maps of a set (albedo + normal_height + orm,
+/// base level): `7 * 3 * n * n * 4`.
+pub fn mat_set_bytes(m: view MatSet) -> u64 {
+    let n = m.mips[0u64].levels[0u64].n
+    MAT_COUNT * 3u64 * n * n * 4u64
+}
+
+/// Bilinear sample of one map of a material tile at the mip level chosen for
+/// bake footprint `foot_m` (metres). `which`: 0 albedo, 1 normal_height, 2 orm.
+priv fn tile_at(m: view MatSet, kind: u64, u: f64, v: f64, foot_m: f64, which: u64) -> [f64; 4] {
+    let tile_m = mat_tile_m(kind)
+    let full = m.mips[kind].levels[0u64].n
+    let px_m = tile_m / full.to_f64()
+    let ratio = if foot_m > px_m { foot_m / px_m } else { 1.0 }
+    let lvl = std.f64.log2(ratio).to_i64()
+    let max_l = m.mips[kind].levels.len() - 1u64
+    let li = if lvl < 0i64 { 0u64 } else if lvl.to_u64() > max_l { max_l } else { lvl.to_u64() }
+    let nlv = m.mips[kind].levels[li].n
+    if which == 0u64 {
+        tile_sample_rgba(m.mips[kind].levels[li].albedo.view_of(), nlv, u, v)
+    } else if which == 1u64 {
+        tile_sample_rgba(m.mips[kind].levels[li].normal_height.view_of(), nlv, u, v)
+    } else {
+        tile_sample_rgba(m.mips[kind].levels[li].orm.view_of(), nlv, u, v)
+    }
+}
+
+/// Computes v4 chunk material: tile-sampled splat albedo, tangent normal from
+/// the tile normal maps (triplanar on cliffs), ORM (DEM cavity AO x tile AO,
+/// blended roughness), macro variation. Textures inside `hf` are untouched.
+/// Deterministic.
+pub fn bake_chunk_material_v4(
+    hf: Heightfield, chunk: ChunkMesh, params: MaterialParamsV4,
+    m: view MatSet, sm: view SurfaceMaps,
+) -> ChunkTex {
+    let w = if chunk.tex_w < 4u64 { 4u64 } else { chunk.tex_w }
+    let hh = if chunk.tex_h < 2u64 { 2u64 } else { chunk.tex_h }
+    let n = w * hh
+    let albedo_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let normal_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let roughness_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let orm_rgba = Vec.with_capacity<u8>(n * 4u64)
+    let spec = RingSpec {
+        ring_id: chunk.ring_id, r0: chunk.r0, r1: chunk.r1, radial_exp: chunk.radial_exp,
+        segments: chunk.segments, rows: chunk.rows, skirt_m: chunk.skirt_m, tex_w: w, tex_h: hh,
+    }
+    let s = hash_u64(params.seed, hf.params.seed, 0x7E44A1u64)
+    let s_brk = seed_stream(s, 3u64)
+    let s_fin = seed_stream(s, 4u64)
+    let two_pi = 2.0 * std.f64.PI
+    let rough_sum = 0.0
+    let py = 0u64
+    while py < hh {
+        let v = (py.to_f64() + 0.5) / hh.to_f64()
+        let px = 0u64
+        while px < w {
+            let u = (px.to_f64() + 0.5) / w.to_f64()
+            let (x, z) = ring_world_xz(spec, chunk.center_x, chunk.center_z, u, v)
+            let hgt = height_at(hf, x, z)
+            let (gx, gz) = gradient_at(hf, x, z)
+            let nrm = normal_at(hf, x, z)
+            let slope = 1.0 - nrm[1]
+            let th = u * two_pi
+            let cth = std.f64.cos(th)
+            let sth = std.f64.sin(th)
+            // texel footprint in metres -> tile mip level
+            let rad = ring_radius(spec, v)
+            let arc = two_pi * rad / chunk.segments.to_f64()
+            let r2 = ring_radius(spec, if v + 1.0 / hh.to_f64() < 1.0 { v + 1.0 / hh.to_f64() } else { 1.0 })
+            let rad_step = std.f64.abs(r2 - rad)
+            let foot = if arc > rad_step { arc } else { rad_step }
+
+            let sw = splat_v4_at(hf, params, sm, x, z)
+            // triplanar cliff weight (steep faces sample rock/scree on x/y, z/y)
+            let brk = noise2(s_brk, x * 0.037, z * 0.037)
+            let w_cliff = if params.triplanar { smoothstep(params.cliff_slope, params.cliff_slope + 0.10, slope + (brk - 0.5) * 0.04) } else { 0.0 }
+            let ax = std.f64.abs(nrm[0])
+            let az = std.f64.abs(nrm[2])
+            let axz = ax + az + 1.0e-6
+            let wx = ax / axz
+            let wz = az / axz
+            let w_pl = 1.0 - w_cliff
+
+            let r = 0.0
+            let g = 0.0
+            let bl = 0.0
+            let gro = 0.0      // world gradient of micro height, x
+            let gy = 0.0       // ... y
+            let gz3 = 0.0      // ... z
+            let ao_t = 0.0
+            let rough_t = 0.0
+
+            // ---- rock
+            if sw.rock > 0.004 {
+                let tm = mat_tile_m(MAT_ROCK)
+                let a0 = tile_at(m, MAT_ROCK, x / tm, z / tm, foot, 0u64)
+                let n0 = tile_at(m, MAT_ROCK, x / tm, z / tm, foot, 1u64)
+                let o0 = tile_at(m, MAT_ROCK, x / tm, z / tm, foot, 2u64)
+                let a1 = tile_at(m, MAT_ROCK, x / tm, hgt / tm, foot, 0u64)
+                let n1 = tile_at(m, MAT_ROCK, x / tm, hgt / tm, foot, 1u64)
+                let o1 = tile_at(m, MAT_ROCK, x / tm, hgt / tm, foot, 2u64)
+                let a2 = tile_at(m, MAT_ROCK, z / tm, hgt / tm, foot, 0u64)
+                let n2 = tile_at(m, MAT_ROCK, z / tm, hgt / tm, foot, 1u64)
+                let o2 = tile_at(m, MAT_ROCK, z / tm, hgt / tm, foot, 2u64)
+                let ar = (a0[0] * w_pl + (a1[0] * wx + a2[0] * wz) * w_cliff)
+                let ag = (a0[1] * w_pl + (a1[1] * wx + a2[1] * wz) * w_cliff)
+                let ab = (a0[2] * w_pl + (a1[2] * wx + a2[2] * wz) * w_cliff)
+                let ao_r = o0[0] * w_pl + (o1[0] * wx + o2[0] * wz) * w_cliff
+                let ro_r = o0[1] * w_pl + (o1[1] * wx + o2[1] * wz) * w_cliff
+                r += sw.rock * ar
+                g += sw.rock * ag
+                bl += sw.rock * ab
+                ao_t += sw.rock * ao_r
+                rough_t += sw.rock * ro_r
+                // slopes from tile normals: s = -n.xy / n.z
+                let sp0x = -(n0[0] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                let sp0y = -(n0[1] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                let sp1x = -(n1[0] * 2.0 - 1.0) / std.f64.max(n1[2] * 2.0 - 1.0, 0.15)
+                let sp1y = -(n1[1] * 2.0 - 1.0) / std.f64.max(n1[2] * 2.0 - 1.0, 0.15)
+                let sp2x = -(n2[0] * 2.0 - 1.0) / std.f64.max(n2[2] * 2.0 - 1.0, 0.15)
+                let sp2y = -(n2[1] * 2.0 - 1.0) / std.f64.max(n2[2] * 2.0 - 1.0, 0.15)
+                gro += sw.rock * (sp0x * w_pl + sp1x * wx * w_cliff)
+                gy += sw.rock * (sp1y * wx * w_cliff)
+                gz3 += sw.rock * (sp0y * w_pl + sp2x * wz * w_cliff)
+                gy += sw.rock * (sp2y * wz * w_cliff)
+            }
+            // ---- scree (same triplanar treatment)
+            if sw.scree > 0.004 {
+                let tm = mat_tile_m(MAT_SCREE)
+                let a0 = tile_at(m, MAT_SCREE, x / tm, z / tm, foot, 0u64)
+                let n0 = tile_at(m, MAT_SCREE, x / tm, z / tm, foot, 1u64)
+                let o0 = tile_at(m, MAT_SCREE, x / tm, z / tm, foot, 2u64)
+                let a1 = tile_at(m, MAT_SCREE, x / tm, hgt / tm, foot, 0u64)
+                let n1 = tile_at(m, MAT_SCREE, x / tm, hgt / tm, foot, 1u64)
+                let o1 = tile_at(m, MAT_SCREE, x / tm, hgt / tm, foot, 2u64)
+                let a2 = tile_at(m, MAT_SCREE, z / tm, hgt / tm, foot, 0u64)
+                let n2 = tile_at(m, MAT_SCREE, z / tm, hgt / tm, foot, 1u64)
+                let o2 = tile_at(m, MAT_SCREE, z / tm, hgt / tm, foot, 2u64)
+                r += sw.scree * (a0[0] * w_pl + (a1[0] * wx + a2[0] * wz) * w_cliff)
+                g += sw.scree * (a0[1] * w_pl + (a1[1] * wx + a2[1] * wz) * w_cliff)
+                bl += sw.scree * (a0[2] * w_pl + (a1[2] * wx + a2[2] * wz) * w_cliff)
+                ao_t += sw.scree * (o0[0] * w_pl + (o1[0] * wx + o2[0] * wz) * w_cliff)
+                rough_t += sw.scree * (o0[1] * w_pl + (o1[1] * wx + o2[1] * wz) * w_cliff)
+                let sp0x = -(n0[0] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                let sp0y = -(n0[1] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                let sp1x = -(n1[0] * 2.0 - 1.0) / std.f64.max(n1[2] * 2.0 - 1.0, 0.15)
+                let sp1y = -(n1[1] * 2.0 - 1.0) / std.f64.max(n1[2] * 2.0 - 1.0, 0.15)
+                let sp2x = -(n2[0] * 2.0 - 1.0) / std.f64.max(n2[2] * 2.0 - 1.0, 0.15)
+                let sp2y = -(n2[1] * 2.0 - 1.0) / std.f64.max(n2[2] * 2.0 - 1.0, 0.15)
+                gro += sw.scree * (sp0x * w_pl + sp1x * wx * w_cliff)
+                gy += sw.scree * (sp1y * wx * w_cliff)
+                gz3 += sw.scree * (sp0y * w_pl + sp2x * wz * w_cliff)
+                gy += sw.scree * (sp2y * wz * w_cliff)
+            }
+            // ---- planar ground materials
+            let kinds: [u64; 5] = [MAT_GRASS, MAT_DRY, MAT_SOIL, MAT_GRAVEL, MAT_SNOW]
+            let wts: [f64; 5] = [sw.grass, sw.dry, sw.soil, sw.gravel, sw.snow]
+            let kg = 0u64
+            while kg < 5u64 {
+                let wt = wts[kg]
+                if wt > 0.004 {
+                    let mk = kinds[kg]
+                    let tm = mat_tile_m(mk)
+                    let a0 = tile_at(m, mk, x / tm, z / tm, foot, 0u64)
+                    let n0 = tile_at(m, mk, x / tm, z / tm, foot, 1u64)
+                    let o0 = tile_at(m, mk, x / tm, z / tm, foot, 2u64)
+                    r += wt * a0[0]
+                    g += wt * a0[1]
+                    bl += wt * a0[2]
+                    ao_t += wt * o0[0]
+                    rough_t += wt * o0[1]
+                    let spx = -(n0[0] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                    let spy = -(n0[1] * 2.0 - 1.0) / std.f64.max(n0[2] * 2.0 - 1.0, 0.15)
+                    gro += wt * spx
+                    gz3 += wt * spy
+                }
+                kg += 1u64
+            }
+
+            // project the world micro-gradient onto the ring tangent frame
+            let slope_t = gro * cth + gz3 * sth + gy * (gx * cth + gz * sth)
+            let slope_b = gro * sth - gz3 * cth + gy * (gx * sth - gz * cth)
+            let ntx = -slope_t * params.normal_strength
+            let nty = -slope_b * params.normal_strength
+            let nlen = std.f64.sqrt(ntx * ntx + nty * nty + 1.0)
+
+            // macro variation (low-frequency) + meso variation (60/18/6 m patch
+            // breakup so the baked maps carry meadow patching at chunk scale)
+            let mac = sm_at(sm.macro.view_of(), sm, x, z) - 0.5
+            let mac2 = sm_at(sm.macro2.view_of(), sm, x, z) - 0.5
+            let mn1 = noise2(seed_stream(s, 71u64), x * 0.017, z * 0.017) - 0.5
+            let mn2 = noise2(seed_stream(s, 72u64), x * 0.055, z * 0.055) - 0.5
+            let mn3 = noise2(seed_stream(s, 73u64), x * 0.17, z * 0.17) - 0.5
+            let mlum = 1.0 + params.macro_strength * 2.0 * mac
+                + params.meso_strength * (0.26 * mn1 + 0.20 * mn2 + 0.14 * mn3)
+            let mwr = 1.0 + params.macro_strength * 1.1 * mac2 + params.meso_strength * 0.12 * mn2
+            let mwb = 1.0 - params.macro_strength * 1.1 * mac2 - params.meso_strength * 0.12 * mn2
+            let mg = 1.0 + params.meso_strength * 0.06 * mn1
+            // band-limited world-scale micro detail (1.2 / 3.4 / 10 m waves),
+            // each faded out where the texel footprint cannot resolve it, so
+            // rings blend without a frequency jump (no speckle, no banding)
+            let k0 = smoothstep(2.0 * foot, 4.0 * foot, 0.50)
+            let k1 = smoothstep(2.0 * foot, 4.0 * foot, 1.2)
+            let k2 = smoothstep(2.0 * foot, 4.0 * foot, 3.4)
+            let k3 = smoothstep(2.0 * foot, 4.0 * foot, 10.0)
+            let mi0 = (noise2(seed_stream(s, 80u64), x * 2.0, z * 2.0) - 0.5) * k0
+            let mi1 = (noise2(seed_stream(s, 81u64), x * 0.8333, z * 0.8333) - 0.5) * k1
+            let mi2 = (noise2(seed_stream(s, 82u64), x * 0.2941, z * 0.2941) - 0.5) * k2
+            let mi3 = (noise2(seed_stream(s, 83u64), x * 0.10, z * 0.10) - 0.5) * k3
+            let mic = 1.0 + params.micro_strength * (0.24 * mi0 + 0.26 * mi1 + 0.24 * mi2 + 0.18 * mi3)
+            let mwarm = params.micro_strength * (mi1 + mi2)
+            let cr = clamp_f64(r * mlum * mwr * mic * (1.0 - 0.05 * mwarm), 0.0, 1.0)
+            let cg = clamp_f64(g * mlum * mg * mic, 0.0, 1.0)
+            let cb = clamp_f64(bl * mlum * mwb * mic * (1.0 + 0.07 * mwarm), 0.0, 1.0)
+
+            // cavity AO from DEM concavity + tile AO + mild slope agent
+            let cav = sm_at(sm.cavity.view_of(), sm, x, z)
+            let cav_k = 1.0 - (1.0 - cav) * params.cavity_strength
+            let steep = smoothstep(0.10, 0.55, slope)
+            let ao = clamp_f64(ao_t * cav_k * (1.0 - 0.12 * steep), 0.35, 1.0)
+            let rough = clamp_f64(rough_t, 0.3, 0.99)
+            let rb = u8c(rough)
+
+            albedo_rgba.push(u8c(cr))
+            albedo_rgba.push(u8c(cg))
+            albedo_rgba.push(u8c(cb))
+            albedo_rgba.push(255u8)
+            normal_rgba.push(u8c(ntx / nlen * 0.5 + 0.5))
+            normal_rgba.push(u8c(nty / nlen * 0.5 + 0.5))
+            normal_rgba.push(u8c((1.0 / nlen) * 0.5 + 0.5))
+            normal_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(rb)
+            roughness_rgba.push(255u8)
+            orm_rgba.push(u8c(ao))
+            orm_rgba.push(rb)
+            orm_rgba.push(0u8)
+            orm_rgba.push(255u8)
+            rough_sum += rough
+            px += 1u64
+        }
+        py += 1u64
+    }
+    let mean = if n == 0u64 { 0.0 } else { rough_sum / n.to_f64() }
+    ChunkTex {
+        w: w, h: hh, albedo_rgba: albedo_rgba, normal_rgba: normal_rgba,
+        roughness_rgba: roughness_rgba, orm_rgba: orm_rgba, mean_roughness: mean.to_f32(),
+    }
+}
+
+// ---------------------------------------------------------------- detail tiles (1024², normal mode)
+
+/// Side length of the 1024² detail normal+height tiles (gpu3d v0.14 slot 9
+/// normal mode, alpha used for parallax height).
+pub const DETAIL_NORMAL_SIZE: u64 = 1024u64
+
+/// World size in metres one repeat of a detail normal tile covers
+/// (`detail_scale` in gpu3d world-UV mode).
+pub const DETAIL_NORMAL_TILE_M: f64 = 32.0
+
+/// Material-tile repeats per detail tile for the ground (grass-soil) tile:
+/// 8 repeats × 4 m grass tile = 32 m.
+pub const DETAIL_GROUND_REPEATS: u64 = 8u64
+
+/// Material-tile repeats per detail tile for the rock tile: 4 repeats × 8 m
+/// rock tile = 32 m.
+pub const DETAIL_ROCK_REPEATS: u64 = 4u64
+
+/// Builds a detail normal+height tile directly from a material set (the pure
+/// rebuild path; the committed fixtures are the CC0-derived art from
+/// `scripts/gen_material_tiles.py`). `kind`: 0 ground (grass + soil blended by
+/// a periodic 4-cell fBm mask), 1 rock. Output RGB is the tangent-space micro
+/// normal (0.5-centred), A the normalised micro height (0.5-centred). The
+/// tile repeats the material tiles at their world scale (`DETAIL_GROUND_REPEATS`
+/// / `DETAIL_ROCK_REPEATS`), sampling the material mip whose texel size
+/// matches the output texel (3.1 cm at `n = 1024`, 32 m tile). Deterministic.
+pub fn detail_tile_from_materials(m: view MatSet, kind: u64, n: u64) -> TexRgba {
+    let nn = if n < 64u64 { 64u64 } else { n }
+    let count = nn * nn
+    let rgba = Vec.with_capacity<u8>(count * 4u64)
+    let reps = if kind == 0u64 { DETAIL_GROUND_REPEATS } else { DETAIL_ROCK_REPEATS }
+    let out_texel_m = DETAIL_NORMAL_TILE_M / nn.to_f64()
+    let s = seed_stream(0x5717u64, 91u64)
+    let j = 0u64
+    while j < count {
+        let ix = j % nn
+        let iy = j / nn
+        let du = (ix.to_f64() + 0.5) / nn.to_f64()
+        let dv = (iy.to_f64() + 0.5) / nn.to_f64()
+        let ru = du * reps.to_f64()
+        let rv = dv * reps.to_f64()
+        let u = ru - std.f64.floor(ru)
+        let v = rv - std.f64.floor(rv)
+        if kind == 0u64 {
+            // grass + soil tiles at the mip matching the 3.1 cm output texel
+            let nog = tile_at(m, MAT_GRASS, u, v, out_texel_m, 1u64)
+            let nos = tile_at(m, MAT_SOIL, u, v, out_texel_m, 1u64)
+            let mask = smoothstep(0.42, 0.58, pfbm(s, du, dv, 4i64, 3u64))
+            let ngx = nog[0] * 2.0 - 1.0
+            let ngy = nog[1] * 2.0 - 1.0
+            let ngz = std.f64.max(nog[2] * 2.0 - 1.0, 0.05)
+            let nsx = nos[0] * 2.0 - 1.0
+            let nsy = nos[1] * 2.0 - 1.0
+            let nsz = std.f64.max(nos[2] * 2.0 - 1.0, 0.05)
+            let bx = ngx * (1.0 - mask) + nsx * mask
+            let by = ngy * (1.0 - mask) + nsy * mask
+            let bz = std.f64.max(ngz * (1.0 - mask) + nsz * mask, 0.05)
+            let bl = std.f64.sqrt(bx * bx + by * by + bz * bz)
+            let inv = if bl > 1.0e-9 { 1.0 / bl } else { 1.0 }
+            rgba.push(u8c((bx * inv) * 0.5 + 0.5))
+            rgba.push(u8c((by * inv) * 0.5 + 0.5))
+            rgba.push(u8c((bz * inv) * 0.5 + 0.5))
+            rgba.push(u8c(nog[3] * (1.0 - mask) + nos[3] * mask))
+        } else {
+            let nr = tile_at(m, MAT_ROCK, u, v, out_texel_m, 1u64)
+            let nx = nr[0] * 2.0 - 1.0
+            let ny = nr[1] * 2.0 - 1.0
+            let nz = std.f64.max(nr[2] * 2.0 - 1.0, 0.05)
+            let l = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let inv = if l > 1.0e-9 { 1.0 / l } else { 1.0 }
+            rgba.push(u8c((nx * inv) * 0.5 + 0.5))
+            rgba.push(u8c((ny * inv) * 0.5 + 0.5))
+            rgba.push(u8c((nz * inv) * 0.5 + 0.5))
+            rgba.push(u8c(nr[3]))
+        }
+        j += 1u64
+    }
+    TexRgba { w: nn, h: nn, rgba: rgba }
+}
+
+/// PNG-ready image view of a detail normal+height tile (`png.encode` it).
+pub fn detail_normal_png(tex: TexRgba) -> png.Image {
+    png.Image { w: tex.w, h: tex.h, rgba: tex.rgba.clone() }
+}
+
+/// 1024² procedural fallback detail tile for gpu3d v0.14 slot 9 normal mode:
+/// RGB = tangent-space micro normal (band-limited), A = micro height
+/// (0.5-centred). `kind`: 0 ground (grass-soil blend), 1 rock. The CC0-derived
+/// tiles from `scripts/gen_material_tiles.py` supersede this art.
+pub fn detail_normal_tile(seed: u64, n: u64, kind: u64) -> TexRgba {
+    let nn = if n < 64u64 { 64u64 } else { n }
+    let count = nn * nn
+    let hs = Vec.with_capacity<f32>(count)
+    let k = 0u64
+    while k < count {
+        let ix = k % nn
+        let iy = k / nn
+        let u = (ix.to_f64() + 0.5) / nn.to_f64()
+        let v = (iy.to_f64() + 0.5) / nn.to_f64()
+        // periodic height: tufts/blades for ground; fracture + strata for rock
+        let h = if kind == 0u64 {
+            0.022 * (pfbm(seed_stream(seed, 1u64), u, v, 12i64, 3u64) - 0.5)
+                + 0.020 * (pfbm(seed_stream(seed, 2u64), u, v, 60i64, 2u64) - 0.5)
+                + 0.013 * (pnoise(seed_stream(seed, 3u64), u, v, 180i64, 180i64) - 0.5)
+                + 0.007 * (pnoise(seed_stream(seed, 5u64), u, v, 320i64, 320i64) - 0.5)
+        } else {
+            0.030 * (pfbm(seed_stream(seed, 1u64), u, v, 8i64, 3u64) - 0.5)
+                + 0.024 * (pfbm(seed_stream(seed, 4u64), u, v, 40i64, 2u64) - 0.5)
+                + 0.013 * (pnoise(seed_stream(seed, 3u64), u, v, 170i64, 170i64) - 0.5)
+                + 0.007 * (pnoise(seed_stream(seed, 6u64), u, v, 320i64, 320i64) - 0.5)
+        }
+        hs.push(h.to_f32())
+        k += 1u64
+    }
+    let hs_s = box_blur_sq(hs.view_of(), nn, 1i64)
+    let rgba = Vec.with_capacity<u8>(count * 4u64)
+    let dx = 1.0 / nn.to_f64()
+    let j = 0u64
+    while j < count {
+        let ix = j % nn
+        let iy = j / nn
+        let xm = pmod(ix.to_i64() - 1i64, nn.to_i64()).to_u64()
+        let xp = pmod(ix.to_i64() + 1i64, nn.to_i64()).to_u64()
+        let ym = pmod(iy.to_i64() - 1i64, nn.to_i64()).to_u64()
+        let yp = pmod(iy.to_i64() + 1i64, nn.to_i64()).to_u64()
+        // detail tile is sampled in tile units, so slope per tile-u is scaled by tile px
+        let dhu = (hs_s[iy * nn + xp].to_f64() - hs_s[iy * nn + xm].to_f64()) / (2.0 * dx)
+        let dhv = (hs_s[yp * nn + ix].to_f64() - hs_s[ym * nn + ix].to_f64()) / (2.0 * dx)
+        let nscale = if kind == 0u64 { 0.42 } else { 0.52 }
+        let nx = -dhu * nscale
+        let ny = -dhv * nscale
+        let len = std.f64.sqrt(nx * nx + ny * ny + 1.0)
+        rgba.push(u8c(nx / len * 0.5 + 0.5))
+        rgba.push(u8c(ny / len * 0.5 + 0.5))
+        rgba.push(u8c((1.0 / len) * 0.5 + 0.5))
+        rgba.push(u8c(0.5 + hs[j].to_f64() * 6.0))
+        j += 1u64
+    }
+    TexRgba { w: nn, h: nn, rgba: rgba }
+}
