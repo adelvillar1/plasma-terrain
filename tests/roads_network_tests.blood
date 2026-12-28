@@ -1,0 +1,1121 @@
+/// Road-network tests for `terrain` v0.5.0: graph topology (X / T / Y / skew /
+/// cul-de-sac), class widths, junction polygons and corner fillet arcs,
+/// watertight trimmed strips, kerb/sidewalk loops with arcs and dropped-kerb
+/// ramps, trimmed markings, draped junction surfaces, determinism, budgets and
+/// legacy byte-identity. Pinned numbers match `tests/fixtures/NOTES.md`
+/// (junction probe table).
+namespace terrain
+
+// ---------------------------------------------------------------- helpers
+
+priv fn rn_ok(a: f64, b: f64, eps: f64) -> bool {
+    let d = std.f64.abs(a - b)
+    if d != d { false } else { d <= eps }
+}
+
+priv fn rn_fin(x: f64) -> bool {
+    x == x && x > -1.0e30 && x < 1.0e30
+}
+
+priv fn rn_fnv_f32(xs: [f32]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < xs.len() {
+        h = h ^ std.f32.to_bits(xs[i]).to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    h
+}
+
+priv fn rn_fnv_u32(xs: [u32]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < xs.len() {
+        h = h ^ xs[i].to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    h
+}
+
+/// Rolling synthetic heightfield over ±120 m, 129² samples (cell 1.875 m).
+priv fn nhf() -> Heightfield {
+    let n = 129u64
+    let half = 120.0
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = -half + cell * iz.to_f64()
+        let ix = 0u64
+        while ix < n {
+            let x = -half + cell * ix.to_f64()
+            let h = 10.0 + 0.035 * x + 0.012 * z + 1.6 * std.f64.sin(0.05 * x) * std.f64.cos(0.043 * z)
+            hs.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    match heightfield_from_dem(hs, 0.0, 0.0, half, n) {
+        .Some(v) => v
+        .None => heightfield_new(HeightParams.default(), 0.0, 0.0, 4.0, 2u64)
+    }
+}
+
+/// X junction: two residential ways (7.0 m) sharing the centre vertex, 4 arms × 60 m.
+priv fn net_x() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(2u64)
+    ways.push(road_way([-60.0, 0.0, 0.0, 0.0, 60.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, -60.0, 0.0, 0.0, 0.0, 60.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// T junction: main residential way with a shared centre vertex + side street
+/// ending on the vertex (3 arms).
+priv fn net_t() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(2u64)
+    ways.push(road_way([-60.0, 0.0, 0.0, 0.0, 60.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, 0.0, 60.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// Y junction: three residential arms 120° apart from the centre vertex.
+priv fn net_y() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(3u64)
+    ways.push(road_way([0.0, 0.0, 0.0, 60.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, -51.96152422706632, -30.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, 51.96152422706632, -30.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// Skew-4 junction: four residential arms at 15°, 110°, 185°, 290° (gaps 95/75/105/85°).
+priv fn net_skew() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(4u64)
+    ways.push(road_way([0.0, 0.0, 57.95554890913833, 15.529142706224098], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, -20.52120861954784, 56.38155722954256], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, -59.77486421389231, -5.230809111996699], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, 0.0, 17.10067072528951, -56.46650490906393], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// Cul-de-sac: one residential way from the centre to the west (both ends dead ends).
+priv fn net_cul() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(1u64)
+    ways.push(road_way([0.0, 0.0, -60.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// 100 m straight residential way (dead-end caps at both ends).
+priv fn net_straight_100() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(1u64)
+    ways.push(road_way([0.0, 0.0, 100.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+/// 100 m straight way of a given class.
+priv fn net_class_100(class: u64) -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(1u64)
+    ways.push(road_way([0.0, 0.0, 100.0, 0.0], class))
+    road_network_from_polylines(ways)
+}
+
+/// Probe-table network by row index: 0 X, 1 T, 2 Y, 3 skew-4, 4 cul-de-sac.
+priv fn probe_net(i: u64) -> RoadNetwork {
+    if i == 0u64 { net_x() }
+    else if i == 1u64 { net_t() }
+    else if i == 2u64 { net_y() }
+    else if i == 3u64 { net_skew() }
+    else { net_cul() }
+}
+
+/// Reference pipeline: network + junction polygons.
+priv fn juncs(net: RoadNetwork) -> Vec<Junction> {
+    junction_polygons(net, JunctionOpts.default())
+}
+
+/// Index of the junction with the largest degree (ties: lowest index).
+priv fn main_junction(js: Vec<Junction>) -> u64 {
+    let best = 0u64
+    let i = 0u64
+    while i < js.len() {
+        if js[i].degree > js[best].degree { best = i }
+        i += 1u64
+    }
+    best
+}
+
+/// Sum of triangle areas of an indexed mesh in xz (positions interleaved xyz).
+priv fn mesh_area_xz(pos: [f32], idx: [u32]) -> f64 {
+    let acc = 0.0
+    let t = 0u64
+    let nt = idx.len() / 3u64
+    while t < nt {
+        let ia = idx[t * 3u64].to_u64()
+        let ib = idx[t * 3u64 + 1u64].to_u64()
+        let ic = idx[t * 3u64 + 2u64].to_u64()
+        let ax = pos[ia * 3u64].to_f64()
+        let az = pos[ia * 3u64 + 2u64].to_f64()
+        let bx = pos[ib * 3u64].to_f64()
+        let bz = pos[ib * 3u64 + 2u64].to_f64()
+        let cx = pos[ic * 3u64].to_f64()
+        let cz = pos[ic * 3u64 + 2u64].to_f64()
+        acc += 0.5 * std.f64.abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax))
+        t += 1u64
+    }
+    acc
+}
+
+/// True when every triangle of mesh `pos`/`idx` has an upward (+Y) face
+/// (CW in the x, z plane).
+priv fn mesh_all_up(pos: [f32], idx: [u32]) -> bool {
+    let t = 0u64
+    let nt = idx.len() / 3u64
+    while t < nt {
+        let ia = idx[t * 3u64].to_u64()
+        let ib = idx[t * 3u64 + 1u64].to_u64()
+        let ic = idx[t * 3u64 + 2u64].to_u64()
+        let ax = pos[ia * 3u64].to_f64()
+        let az = pos[ia * 3u64 + 2u64].to_f64()
+        let bx = pos[ib * 3u64].to_f64()
+        let bz = pos[ib * 3u64 + 2u64].to_f64()
+        let cx = pos[ic * 3u64].to_f64()
+        let cz = pos[ic * 3u64 + 2u64].to_f64()
+        let cr = (bx - ax) * (cz - az) - (bz - az) * (cx - ax)
+        if cr > 1.0e-9 { return false }
+        t += 1u64
+    }
+    true
+}
+
+/// Overlap area (m²) between two triangle soups given as positions/indices.
+priv fn mesh_overlap_area(pa: [f32], ia: [u32], pb: [f32], ib: [u32]) -> f64 {
+    let acc = 0.0
+    let ta = ia.len() / 3u64
+    let tb = ib.len() / 3u64
+    let na = pa.len() / 3u64
+    let nb = pb.len() / 3u64
+    if na < 3u64 || nb < 3u64 { return 0.0 }
+    let mut_aminx = 1.0e300
+    let mut_amaxx = -1.0e300
+    let mut_aminz = 1.0e300
+    let mut_amaxz = -1.0e300
+    let i = 0u64
+    while i < na {
+        let x = pa[i * 3u64].to_f64()
+        let z = pa[i * 3u64 + 2u64].to_f64()
+        if x < mut_aminx { mut_aminx = x }
+        if x > mut_amaxx { mut_amaxx = x }
+        if z < mut_aminz { mut_aminz = z }
+        if z > mut_amaxz { mut_amaxz = z }
+        i += 1u64
+    }
+    let mut_bminx = 1.0e300
+    let mut_bmaxx = -1.0e300
+    let mut_bminz = 1.0e300
+    let mut_bmaxz = -1.0e300
+    let j = 0u64
+    while j < nb {
+        let x = pb[j * 3u64].to_f64()
+        let z = pb[j * 3u64 + 2u64].to_f64()
+        if x < mut_bminx { mut_bminx = x }
+        if x > mut_bmaxx { mut_bmaxx = x }
+        if z < mut_bminz { mut_bminz = z }
+        if z > mut_bmaxz { mut_bmaxz = z }
+        j += 1u64
+    }
+    if mut_amaxx < mut_bminx || mut_bmaxx < mut_aminx || mut_amaxz < mut_bminz || mut_bmaxz < mut_aminz {
+        return 0.0
+    }
+    let t1 = 0u64
+    while t1 < ta {
+        let a0 = ia[t1 * 3u64].to_u64()
+        let a1 = ia[t1 * 3u64 + 1u64].to_u64()
+        let a2 = ia[t1 * 3u64 + 2u64].to_u64()
+        let tri_a: [f64; 6] = [
+            pa[a0 * 3u64].to_f64(), pa[a0 * 3u64 + 2u64].to_f64(),
+            pa[a1 * 3u64].to_f64(), pa[a1 * 3u64 + 2u64].to_f64(),
+            pa[a2 * 3u64].to_f64(), pa[a2 * 3u64 + 2u64].to_f64(),
+        ]
+        let mut_ax0 = std.f64.min(tri_a[0], std.f64.min(tri_a[2], tri_a[4]))
+        let mut_ax1 = std.f64.max(tri_a[0], std.f64.max(tri_a[2], tri_a[4]))
+        let mut_az0 = std.f64.min(tri_a[1], std.f64.min(tri_a[3], tri_a[5]))
+        let mut_az1 = std.f64.max(tri_a[1], std.f64.max(tri_a[3], tri_a[5]))
+        let t2 = 0u64
+        while t2 < tb {
+            let b0 = ib[t2 * 3u64].to_u64()
+            let b1 = ib[t2 * 3u64 + 1u64].to_u64()
+            let b2 = ib[t2 * 3u64 + 2u64].to_u64()
+            let tri_b: [f64; 6] = [
+                pb[b0 * 3u64].to_f64(), pb[b0 * 3u64 + 2u64].to_f64(),
+                pb[b1 * 3u64].to_f64(), pb[b1 * 3u64 + 2u64].to_f64(),
+                pb[b2 * 3u64].to_f64(), pb[b2 * 3u64 + 2u64].to_f64(),
+            ]
+            let bx0 = std.f64.min(tri_b[0], std.f64.min(tri_b[2], tri_b[4]))
+            let bx1 = std.f64.max(tri_b[0], std.f64.max(tri_b[2], tri_b[4]))
+            if bx1 >= mut_ax0 && bx0 <= mut_ax1 {
+                let bz0 = std.f64.min(tri_b[1], std.f64.min(tri_b[3], tri_b[5]))
+                let bz1 = std.f64.max(tri_b[1], std.f64.max(tri_b[3], tri_b[5]))
+                if bz1 >= mut_az0 && bz0 <= mut_az1 {
+                    acc += tri_overlap_area_xz(tri_a, tri_b)
+                }
+            }
+            t2 += 1u64
+        }
+        t1 += 1u64
+    }
+    acc
+}
+
+/// Every mesh vertex is at `height_at(hf, x, z) + y_off` within `eps`.
+priv fn mesh_heights_ok(hf: Heightfield, pos: [f32], y_off: f64, eps: f64) -> bool {
+    let n = pos.len() / 3u64
+    let i = 0u64
+    while i < n {
+        let x = pos[i * 3u64].to_f64()
+        let y = pos[i * 3u64 + 1u64].to_f64()
+        let z = pos[i * 3u64 + 2u64].to_f64()
+        let want = height_at(hf, x, z) + y_off
+        if !rn_ok(y, want, eps) { return false }
+        if !rn_fin(x) || !rn_fin(y) || !rn_fin(z) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Index of the first mesh vertex matching `(x, z)` within eps (or vertex count).
+priv fn mesh_find_vertex(pos: [f32], x: f64, z: f64, eps: f64) -> u64 {
+    let n = pos.len() / 3u64
+    let i = 0u64
+    while i < n {
+        let vx = pos[i * 3u64].to_f64()
+        let vz = pos[i * 3u64 + 2u64].to_f64()
+        if rn_ok(vx, x, eps) && rn_ok(vz, z, eps) { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Triangle sub-mesh selected by centroid inside a box.
+priv struct SubMesh {
+    pos: Vec<f32>,
+    idx: Vec<u32>,
+}
+
+priv fn mesh_tris_box(pos: [f32], idx: [u32], x0: f64, z0: f64, x1: f64, z1: f64) -> SubMesh {
+    let sp = Vec.with_capacity<f32>(0u64)
+    let si = Vec.with_capacity<u32>(0u64)
+    let t = 0u64
+    let nt = idx.len() / 3u64
+    while t < nt {
+        let ia = idx[t * 3u64].to_u64()
+        let ib = idx[t * 3u64 + 1u64].to_u64()
+        let ic = idx[t * 3u64 + 2u64].to_u64()
+        let cx = (pos[ia * 3u64].to_f64() + pos[ib * 3u64].to_f64() + pos[ic * 3u64].to_f64()) / 3.0
+        let cz = (pos[ia * 3u64 + 2u64].to_f64() + pos[ib * 3u64 + 2u64].to_f64() + pos[ic * 3u64 + 2u64].to_f64()) / 3.0
+        if cx >= x0 && cx <= x1 && cz >= z0 && cz <= z1 {
+            let b = sp.len() / 3u64
+            sp.push(pos[ia * 3u64]); sp.push(pos[ia * 3u64 + 1u64]); sp.push(pos[ia * 3u64 + 2u64])
+            sp.push(pos[ib * 3u64]); sp.push(pos[ib * 3u64 + 1u64]); sp.push(pos[ib * 3u64 + 2u64])
+            sp.push(pos[ic * 3u64]); sp.push(pos[ic * 3u64 + 1u64]); sp.push(pos[ic * 3u64 + 2u64])
+            si.push(b.to_u32()); si.push((b + 1u64).to_u32()); si.push((b + 2u64).to_u32())
+        }
+        t += 1u64
+    }
+    SubMesh { pos: sp, idx: si }
+}
+
+/// Counts mesh triangles with any vertex or the centroid inside `ring`.
+priv fn mark_tris_inside(pos: [f32], idx: [u32], ring: [f64]) -> u64 {
+    let bad = 0u64
+    let t = 0u64
+    let nt = idx.len() / 3u64
+    while t < nt {
+        let ia = idx[t * 3u64].to_u64()
+        let ib = idx[t * 3u64 + 1u64].to_u64()
+        let ic = idx[t * 3u64 + 2u64].to_u64()
+        let ax = pos[ia * 3u64].to_f64()
+        let az = pos[ia * 3u64 + 2u64].to_f64()
+        let bx = pos[ib * 3u64].to_f64()
+        let bz = pos[ib * 3u64 + 2u64].to_f64()
+        let cx = pos[ic * 3u64].to_f64()
+        let cz = pos[ic * 3u64 + 2u64].to_f64()
+        let mut_bad = false
+        if ring_contains_xz(ring, ax, az) || ring_contains_xz(ring, bx, bz) || ring_contains_xz(ring, cx, cz) { mut_bad = true }
+        if ring_contains_xz(ring, (ax + bx + cx) / 3.0, (az + bz + cz) / 3.0) { mut_bad = true }
+        if mut_bad { bad += 1u64 }
+        t += 1u64
+    }
+    bad
+}
+
+// ---------------------------------------------------------------- tests
+
+test "road network: class width table, path-only flag, width clamps, unknown class" {
+    assert rn_ok(road_width_for_class(LANE_CLASS_PRIMARY), 14.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_SECONDARY), 11.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_TERTIARY), 8.5, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_RESIDENTIAL), 7.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_LIVING_STREET), 6.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_SERVICE), 5.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_UNCLASSIFIED), 6.5, 1.0e-12)
+    assert rn_ok(road_width_for_class(LANE_CLASS_FOOTWAY), 0.0, 1.0e-12)
+    assert rn_ok(road_width_for_class(99u64), 6.5, 1.0e-12)
+    assert rn_ok(road_class_min_width(LANE_CLASS_SERVICE), 4.5, 1.0e-12)
+    assert rn_ok(road_class_max_width(LANE_CLASS_SERVICE), 6.0, 1.0e-12)
+    assert road_is_path_class(LANE_CLASS_FOOTWAY) && !road_is_path_class(LANE_CLASS_SERVICE)
+    assert road_class_name(LANE_CLASS_RESIDENTIAL) == "residential"
+    assert road_class_name(LANE_CLASS_FOOTWAY) == "footway"
+    assert road_class_name(LANE_CLASS_LIVING_STREET) == "living_street"
+    assert road_class_name(LANE_CLASS_UNCLASSIFIED) == "unclassified"
+    assert rn_ok(road_width_clamped(LANE_CLASS_SERVICE, 9.0), 6.0, 1.0e-12)
+    assert rn_ok(road_width_clamped(LANE_CLASS_SERVICE, 3.0), 4.5, 1.0e-12)
+    assert rn_ok(road_width_clamped(LANE_CLASS_SERVICE, 0.0), 5.0, 1.0e-12)
+    assert rn_ok(road_width_clamped(LANE_CLASS_RESIDENTIAL, 0.0), 7.0, 1.0e-12)
+    assert rn_ok(road_width_clamped(LANE_CLASS_PRIMARY, 30.0), 17.0, 1.0e-12)
+    assert rn_ok(road_width_clamped(LANE_CLASS_FOOTWAY, 5.0), 0.0, 1.0e-12)
+    assert road_class_has_center_line(LANE_CLASS_RESIDENTIAL, 7.0)
+    assert road_class_has_center_line(LANE_CLASS_UNCLASSIFIED, 6.5)
+    assert !road_class_has_center_line(LANE_CLASS_RESIDENTIAL, 5.9)
+    assert !road_class_has_center_line(LANE_CLASS_LIVING_STREET, 6.0)
+    assert !road_class_has_center_line(LANE_CLASS_SERVICE, 5.0)
+    assert !road_class_has_center_line(LANE_CLASS_FOOTWAY, 0.0)
+    let w = road_way_width([0.0, 0.0, 20.0, 0.0], LANE_CLASS_TERTIARY, 9.0, true)
+    assert rn_ok(w.width_m, 9.0, 1.0e-12) && w.oneway && w.class == LANE_CLASS_TERTIARY
+    let w0 = road_way([0.0, 0.0, 20.0, 0.0], LANE_CLASS_TERTIARY)
+    assert w0.width_m == 0.0 && !w0.oneway && w0.points_xz.len() == 4u64
+    let np = net_class_100(LANE_CLASS_PRIMARY)
+    assert rn_ok(np.half_ways[0u64].width_m, 14.0, 1.0e-12)
+    let nsec = net_class_100(LANE_CLASS_SECONDARY)
+    assert rn_ok(nsec.half_ways[0u64].width_m, 11.0, 1.0e-12)
+    let nter = net_class_100(LANE_CLASS_TERTIARY)
+    assert rn_ok(nter.half_ways[0u64].width_m, 8.5, 1.0e-12)
+    let nsv = net_class_100(LANE_CLASS_SERVICE)
+    assert rn_ok(nsv.half_ways[0u64].width_m, 5.0, 1.0e-12)
+}
+
+test "road network: X junction topology — shared vertex splits both ways, stats" {
+    let net = net_x()
+    assert net.nodes.len() == 5u64
+    assert net.half_ways.len() == 4u64
+    let st = network_stats(net)
+    assert st.nodes == 5u64 && st.junctions == 1u64 && st.dead_ends == 4u64 && st.pass_through == 0u64
+    assert st.half_ways == 4u64 && st.path_half_ways == 0u64
+    assert rn_ok(st.total_length_m, 240.0, 1.0e-9)
+    assert rn_ok(st.carriageway_length_m, 240.0, 1.0e-9)
+    assert rn_ok(st.path_length_m, 0.0, 1.0e-12)
+    assert rn_ok(st.carriageway_area_m2, 1680.0, 1.0e-9)
+    assert rn_ok(st.min_width_m, 7.0, 1.0e-12) && rn_ok(st.max_width_m, 7.0, 1.0e-12)
+    let ci = 0u64
+    let deg4 = 0u64
+    while ci < net.nodes.len() {
+        assert net.nodes[ci].id == ci
+        if net.nodes[ci].incident.len() == 4u64 {
+            assert rn_ok(net.nodes[ci].x, 0.0, 1.0e-12) && rn_ok(net.nodes[ci].z, 0.0, 1.0e-12)
+            let q = 0u64
+            while q < 4u64 {
+                let inc = net.nodes[ci].incident[q]
+                assert inc.class == LANE_CLASS_RESIDENTIAL
+                assert inc.half_id < net.half_ways.len()
+                if inc.at_from { assert net.half_ways[inc.half_id].from == ci }
+                else { assert net.half_ways[inc.half_id].to == ci }
+                q += 1u64
+            }
+            deg4 += 1u64
+        }
+        ci += 1u64
+    }
+    assert deg4 == 1u64
+    let h = 0u64
+    while h < net.half_ways.len() {
+        assert net.half_ways[h].id == h
+        assert rn_ok(net.half_ways[h].length_m, 60.0, 1.0e-9)
+        assert rn_ok(net.half_ways[h].points_xz[0u64], net.nodes[net.half_ways[h].from].x, 1.0e-12)
+        assert rn_ok(net.half_ways[h].points_xz[1u64], net.nodes[net.half_ways[h].from].z, 1.0e-12)
+        let lp = net.half_ways[h].points_xz.len() - 2u64
+        assert rn_ok(net.half_ways[h].points_xz[lp], net.nodes[net.half_ways[h].to].x, 1.0e-12)
+        assert rn_ok(net.half_ways[h].points_xz[lp + 1u64], net.nodes[net.half_ways[h].to].z, 1.0e-12)
+        assert rn_ok(net.half_ways[h].width_m, 7.0, 1.0e-12)
+        h += 1u64
+    }
+    let js = juncs(net)
+    assert js.len() == 5u64
+}
+
+test "road network: T junction snap — endpoint inside a half-width inserts a node into the main way" {
+    let ways = Vec.with_capacity<RoadWay>(2u64)
+    ways.push(road_way([-50.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, -40.0, 0.0, 0.8], LANE_CLASS_RESIDENTIAL))
+    let net = road_network_from_polylines(ways)
+    assert net.half_ways.len() == 3u64
+    let st = network_stats(net)
+    assert st.junctions == 1u64 && st.dead_ends == 3u64
+    let js = juncs(net)
+    let mj = main_junction(js)
+    assert js[mj].degree == 3u64
+    assert js[mj].corner_arcs == 2u64
+    assert rn_ok(js[mj].x, 0.0, 1.0e-9) && rn_ok(js[mj].z, 0.0, 1.0e-9)
+    assert rn_ok(js[mj].approaches[0u64].trim_m, 7.0, 1.0e-6)
+    let side_hits = 0u64
+    let h = 0u64
+    while h < net.half_ways.len() {
+        let n = net.half_ways[h].points_xz.len() / 2u64
+        if rn_ok(net.half_ways[h].length_m, 40.0, 1.0e-6) {
+            side_hits += 1u64
+            assert rn_ok(net.half_ways[h].points_xz[(n - 1u64) * 2u64], 0.0, 1.0e-9)
+            assert rn_ok(net.half_ways[h].points_xz[(n - 1u64) * 2u64 + 1u64], 0.0, 1.0e-9)
+        }
+        h += 1u64
+    }
+    assert side_hits == 1u64
+    let w2 = Vec.with_capacity<RoadWay>(2u64)
+    w2.push(road_way([-50.0, 0.0, 0.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    w2.push(road_way([0.0, -40.0, 0.0, 0.4], LANE_CLASS_RESIDENTIAL))
+    let net2 = road_network_from_polylines(w2)
+    assert net2.half_ways.len() == 3u64
+    let js2 = juncs(net2)
+    assert js2[main_junction(js2)].degree == 3u64
+    let w3 = Vec.with_capacity<RoadWay>(2u64)
+    w3.push(road_way([-50.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    w3.push(road_way([0.0, -40.0, 0.0, 0.2], LANE_CLASS_RESIDENTIAL))
+    let net3 = road_network_from_polylines(w3)
+    assert net3.half_ways.len() == 3u64
+    assert network_stats(net3).junctions == 1u64
+    let w4 = Vec.with_capacity<RoadWay>(2u64)
+    w4.push(road_way([-50.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    w4.push(road_way([0.0, -40.0, 0.0, 10.0], LANE_CLASS_RESIDENTIAL))
+    let net4 = road_network_from_polylines(w4)
+    assert net4.half_ways.len() == 2u64
+    assert network_stats(net4).junctions == 0u64
+}
+
+test "road network: crossings without a shared node stay unmerged; short ways dropped; footway path-only" {
+    let ways = Vec.with_capacity<RoadWay>(2u64)
+    ways.push(road_way([-50.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, -50.0, 0.0, 50.0], LANE_CLASS_RESIDENTIAL))
+    let net = road_network_from_polylines(ways)
+    assert net.half_ways.len() == 2u64
+    assert net.nodes.len() == 4u64
+    let st = network_stats(net)
+    assert st.junctions == 0u64 && st.dead_ends == 4u64
+    let js = juncs(net)
+    assert js.len() == 4u64
+    let i = 0u64
+    while i < js.len() {
+        assert js[i].degree == 1u64 && js[i].corner_arcs == 0u64
+        assert !ring_contains_xz(js[i].ring_xz.view_of(), 0.0, 0.0)
+        i += 1u64
+    }
+    let wd = Vec.with_capacity<RoadWay>(3u64)
+    wd.push(road_way([-40.0, 0.0, 40.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    wd.push(road_way([10.0, 30.0, 10.4, 30.0], LANE_CLASS_RESIDENTIAL))
+    wd.push(road_way([12.0, 30.0, 12.0, 30.3], LANE_CLASS_SERVICE))
+    let nd = road_network_from_polylines(wd)
+    assert nd.half_ways.len() == 1u64
+    let wq = Vec.with_capacity<RoadWay>(1u64)
+    wq.push(road_way([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    let nq = road_network_from_polylines(wq)
+    assert nq.half_ways.len() == 1u64 && rn_ok(nq.half_ways[0u64].length_m, 30.0, 1.0e-9)
+    let nf = net_class_100(LANE_CLASS_FOOTWAY)
+    assert nf.half_ways.len() == 1u64
+    assert nf.half_ways[0u64].width_m == 0.0
+    assert road_is_path_class(nf.half_ways[0u64].class)
+    let sf = network_stats(nf)
+    assert sf.carriageway_length_m == 0.0 && rn_ok(sf.path_length_m, 100.0, 1.0e-9)
+    assert sf.path_half_ways == 1u64 && sf.junctions == 0u64 && sf.dead_ends == 0u64
+    let jf = juncs(nf)
+    assert jf.len() == 0u64
+    let hf = nhf()
+    let stf = trimmed_road_strips(hf, nf, jf, RoadStripOpts.default())
+    assert stf.strips == 0u64 && stf.tris == 0u64 && stf.verts == 0u64
+    let mkf = road_markings_trimmed(hf, nf, jf, MarkingOpts.default())
+    assert mkf.tris == 0u64 && mkf.center_dashes == 0u64 && mkf.edge_lines == 0u64
+    let ksf = trimmed_kerb_sidewalk(hf, nf, jf, KerbSidewalkOpts.default())
+    assert ksf.kerb.tris == 0u64 && ksf.sidewalk.tris == 0u64 && ksf.paths == 0u64
+}
+
+test "road network: Y junction and cul-de-sac ends; rebuilding is deterministic" {
+    let ny = net_y()
+    assert ny.nodes.len() == 4u64 && ny.half_ways.len() == 3u64
+    let st = network_stats(ny)
+    assert st.junctions == 1u64 && st.dead_ends == 3u64
+    let jy = juncs(ny)
+    let mj = main_junction(jy)
+    assert jy[mj].degree == 3u64 && jy[mj].corner_arcs == 3u64
+    assert rn_ok(jy[mj].approaches[0u64].trim_m, 4.041452, 1.0e-3)
+    let nc = net_cul()
+    assert nc.nodes.len() == 2u64 && nc.half_ways.len() == 1u64
+    let sc = network_stats(nc)
+    assert sc.junctions == 0u64 && sc.dead_ends == 2u64
+    let jc = juncs(nc)
+    assert jc.len() == 2u64
+    let k = 0u64
+    while k < jc.len() {
+        assert jc[k].degree == 1u64 && jc[k].corner_arcs == 0u64
+        assert jc[k].ring_xz.len() / 2u64 == 15u64
+        assert rn_ok(jc[k].area_m2, 43.5232, 5.0e-3)
+        assert ring_signed_area_xz(jc[k].ring_xz.view_of()) > 0.0
+        k += 1u64
+    }
+    let a = net_x()
+    let b = net_x()
+    let sa = network_stats(a)
+    let sb = network_stats(b)
+    assert sa.half_ways == sb.half_ways && sa.junctions == sb.junctions
+    assert rn_ok(sa.total_length_m, sb.total_length_m, 0.0)
+    let ja = juncs(a)
+    let jb = juncs(b)
+    assert ja.len() == jb.len()
+    let t = 0u64
+    while t < ja.len() {
+        assert ja[t].ring_xz.len() == jb[t].ring_xz.len()
+        assert ja[t].corner_arcs == jb[t].corner_arcs
+        let q = 0u64
+        while q < ja[t].ring_xz.len() {
+            assert ja[t].ring_xz[q] == jb[t].ring_xz[q]
+            q += 1u64
+        }
+        t += 1u64
+    }
+}
+
+test "junction polygons: X/T/Y/skew — corner arcs, areas, trims, CCW rings, fillet radius" {
+    let netx = net_x()
+    let jx = juncs(netx)
+    assert jx.len() == 5u64
+    let mx = main_junction(jx)
+    let j = jx[mx]
+    assert j.degree == 4u64 && j.corner_arcs == 4u64
+    assert rn_ok(j.fillet_radius_m, 3.5, 1.0e-12)
+    assert j.arc_segments == 6u64
+    assert j.ring_xz.len() / 2u64 == 28u64
+    assert rn_ok(j.area_m2, 157.9536, 1.0e-2)
+    assert ring_signed_area_xz(j.ring_xz.view_of()) > 0.0
+    assert rn_ok(ring_area_xz(j.ring_xz.view_of()), j.area_m2, 1.0e-9)
+    let a = 0u64
+    while a < 4u64 {
+        let ap = j.approaches[a]
+        assert rn_ok(ap.trim_m, 7.0, 1.0e-6)
+        assert rn_ok(ap.width_m, 7.0, 1.0e-12)
+        assert ap.class == LANE_CLASS_RESIDENTIAL
+        assert rn_ok(ap.trim_x, ap.trim_m * ap.dir_x, 1.0e-9)
+        assert rn_ok(ap.trim_z, ap.trim_m * ap.dir_z, 1.0e-9)
+        assert rn_ok(ap.high_x, ap.trim_x - 3.5 * ap.dir_z, 1.0e-9)
+        assert rn_ok(ap.high_z, ap.trim_z + 3.5 * ap.dir_x, 1.0e-9)
+        assert rn_ok(ap.low_x, ap.trim_x + 3.5 * ap.dir_z, 1.0e-9)
+        assert rn_ok(ap.low_z, ap.trim_z - 3.5 * ap.dir_x, 1.0e-9)
+        let n = j.ring_xz.len() / 2u64
+        assert ap.low_index < n && ap.high_index < n
+        assert rn_ok(j.ring_xz[ap.low_index * 2u64], ap.low_x, 1.0e-12)
+        assert rn_ok(j.ring_xz[ap.low_index * 2u64 + 1u64], ap.low_z, 1.0e-12)
+        assert rn_ok(j.ring_xz[ap.high_index * 2u64], ap.high_x, 1.0e-12)
+        assert rn_ok(j.ring_xz[ap.high_index * 2u64 + 1u64], ap.high_z, 1.0e-12)
+        assert ap.low_corner == j.corner_base + 2u64 * a
+        assert ap.high_corner == j.corner_base + 2u64 * a + 1u64
+        assert ap.gap_corner == j.corner_base + 2u64 * ((a + 1u64) % 4u64)
+        a += 1u64
+    }
+    let v = 0u64
+    let on_arc = 0u64
+    let n = j.ring_xz.len() / 2u64
+    while v < n {
+        let x = j.ring_xz[v * 2u64]
+        let z = j.ring_xz[v * 2u64 + 1u64]
+        assert std.f64.abs(x) <= 7.0 + 1.0e-9 && std.f64.abs(z) <= 7.0 + 1.0e-9
+        let d0 = std.f64.sqrt((x - 7.0) * (x - 7.0) + (z - 7.0) * (z - 7.0))
+        let d1 = std.f64.sqrt((x + 7.0) * (x + 7.0) + (z - 7.0) * (z - 7.0))
+        let d2 = std.f64.sqrt((x + 7.0) * (x + 7.0) + (z + 7.0) * (z + 7.0))
+        let d3 = std.f64.sqrt((x - 7.0) * (x - 7.0) + (z + 7.0) * (z + 7.0))
+        let dm = std.f64.min(std.f64.min(d0, d1), std.f64.min(d2, d3))
+        if rn_ok(dm, 3.5, 1.0e-9) && std.f64.abs(std.f64.abs(x) - 7.0) > 1.0e-6 && std.f64.abs(std.f64.abs(z) - 7.0) > 1.0e-6 {
+            on_arc += 1u64
+        }
+        v += 1u64
+    }
+    assert on_arc == 20u64
+    let caps = 0u64
+    let k = 0u64
+    while k < jx.len() {
+        if jx[k].degree == 1u64 {
+            caps += 1u64
+            assert jx[k].corner_arcs == 0u64
+            assert jx[k].ring_xz.len() / 2u64 == 15u64
+            assert rn_ok(jx[k].area_m2, 43.5232, 5.0e-3)
+        }
+        k += 1u64
+    }
+    assert caps == 4u64
+    let jt = juncs(net_t())
+    let mt = main_junction(jt)
+    assert jt[mt].degree == 3u64 && jt[mt].corner_arcs == 2u64
+    assert jt[mt].ring_xz.len() / 2u64 == 17u64
+    assert rn_ok(jt[mt].area_m2, 127.9768, 1.0e-2)
+    assert ring_signed_area_xz(jt[mt].ring_xz.view_of()) > 0.0
+    let jy = juncs(net_y())
+    let my = main_junction(jy)
+    assert jy[my].degree == 3u64 && jy[my].corner_arcs == 3u64
+    assert jy[my].ring_xz.len() / 2u64 == 15u64
+    assert rn_ok(jy[my].area_m2, 65.8473, 1.0e-2)
+    let jsk = juncs(net_skew())
+    let ms = main_junction(jsk)
+    assert jsk[ms].degree == 4u64 && jsk[ms].corner_arcs == 4u64
+    assert jsk[ms].ring_xz.len() / 2u64 == 34u64
+    assert rn_ok(jsk[ms].area_m2, 190.8206, 1.0e-2)
+    assert ring_signed_area_xz(jsk[ms].ring_xz.view_of()) > 0.0
+    let np = net_class_100(LANE_CLASS_PRIMARY)
+    let jp = juncs(np)
+    let kp = 0u64
+    while kp < jp.len() {
+        assert rn_ok(jp[kp].fillet_radius_m, 7.0, 1.0e-12)
+        kp += 1u64
+    }
+    let nsv = net_class_100(LANE_CLASS_SERVICE)
+    let jsv = juncs(nsv)
+    let ks = 0u64
+    while ks < jsv.len() {
+        assert rn_ok(jsv[ks].fillet_radius_m, 2.5, 1.0e-12)
+        ks += 1u64
+    }
+    let ov = junction_polygons(net_x(), JunctionOpts { fillet_radius_m: 5.0, arc_segments_per_quarter: 8u64 })
+    let mo = main_junction(ov)
+    assert rn_ok(ov[mo].fillet_radius_m, 5.0, 1.0e-12)
+    assert ov[mo].arc_segments == 8u64
+    assert rn_ok(ov[mo].approaches[0u64].trim_m, 8.5, 1.0e-6)
+    assert ov[mo].ring_xz.len() / 2u64 == 4u64 * 2u64 + 4u64 * 7u64
+}
+
+test "junction polygons: collinear pass-through box, bend node, cul-de-sac cap; ring helpers" {
+    let hf = nhf()
+    let wc = Vec.with_capacity<RoadWay>(2u64)
+    wc.push(road_way([-50.0, 0.0, 0.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    wc.push(road_way([0.0, 0.0, 50.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    let nc = road_network_from_polylines(wc)
+    let sc = network_stats(nc)
+    assert sc.pass_through == 1u64 && sc.junctions == 0u64 && sc.dead_ends == 2u64
+    let jc = juncs(nc)
+    assert jc.len() == 3u64
+    let mc = main_junction(jc)
+    assert jc[mc].degree == 2u64 && jc[mc].corner_arcs == 0u64
+    assert jc[mc].ring_xz.len() / 2u64 == 6u64
+    assert rn_ok(jc[mc].area_m2, 49.0, 1.0e-9)
+    assert rn_ok(jc[mc].approaches[0u64].trim_m, 3.5, 1.0e-6)
+    let jsm = junction_surface_mesh(jc, hf, 0.02, 8.0)
+    assert jsm.parts == 3u64
+    let wb = Vec.with_capacity<RoadWay>(2u64)
+    wb.push(road_way([-40.0, 0.0, 0.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    wb.push(road_way([0.0, 0.0, 0.0, 40.0], LANE_CLASS_RESIDENTIAL))
+    let nb = road_network_from_polylines(wb)
+    let jb = juncs(nb)
+    assert jb.len() == 3u64
+    let mb = main_junction(jb)
+    assert jb[mb].degree == 2u64 && jb[mb].corner_arcs == 1u64
+    assert rn_ok(jb[mb].area_m2, 98.0, 1.0e-2)
+    assert jb[mb].ring_xz.len() / 2u64 == 16u64
+    assert rn_ok(jb[mb].approaches[0u64].trim_m, 7.0, 1.0e-6)
+    let r: [f64; 8] = [0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0]
+    assert rn_ok(ring_signed_area_xz(r), 100.0, 1.0e-9)
+    assert rn_ok(ring_area_xz(r), 100.0, 1.0e-9)
+    assert ring_contains_xz(r, 5.0, 5.0)
+    assert !ring_contains_xz(r, 11.0, 5.0) && !ring_contains_xz(r, -0.5, 0.5)
+    let r_cw: [f64; 8] = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0]
+    assert rn_ok(ring_signed_area_xz(r_cw), -100.0, 1.0e-9)
+    assert rn_ok(ring_area_xz(r_cw), 100.0, 1.0e-9)
+    let ta: [f64; 6] = [0.0, 0.0, 10.0, 0.0, 0.0, 10.0]
+    let tb: [f64; 6] = [5.0, 0.0, 15.0, 0.0, 5.0, 10.0]
+    let tc: [f64; 6] = [20.0, 20.0, 30.0, 20.0, 20.0, 30.0]
+    assert rn_ok(tri_area_xz(ta), 50.0, 1.0e-9)
+    assert rn_ok(tri_overlap_area_xz(ta, ta), 50.0, 1.0e-9)
+    assert rn_ok(tri_overlap_area_xz(ta, tb), 12.5, 1.0e-9)
+    assert tri_overlap_area_xz(ta, tc) == 0.0
+}
+
+test "strips: watertight seam equals junction seam corners; no overlap with junctions; area adds up" {
+    let hf = nhf()
+    let net = net_x()
+    let js = juncs(net)
+    let st = trimmed_road_strips(hf, net, js, RoadStripOpts.default())
+    let jt = junction_surface_mesh(js, hf, 0.02, 8.0)
+    assert st.strips == 4u64
+    assert st.seam_verts == 16u64
+    assert st.tris == 392u64 && st.verts == 304u64
+    assert rn_ok(st.length_m, 198.0, 1.0e-6)
+    assert st.positions.len() == st.verts * 3u64 && st.indices.len() == st.tris * 3u64
+    assert mesh_all_up(st.positions.view_of(), st.indices.view_of())
+    assert mesh_heights_ok(hf, st.positions.view_of(), 0.02, 2.0e-4)
+    assert jt.tris == 78u64 && jt.verts == 88u64 && jt.parts == 5u64
+    let jmesh = jt.positions.view_of()
+    let seam_hits = 0u64
+    let q = 0u64
+    while q < js.len() {
+        let a = 0u64
+        while a < js[q].approaches.len() {
+            let ap = js[q].approaches[a]
+            let vi = mesh_find_vertex(st.positions.view_of(), ap.low_x, ap.low_z, 1.0e-4)
+            let vj = mesh_find_vertex(jmesh, ap.low_x, ap.low_z, 1.0e-4)
+            assert vi < st.verts && vj < jt.verts
+            assert std.f32.to_bits(st.positions[vi * 3u64 + 1u64]) == std.f32.to_bits(jmesh[vj * 3u64 + 1u64])
+            seam_hits += 1u64
+            let vi2 = mesh_find_vertex(st.positions.view_of(), ap.high_x, ap.high_z, 1.0e-4)
+            let vj2 = mesh_find_vertex(jmesh, ap.high_x, ap.high_z, 1.0e-4)
+            assert vi2 < st.verts && vj2 < jt.verts
+            assert std.f32.to_bits(st.positions[vi2 * 3u64 + 1u64]) == std.f32.to_bits(jmesh[vj2 * 3u64 + 1u64])
+            seam_hits += 1u64
+            a += 1u64
+        }
+        q += 1u64
+    }
+    assert seam_hits == 16u64
+    let ov = mesh_overlap_area(st.positions.view_of(), st.indices.view_of(), jt.positions.view_of(), jt.indices.view_of())
+    assert ov <= 1.0e-6
+    let sa = mesh_area_xz(st.positions.view_of(), st.indices.view_of())
+    assert rn_ok(sa, 1386.0, 1.0e-3)
+    let ja = mesh_area_xz(jt.positions.view_of(), jt.indices.view_of())
+    let sum = 0.0
+    let s = 0u64
+    while s < js.len() {
+        sum += js[s].area_m2
+        s += 1u64
+    }
+    assert rn_ok(ja, sum, 1.0e-3)
+    assert rn_ok(sum, 332.0464, 1.0e-2)
+    assert rn_ok(sa + ja, 1386.0 + sum, 2.0e-3)
+}
+
+test "strips: no crossing between approaches; tris per 100 m; world uv; determinism hashes pinned" {
+    let hf = nhf()
+    let net = net_x()
+    let js = juncs(net)
+    let st = trimmed_road_strips(hf, net, js, RoadStripOpts.default())
+    let e = mesh_tris_box(st.positions.view_of(), st.indices.view_of(), 6.9, -4.0, 60.0, 4.0)
+    let n = mesh_tris_box(st.positions.view_of(), st.indices.view_of(), -4.0, 6.9, 4.0, 60.0)
+    let w = mesh_tris_box(st.positions.view_of(), st.indices.view_of(), -60.0, -4.0, -6.9, 4.0)
+    let s = mesh_tris_box(st.positions.view_of(), st.indices.view_of(), -4.0, -60.0, 4.0, -6.9)
+    assert e.idx.len() / 3u64 == 98u64 && n.idx.len() / 3u64 == 98u64
+    assert w.idx.len() / 3u64 == 98u64 && s.idx.len() / 3u64 == 98u64
+    assert e.idx.len() + n.idx.len() + w.idx.len() + s.idx.len() == st.indices.len()
+    assert mesh_overlap_area(e.pos.view_of(), e.idx.view_of(), n.pos.view_of(), n.idx.view_of()) <= 1.0e-9
+    assert mesh_overlap_area(e.pos.view_of(), e.idx.view_of(), w.pos.view_of(), w.idx.view_of()) <= 1.0e-9
+    assert mesh_overlap_area(n.pos.view_of(), n.idx.view_of(), s.pos.view_of(), s.idx.view_of()) <= 1.0e-9
+    assert mesh_overlap_area(w.pos.view_of(), w.idx.view_of(), s.pos.view_of(), s.idx.view_of()) <= 1.0e-9
+    let ns = net_straight_100()
+    let jss = juncs(ns)
+    let sts = trimmed_road_strips(hf, ns, jss, RoadStripOpts.default())
+    assert sts.strips == 1u64 && rn_ok(sts.length_m, 93.0, 1.0e-6)
+    assert sts.tris == 186u64
+    assert sts.tris.to_f64() * 100.0 / sts.length_m <= 202.0
+    let q = 0u64
+    while q < st.verts {
+        let x = st.positions[q * 3u64].to_f64()
+        let z = st.positions[q * 3u64 + 2u64].to_f64()
+        assert rn_ok(st.uvs[q * 2u64].to_f64(), x / 8.0, 2.0e-4)
+        assert rn_ok(st.uvs[q * 2u64 + 1u64].to_f64(), z / 8.0, 2.0e-4)
+        q += 1u64
+    }
+    let st2 = trimmed_road_strips(hf, net_x(), juncs(net_x()), RoadStripOpts.default())
+    assert rn_fnv_f32(st.positions.view_of()) == rn_fnv_f32(st2.positions.view_of())
+    assert rn_fnv_u32(st.indices.view_of()) == rn_fnv_u32(st2.indices.view_of())
+    assert rn_fnv_f32(st.positions.view_of()) == 15632929728226562863u64
+    assert rn_fnv_u32(st.indices.view_of()) == 5672413448725776421u64
+}
+
+test "kerbs: arcs at every corner, one loop around the X, no sidewalk across road mouths, profile heights" {
+    let hf = nhf()
+    let net = net_x()
+    let js = juncs(net)
+    let ks = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
+    assert ks.paths == 1u64 && ks.closed_loops == 1u64
+    assert ks.corner_arcs == 4u64
+    assert ks.dropped_kerbs == 0u64
+    assert ks.kerb.verts == 1680u64 && ks.kerb.tris == 1680u64
+    assert ks.sidewalk.verts == 840u64 && ks.sidewalk.tris == 1120u64
+    assert rn_ok(ks.kerb.length_m, 489.7852, 1.0e-3)
+    assert rn_ok(ks.sidewalk.length_m, ks.kerb.length_m, 1.0e-9)
+    assert rn_ok(ks.kerb.width_m, 0.18, 1.0e-12) && rn_ok(ks.sidewalk.width_m, 2.0, 1.0e-12)
+    let i = 0u64
+    while i < ks.kerb.verts {
+        let slot = i % 6u64
+        let x = ks.kerb.positions[i * 3u64].to_f64()
+        let y = ks.kerb.positions[i * 3u64 + 1u64].to_f64()
+        let z = ks.kerb.positions[i * 3u64 + 2u64].to_f64()
+        let g = height_at(hf, x, z)
+        let want = if slot == 0u64 || slot == 5u64 { g } else { g + 0.02 + 0.12 }
+        assert rn_ok(y, want, 3.0e-4)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < ks.sidewalk.verts {
+        let col = j % 3u64
+        let x = ks.sidewalk.positions[j * 3u64].to_f64()
+        let y = ks.sidewalk.positions[j * 3u64 + 1u64].to_f64()
+        let z = ks.sidewalk.positions[j * 3u64 + 2u64].to_f64()
+        let g = height_at(hf, x, z)
+        let want = if col == 1u64 { g + 0.02 + 0.12 + 0.02 } else { g + 0.02 + 0.12 }
+        assert rn_ok(y, want, 3.0e-4)
+        j += 1u64
+    }
+    let st = trimmed_road_strips(hf, net, js, RoadStripOpts.default())
+    let jt = junction_surface_mesh(js, hf, 0.02, 8.0)
+    assert mesh_overlap_area(ks.sidewalk.positions.view_of(), ks.sidewalk.indices.view_of(), st.positions.view_of(), st.indices.view_of()) <= 1.0e-4
+    assert mesh_overlap_area(ks.sidewalk.positions.view_of(), ks.sidewalk.indices.view_of(), jt.positions.view_of(), jt.indices.view_of()) <= 1.0e-4
+    assert mesh_overlap_area(ks.kerb.positions.view_of(), ks.kerb.indices.view_of(), st.positions.view_of(), st.indices.view_of()) <= 1.0e-4
+    let kt = trimmed_kerb_sidewalk(hf, net_t(), juncs(net_t()), KerbSidewalkOpts.default())
+    assert kt.corner_arcs == 2u64 && kt.closed_loops == 1u64 && kt.paths == 1u64
+    let ky = trimmed_kerb_sidewalk(hf, net_y(), juncs(net_y()), KerbSidewalkOpts.default())
+    assert ky.corner_arcs == 3u64 && ky.closed_loops == 1u64
+    let kk = trimmed_kerb_sidewalk(hf, net_skew(), juncs(net_skew()), KerbSidewalkOpts.default())
+    assert kk.corner_arcs == 4u64 && kk.closed_loops == 1u64
+    let kc = trimmed_kerb_sidewalk(hf, net_cul(), juncs(net_cul()), KerbSidewalkOpts.default())
+    assert kc.corner_arcs == 0u64 && kc.closed_loops == 1u64 && kc.paths == 1u64
+    let ns = net_straight_100()
+    let kss = trimmed_kerb_sidewalk(hf, ns, juncs(ns), KerbSidewalkOpts.default())
+    assert rn_ok(kss.kerb.length_m, kss.sidewalk.length_m, 1.0e-9)
+    assert kss.kerb.tris.to_f64() * 100.0 / kss.kerb.length_m <= 360.0
+    assert kss.sidewalk.tris.to_f64() * 100.0 / kss.sidewalk.length_m <= 240.0
+    let ks2 = trimmed_kerb_sidewalk(hf, net_x(), juncs(net_x()), KerbSidewalkOpts.default())
+    assert rn_fnv_f32(ks.kerb.positions.view_of()) == rn_fnv_f32(ks2.kerb.positions.view_of())
+    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == rn_fnv_f32(ks2.sidewalk.positions.view_of())
+    assert rn_fnv_f32(ks.kerb.positions.view_of()) == 1060814044016290426u64
+    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == 625022090105690072u64
+}
+
+test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1 m ramp; arcs off gives open paths" {
+    let hf = nhf()
+    let net = net_x()
+    let js = juncs(net)
+    let opts = KerbSidewalkOpts.default()
+    kerb_opts_add_zone(mut opts, 30.0, 3.5, 3.2)
+    let ks = trimmed_kerb_sidewalk(hf, net, js, opts)
+    assert ks.dropped_kerbs == 1u64
+    assert ks.kerb.tris == 1680u64
+    let lo = 1.0e9
+    let hi = -1.0e9
+    let mid = 0u64
+    let i = 0u64
+    while i < ks.kerb.verts {
+        let x = ks.kerb.positions[i * 3u64].to_f64()
+        let y = ks.kerb.positions[i * 3u64 + 1u64].to_f64()
+        let z = ks.kerb.positions[i * 3u64 + 2u64].to_f64()
+        if i % 6u64 == 2u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
+            let rel = y - height_at(hf, x, z) - 0.02
+            if rel < lo { lo = rel }
+            if rel > hi { hi = rel }
+            if rel > 0.03 && rel < 0.11 { mid += 1u64 }
+        }
+        i += 1u64
+    }
+    assert rn_ok(lo, 0.02, 1.0e-3)
+    assert rn_ok(hi, 0.12, 1.0e-3)
+    assert mid >= 1u64
+    let kn = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
+    assert kn.dropped_kerbs == 0u64
+    let lo2 = 1.0e9
+    let i2 = 0u64
+    while i2 < kn.kerb.verts {
+        let x = kn.kerb.positions[i2 * 3u64].to_f64()
+        let y = kn.kerb.positions[i2 * 3u64 + 1u64].to_f64()
+        let z = kn.kerb.positions[i2 * 3u64 + 2u64].to_f64()
+        if i2 % 6u64 == 2u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
+            let rel = y - height_at(hf, x, z) - 0.02
+            if rel < lo2 { lo2 = rel }
+        }
+        i2 += 1u64
+    }
+    assert rn_ok(lo2, 0.12, 1.0e-3)
+    let o2 = KerbSidewalkOpts.default()
+    o2.junction_arcs = false
+    let ko = trimmed_kerb_sidewalk(hf, net, js, o2)
+    assert ko.closed_loops == 0u64
+    assert ko.paths == 8u64
+    assert ko.corner_arcs == 0u64
+    assert ko.kerb.tris < ks.kerb.tris
+}
+
+test "markings: centre dashes only on wide main classes; dash/gap period; edge lines clipped; stop bars" {
+    let hf = nhf()
+    let nr = net_straight_100()
+    let jr = juncs(nr)
+    let mr = road_markings_trimmed(hf, nr, jr, MarkingOpts.default())
+    assert mr.center_dashes == 10u64
+    assert mr.edge_lines == 2u64
+    assert mr.stop_bars == 0u64
+    assert mr.zebra_bars == 0u64
+    assert mr.tris == 112u64
+    assert mesh_all_up(mr.positions.view_of(), mr.indices.view_of())
+    assert mesh_heights_ok(hf, mr.positions.view_of(), 0.04, 2.0e-4)
+    assert mesh_find_vertex(mr.positions.view_of(), 5.5, 0.06, 1.0e-4) < mr.verts
+    assert mesh_find_vertex(mr.positions.view_of(), 8.5, -0.06, 1.0e-4) < mr.verts
+    let nsv = net_class_100(LANE_CLASS_SERVICE)
+    let msv = road_markings_trimmed(hf, nsv, juncs(nsv), MarkingOpts.default())
+    assert msv.center_dashes == 0u64 && msv.edge_lines == 2u64
+    let nlv = net_class_100(LANE_CLASS_LIVING_STREET)
+    let mlv = road_markings_trimmed(hf, nlv, juncs(nlv), MarkingOpts.default())
+    assert mlv.center_dashes == 0u64 && mlv.edge_lines == 2u64
+    let nun = net_class_100(LANE_CLASS_UNCLASSIFIED)
+    let mun = road_markings_trimmed(hf, nun, juncs(nun), MarkingOpts.default())
+    assert mun.center_dashes == 10u64
+    let wl = Vec.with_capacity<RoadWay>(1u64)
+    wl.push(road_way_width([0.0, 0.0, 100.0, 0.0], LANE_CLASS_LIVING_STREET, 5.5, false))
+    let nlw = road_network_from_polylines(wl)
+    let mlw = road_markings_trimmed(hf, nlw, juncs(nlw), MarkingOpts.default())
+    assert mlw.center_dashes == 0u64
+    let nx = net_x()
+    let jx = juncs(nx)
+    let mx = road_markings_trimmed(hf, nx, jx, MarkingOpts.default())
+    assert mx.center_dashes == 20u64 && mx.edge_lines == 8u64 && mx.stop_bars == 4u64
+    assert mx.tris == 240u64
+    let nt = net_t()
+    let mt = road_markings_trimmed(hf, nt, juncs(nt), MarkingOpts.default())
+    assert mt.stop_bars == 3u64 && mt.edge_lines == 6u64 && mt.center_dashes == 15u64
+    let nc = net_cul()
+    let mc = road_markings_trimmed(hf, nc, juncs(nc), MarkingOpts.default())
+    assert mc.stop_bars == 0u64 && mc.center_dashes == 6u64 && mc.edge_lines == 2u64
+}
+
+test "markings: nothing inside any junction polygon; stop bars beyond the seam; zebra bars; determinism pinned" {
+    let hf = nhf()
+    let nx = net_x()
+    let jx = juncs(nx)
+    let mx = road_markings_trimmed(hf, nx, jx, MarkingOpts.default())
+    let q = 0u64
+    while q < jx.len() {
+        assert mark_tris_inside(mx.positions.view_of(), mx.indices.view_of(), jx[q].ring_xz.view_of()) == 0u64
+        q += 1u64
+    }
+    let ni = 1u64
+    while ni < 5u64 {
+        let net = probe_net(ni)
+        let js = juncs(net)
+        let mk = road_markings_trimmed(hf, net, js, MarkingOpts.default())
+        let r = 0u64
+        while r < js.len() {
+            assert mark_tris_inside(mk.positions.view_of(), mk.indices.view_of(), js[r].ring_xz.view_of()) == 0u64
+            r += 1u64
+        }
+        ni += 1u64
+    }
+    assert mesh_find_vertex(mx.positions.view_of(), 8.0, 3.35, 1.0e-4) < mx.verts
+    assert mesh_find_vertex(mx.positions.view_of(), 8.4, -3.35, 1.0e-4) < mx.verts
+    assert mesh_find_vertex(mx.positions.view_of(), 9.0, 3.38, 1.0e-3) < mx.verts
+    let mz = MarkingOpts.default()
+    marking_opts_add_zebra(mut mz, 1u64, true)
+    marking_opts_add_zebra(mut mz, 0u64, false)
+    let mkz = road_markings_trimmed(hf, nx, jx, mz)
+    assert mkz.zebra_bars == 8u64
+    assert mkz.stop_bars == 4u64 && mkz.center_dashes == 20u64
+    assert mkz.tris == 256u64
+    assert mesh_heights_ok(hf, mkz.positions.view_of(), 0.04, 2.0e-4)
+    assert mesh_all_up(mkz.positions.view_of(), mkz.indices.view_of())
+    let q2 = 0u64
+    while q2 < jx.len() {
+        assert mark_tris_inside(mkz.positions.view_of(), mkz.indices.view_of(), jx[q2].ring_xz.view_of()) == 0u64
+        q2 += 1u64
+    }
+    assert mesh_find_vertex(mkz.positions.view_of(), 9.0, 3.35, 1.0e-4) < mkz.verts
+    assert mesh_find_vertex(mkz.positions.view_of(), 9.5, -3.35, 1.0e-4) < mkz.verts
+    assert mesh_find_vertex(mkz.positions.view_of(), 10.1, 3.35, 1.0e-4) < mkz.verts
+    assert mesh_find_vertex(mkz.positions.view_of(), 12.3, -3.35, 1.0e-4) < mkz.verts
+    let mx2 = road_markings_trimmed(hf, net_x(), juncs(net_x()), MarkingOpts.default())
+    assert rn_fnv_f32(mx.positions.view_of()) == rn_fnv_f32(mx2.positions.view_of())
+    assert rn_fnv_u32(mx.indices.view_of()) == rn_fnv_u32(mx2.indices.view_of())
+    assert rn_fnv_f32(mx.positions.view_of()) == 6787121373529901077u64
+    assert rn_fnv_u32(mx.indices.view_of()) == 2847283016426488069u64
+}
+
+test "drape_polygon_mesh: ear clip covers the ring area, heights, up winding, uv metres; junction_surface_mesh merges" {
+    let hf = nhf()
+    let sq: [f64; 8] = [0.0, 0.0, 0.0, 8.0, 8.0, 8.0, 8.0, 0.0]
+    let p = drape_polygon_mesh(hf, sq, 0.02, 8.0)
+    assert p.tris == 2u64 && p.verts == 4u64 && p.parts == 1u64 && p.ring_verts == 4u64
+    assert rn_ok(mesh_area_xz(p.positions.view_of(), p.indices.view_of()), 64.0, 1.0e-3)
+    assert mesh_all_up(p.positions.view_of(), p.indices.view_of())
+    assert mesh_heights_ok(hf, p.positions.view_of(), 0.02, 2.0e-4)
+    let q = 0u64
+    while q < p.verts {
+        assert rn_ok(p.uvs[q * 2u64].to_f64(), p.positions[q * 3u64].to_f64() / 8.0, 2.0e-4)
+        assert rn_ok(p.uvs[q * 2u64 + 1u64].to_f64(), p.positions[q * 3u64 + 2u64].to_f64() / 8.0, 2.0e-4)
+        q += 1u64
+    }
+    let sqc: [f64; 10] = [0.0, 0.0, 4.0, 0.0, 8.0, 0.0, 8.0, 8.0, 0.0, 8.0]
+    let pc = drape_polygon_mesh(hf, sqc, 0.02, 8.0)
+    assert rn_ok(mesh_area_xz(pc.positions.view_of(), pc.indices.view_of()), 64.0, 1.0e-3)
+    let sqd: [f64; 10] = [0.0, 0.0, 8.0, 0.0, 8.0, 8.0, 0.0, 8.0, 0.0, 0.0]
+    let pd = drape_polygon_mesh(hf, sqd, 0.02, 8.0)
+    assert rn_ok(mesh_area_xz(pd.positions.view_of(), pd.indices.view_of()), 64.0, 1.0e-3)
+    let degen = drape_polygon_mesh(hf, [0.0, 0.0, 1.0, 0.0], 0.0, 8.0)
+    assert degen.tris == 0u64 && degen.verts == 0u64
+    let coll: [f64; 6] = [0.0, 0.0, 1.0, 0.0, 2.0, 0.0]
+    let deg2 = drape_polygon_mesh(hf, coll, 0.0, 8.0)
+    assert deg2.tris == 0u64
+    let nx = net_x()
+    let jx = juncs(nx)
+    let jt = junction_surface_mesh(jx, hf, 0.02, 8.0)
+    assert jt.parts == 5u64 && jt.verts == 88u64 && jt.tris == 78u64
+    assert mesh_all_up(jt.positions.view_of(), jt.indices.view_of())
+    assert mesh_heights_ok(hf, jt.positions.view_of(), 0.02, 2.0e-4)
+    let q2 = 0u64
+    let sum = 0.0
+    while q2 < jx.len() {
+        let one = drape_polygon_mesh(hf, jx[q2].ring_xz.view_of(), 0.02, 8.0)
+        assert rn_ok(mesh_area_xz(one.positions.view_of(), one.indices.view_of()), jx[q2].area_m2, 1.0e-2)
+        sum += jx[q2].area_m2
+        q2 += 1u64
+    }
+    assert rn_ok(mesh_area_xz(jt.positions.view_of(), jt.indices.view_of()), sum, 1.0e-2)
+    assert rn_ok(sum, 332.0464, 1.0e-2)
+    let jt2 = junction_surface_mesh(juncs(net_x()), hf, 0.02, 8.0)
+    assert rn_fnv_f32(jt.positions.view_of()) == rn_fnv_f32(jt2.positions.view_of())
+    assert rn_fnv_u32(jt.indices.view_of()) == rn_fnv_u32(jt2.indices.view_of())
+    assert rn_fnv_f32(jt.positions.view_of()) == 8881643907260212805u64
+    assert rn_fnv_u32(jt.indices.view_of()) == 6275354720885984531u64
+}
+
+test "road network probe table: X/T/Y/skew/cul-de-sac junction tris, seams, kerb arcs, markings excluded" {
+    let hf = nhf()
+    let exp: [u64; 55] = [
+        78, 88, 4, 16, 392, 4, 1680, 1120, 20, 8, 4,
+        53, 62, 3, 12, 294, 2, 1236, 824, 15, 6, 3,
+        52, 60, 3, 12, 318, 3, 1296, 864, 18, 6, 3,
+        84, 94, 4, 16, 384, 4, 1692, 1128, 20, 8, 4,
+        26, 30, 1, 4, 106, 0, 492, 328, 6, 2, 0,
+    ]
+    let i = 0u64
+    while i < 5u64 {
+        let net = probe_net(i)
+        let js = juncs(net)
+        let jt = junction_surface_mesh(js, hf, 0.02, 8.0)
+        let st = trimmed_road_strips(hf, net, js, RoadStripOpts.default())
+        let ks = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
+        let mk = road_markings_trimmed(hf, net, js, MarkingOpts.default())
+        let b = i * 11u64
+        assert jt.tris == exp[b] && jt.verts == exp[b + 1u64]
+        assert st.strips == exp[b + 2u64] && st.seam_verts == exp[b + 3u64] && st.tris == exp[b + 4u64]
+        assert ks.corner_arcs == exp[b + 5u64]
+        assert ks.kerb.tris == exp[b + 6u64] && ks.sidewalk.tris == exp[b + 7u64]
+        assert mk.center_dashes == exp[b + 8u64] && mk.edge_lines == exp[b + 9u64] && mk.stop_bars == exp[b + 10u64]
+        assert mesh_overlap_area(st.positions.view_of(), st.indices.view_of(), jt.positions.view_of(), jt.indices.view_of()) <= 1.0e-6
+        let q = 0u64
+        while q < js.len() {
+            assert mark_tris_inside(mk.positions.view_of(), mk.indices.view_of(), js[q].ring_xz.view_of()) == 0u64
+            q += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "legacy: drape_road / kerb_ribbon_mesh / sidewalk_ribbon_mesh byte-identical (pinned hashes)" {
+    let hf = nhf()
+    let legs: [f64; 8] = [-40.0, 0.0, -10.0, 12.0, 30.0, 6.0, 55.0, -4.0]
+    let lr = drape_road(hf, legs, 6.5, RoadOpts.default())
+    assert rn_fnv_f32(lr.positions.view_of()) == 13855202984994297800u64
+    assert rn_fnv_f32(lr.uvs.view_of()) == 11222229832101704677u64
+    assert rn_fnv_u32(lr.indices.view_of()) == 14605314814782940805u64
+    let lk = kerb_ribbon_mesh(hf, legs, 0.2, 0.12, 0.05)
+    assert rn_fnv_f32(lk.positions.view_of()) == 1738817272948096256u64
+    assert rn_fnv_f32(lk.uvs.view_of()) == 15861868024551273013u64
+    assert rn_fnv_u32(lk.indices.view_of()) == 16373177943754717012u64
+    let ls = sidewalk_ribbon_mesh(hf, legs, 1.8, 0.12, 0.02)
+    assert rn_fnv_f32(ls.positions.view_of()) == 8180630188606450941u64
+    assert rn_fnv_f32(ls.uvs.view_of()) == 1716785577916519722u64
+    assert rn_fnv_u32(ls.indices.view_of()) == 1203738738257569543u64
+    assert lk.tris > 0u64 && ls.tris > 0u64 && lr.tris > 0u64
+}

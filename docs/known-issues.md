@@ -1,26 +1,28 @@
-# Known issues — terrain v0.4.0
+# Known issues — terrain v0.5.0
 
 ## Burn-down status (2026-12-27)
 
-26 KI rows (KI-1..KI-26) — 0 open, 26 accepted/documented.
-Version v0.4.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
-`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **48/48 passed**,
-release measurements in `tests/fixtures/terrain_measured.json` and
-`tests/fixtures/NOTES.md`. v0.4.0 is Wave 11 Phase 4b: **material v4** — 7
-CC0-derived 512² tileable PBR materials (Poly Haven, CC0; procedural stamp
-generator kept as fallback), bake-time splat with slope/altitude/curvature/
-flow masks, triplanar cliff projection, DEM cavity AO, macro/meso/micro
-variation, heights byte-identical; 2 × 1024² detail normal+height tiles for
-gpu3d v0.14 slot 9 + parallax; **DensityGrid** (`density_from_cells` max-per-
-cell rule, `density_set_grid`, `density_at`, `class_at`, `species_weights_at`,
-`tree_density_grid`); z16 inset NOT implemented (source dead). Runtime terrain
-base 44.0 MiB (36 chunk + 8 detail); material tiles 21 MiB build-time only.
-v0.2/v0.3 APIs (`bake_chunk_material`, chunk PNG helpers, detail luma overlay,
-roads, ribbons, placement) unchanged and their tests still green.
+32 KI rows (KI-1..KI-32) — 0 open, 32 accepted/documented.
+Version v0.5.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
+`blood check .` ok, `BLOOD_NO_VERDICT_CACHE=1 blood test .` **64/64 passed**
+(48 carried + 16 new v0.5.0 road-network tests), probe table and pinned hashes
+in `tests/fixtures/NOTES.md`. v0.5.0 is Wave 11 Phase 5.2a: **road-network
+helpers** (`src/roads_network.blood`) — junction graph from polylines (shared
+vertex / T snap, ways split at nodes, degenerate half-ways dropped), per-class
+carriageway widths (`LANE_CLASS_*`), junction polygons (approach-buffer union
+with corner fillet arcs, disc bridges, `trim_m` + seam corners, CCW rings),
+trimmed 3-column road strips clipped at the junction seam with shared seam
+vertices, kerb/sidewalk loops that stop at junctions and follow the fillet
+arcs (dropped-kerb zones with ramps, optional arcs-off open paths), trimmed
+lane markings (class-gated centre dashes, clipped edge lines, stop bars,
+zebra bars, paint lift 0.02), `drape_polygon_mesh` ear-clipped junction
+surfaces + `junction_surface_mesh`, ring/tri overlap helpers, `network_stats`.
+Legacy `drape_road` / `kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` unchanged
+(byte-identical, pinned hashes); v0.1–v0.4 APIs and tests unchanged.
 
 ### Open (0)
 
-### Accepted / documented (26)
+### Accepted / documented (32)
 
 - **KI-1 — Analytic erosion approximation, not a physical solver.**
   Shaping is domain-warped fBm + ridged multifractal (`ridge_mix`), high-
@@ -358,3 +360,107 @@ roads, ribbons, placement) unchanged and their tests still green.
   the example exits 1 if the committed tile PNGs are missing. Re-baking with
   different sources requires re-running the script and updating
   `materials/SOURCES.md` + the fixture tests' pinned hashes.
+- **KI-27 — Road-network scope limits: no turning lanes, islands or grade separation; no junction polygon merging.**
+  The v0.5.0 graph+junction model is a 2D centreline network: one carriageway
+  width per half-way (no lane-level turning lanes, lane arrows, medians,
+  traffic islands or slip-lane radii), no bridges/tunnels/grade separation
+  (a crossing without a shared node is deliberately left unmerged, and a
+  shared node is always a flat at-grade junction), `oneway` is carried on
+  `RoadWay`/`RoadHalfWay` but does not change geometry or markings (stop bars
+  span the whole carriageway). Adjacent junction polygons are not merged: a
+  half-way shorter than the sum of its two `trim_m` values drops its strip
+  (available length < 0.5 m) and the two junction polygons may overlap (no
+  union, no split/merge repair); `Junction` only handles one node at a time
+  (no multi-node junction clusters, no junction spanning a way shorter than
+  ~2 × (max half-width + fillet radius)). No kerb-return geometry around
+  building pads, no lane splits at forks beyond the generic fillet of the
+  narrowing/narrowing gap, and no frontage/access-driveway handling.
+- **KI-28 — Junction fillet is a heuristic (single radius, one arc per corner, chord-sampled).**
+  Every concave corner between adjacent approaches is one circular arc of
+  radius `r <= R = clamp(max half-width at the node, 2.5, 8.0)`; when the
+  tangency distance `R * cot(gap/2)` would exceed `2R` the radius tightens
+  (`r = 2R / cot(gap/2)`), so closely spaced arms get sharper corners and
+  there is no per-corner design radius, no separate left/right-turn radii, no
+  compound/spiral curves, no tangent-to-kerb offset variants. Arcs are chord
+  polylines sampled at `ceil(sweep / (π/2) * arc_segments_per_quarter)` (6 per
+  quarter by default → 5 interior points per 90°), so a junction ring is a
+  polygon: area/overlap probes are exact for the polygon, not the ideal arc
+  (X centre 157.954 m² vs 158.6 for a continuous arc). Ring gaps with angular
+  gap >= π use the node disc of radius `max half-width` (so a bend-2 node's
+  outer corner is rounded with the road half-width, and a cul-de-sac cap is a
+  semicircle of that radius). Trims are never shorter than the half-width and
+  the mouth edge is straight across the approach (no skewed/bowed
+  cross-sections).
+- **KI-29 — Strips are 3-column, 2-vertex seams, flat cross-section; mouth edges interpolate linearly.**
+  Network strips carry 3 vertices per interior row (left edge, centre, right
+  edge) and 2 vertices on each seam row (`JUNCTION_SEAM_POINTS = 2`, the
+  junction mouth corners) — no shoulder band in the network strip (legacy
+  `drape_road` shoulders stay legacy-only), no cross-slope/crown/banking
+  (every vertex sits at `height_at + lift_m`; a 7–14 m road is one bilinear
+  sheet), no mid-lane vertices and no extra columns for wide primaries (a
+  14 m primary strip is 3 columns, 7 m between columns). Junction rings carry
+  only their seam corners and arc vertices, so the junction surface
+  interpolates linearly between ring vertices (a mouth edge between corner
+  heights has no centre sample). Strips are skipped where available length is
+  < 0.5 m; a half-way whose junction approach is missing (e.g. caller passed
+  partial `junctions`) falls back to a seam at the node. `smooth = false`
+  skips the guarded Catmull-Rom densifier (straight segments). `h > 0` lifts
+  are uniform: no per-vertex terrain-conforming shoulder drop like
+  `RoadOpts.shoulder_drop_m`.
+- **KI-30 — Kerb/sidewalk loops follow the ring boundary; dropped-kerb zones match within 3 m.**
+  Kerbs and sidewalks are built only along the road-edge boundary chains
+  (strip edges + junction ring gaps) — no sidewalks across parking lots, no
+  separate sidewalk network, no building-frontage segments, no gap for
+  driveways/crossings other than the dropped-kerb height flattening. Chains
+  close around the whole road component (a tree network gives one loop around
+  the outside; a road cycle gives one loop per face); `closed_loops` counts
+  them. Kerb/sidewalk stations are the boundary polyline vertices (strip rows
+  every ~2 m, arc chords ~0.9 m at R = 3.5 m) with miter offsets, so a long
+  straight side-line remainder of a large junction keeps only its endpoint
+  chord (no intermediate stations on that straight segment). A bend node's
+  outer kerb follows the node disc (radius = max half-width) rather than a
+  designed kerb return. A `DroppedKerb` zone applies to every loop whose
+  nearest station is within `DROPPED_KERB_MATCH_M` (3 m) of its centre (two
+  loops near the same crossing are both flattened), flattens the kerb top to
+  `dropped_height_m` over `± half_len_m` of arc distance around the nearest
+  station, and ramps linearly to the full height over `dropped_ramp_m`; there
+  is no true crosswalk ramp (sidewalk dips with the kerb), no tactile paving,
+  no driveway apron geometry, and `junction_arcs = false` removes all corner
+  arcs (open paths ending at the mouths).
+- **KI-31 — Markings are geometry only: paint albedo is the app's job; one uniform dash pattern; full-width stop bars.**
+  `road_markings_trimmed` emits white-paint quads with no colour/material;
+  the app must keep the paint albedo `<= ROAD_PAINT_ALBEDO_MAX` (0.34 linear)
+  and render it with `paint_lift_m` (0.02 m) above the strip lift (default
+  total 0.04 m above `height_at`). Centre lines are gated only by
+  `road_class_has_center_line` (residential/tertiary/secondary/primary/
+  unclassified with width >= 6.0) and use one 3 m dash / 6 m gap pattern for
+  every class (no per-class patterns, no double centre lines, no lane
+  separators for multi-lane roads, no arrows, stop text, hatching or parking
+  bays); dashes start at `trim + clip_m` (2 m) from the seam. Edge lines are
+  clipped `clip_m` before every junction seam and are straight-offset with
+  `offset_polyline` (miter clamp 0.35, so an extreme sharp bend can pinch).
+  Stop bars span the full carriageway minus `edge_bar_m` (0.15 m) per side at
+  every approach of a degree >= 3 junction (no per-direction or oneway
+  awareness; degree-2 and dead-end caps get none). Zebra crossings are opt-in
+  per `(half_id, at_from)`, fixed 0.5 m bars with 0.6 m gaps starting 2.0 m
+  beyond the seam, at most 4 bars (`zebra_max_bars`), spanning the
+  carriageway minus `edge_bar_m`; no staggered/diagonal crossings, no signal
+  stop placement logic.
+- **KI-32 — No network validation or repair; O(n²) clustering; `JunctionApproach` Copy advice.**
+  `road_network_from_polylines` clusters vertices within 0.5 m by a linear
+  scan over nodes (O(points²) in the worst case — fine for city bundles of a
+  few thousand points, not tuned for continent-scale data), snaps only way
+  *endpoints* within `other half-width + 0.25 m` of another way's interior
+  segment (T junctions; a way endpoint that lands inside a third way's width
+  at a node is not re-snapped), never splits a way at a self-crossing or an
+  interior-interior crossing (by design: crossings without a shared node stay
+  unmerged), does not merge duplicate ways or remove zero-area loops, and
+  keeps a way's first way/point order (no normalized orientation). There is
+  no network simplification, no face/block polygon extraction from the kerb
+  loops, no heading or slope checks beyond `height_at`, and no error type
+  (degenerate input yields empty meshes/junctions, not diagnostics).
+  `JunctionApproach` carries `@derive(Copy)` at 144 bytes (lint advice
+  `large_copy_struct`, same class as `MaterialParams`); `NetworkStats` is
+  96 bytes with `@derive(Copy)` (advice). `Junction.ring_xz` and
+  `RoadHalfWay.points_xz` are flat `Vec<f64>` copies (callers cannot borrow
+  the graph without cloning).

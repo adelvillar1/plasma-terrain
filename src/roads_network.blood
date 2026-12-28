@@ -1,0 +1,3038 @@
+/// Road-network helpers for `terrain` (v0.5.0): turn flat polylines into a
+/// junction graph (`road_network_from_polylines`) with per-class carriageway
+/// widths, build junction polygons (`junction_polygons`: approach-buffer union
+/// with corner fillet arcs), clip road quad strips at the junction seam with
+/// shared seam vertices (`trimmed_road_strips`), run kerb/sidewalk ribbons
+/// that stop at junctions and follow the fillet arcs (`trimmed_kerb_sidewalk`),
+/// emit trimmed lane markings (`road_markings_trimmed`: centre dashes, edge
+/// lines, stop bars, zebra bars) and ear-clip junction surface meshes draped
+/// on the heightfield (`drape_polygon_mesh`, `junction_surface_mesh`).
+///
+/// Conventions: X/Z are the ground plane (metres, +Y up). Junction rings are
+/// closed loops (no repeated closing point) wound counter-clockwise in the
+/// (x, z) plane (positive `ring_signed_area_xz`); meshes are wound so front
+/// faces point +Y. UVs of the network surfaces are world-anchored metres:
+/// `u = x / uv_tile_m`, `v = z / uv_tile_m` (one continuous 8 m asphalt tile
+/// across strips and junction polygons). Deterministic, pure, no services.
+namespace terrain
+
+// ---------------------------------------------------------------- road classes
+
+/// Highway class: unclassified (default carriageway 6.5 m).
+pub const LANE_CLASS_UNCLASSIFIED: u64 = 0u64
+/// Highway class: service / alley (default 5.0 m, range 4.5–6.0 m, no centre line).
+pub const LANE_CLASS_SERVICE: u64 = 1u64
+/// Highway class: residential street (default 7.0 m).
+pub const LANE_CLASS_RESIDENTIAL: u64 = 2u64
+/// Highway class: living street (default 6.0 m, no centre line).
+pub const LANE_CLASS_LIVING_STREET: u64 = 3u64
+/// Highway class: tertiary road (default 8.5 m).
+pub const LANE_CLASS_TERTIARY: u64 = 4u64
+/// Highway class: secondary road (default 11.0 m).
+pub const LANE_CLASS_SECONDARY: u64 = 5u64
+/// Highway class: primary road (default 14.0 m).
+pub const LANE_CLASS_PRIMARY: u64 = 6u64
+/// Highway class: footway / path — path-only, no carriageway (`width 0`).
+pub const LANE_CLASS_FOOTWAY: u64 = 7u64
+/// Number of class codes (`0..8`).
+pub const LANE_CLASS_COUNT: u64 = 8u64
+
+/// Linear albedo cap for road paint the app material should respect.
+pub const ROAD_PAINT_ALBEDO_MAX: f64 = 0.34
+/// Paint resting lift above the road surface (metres).
+pub const ROAD_PAINT_LIFT_M: f64 = 0.02
+/// Seam vertices per junction mouth edge (`low` + `high` strip corners).
+pub const JUNCTION_SEAM_POINTS: u64 = 2u64
+
+priv fn rn_class_valid(class: u64) -> u64 {
+    if class < LANE_CLASS_COUNT { class } else { LANE_CLASS_UNCLASSIFIED }
+}
+
+/// Default carriageway width in metres for a highway class: primary 14.0,
+/// secondary 11.0, tertiary 8.5, residential 7.0, living street 6.0, service
+/// 5.0, unclassified 6.5, footway 0.0 (path-only, no carriageway).
+/// Unknown class codes fall back to unclassified.
+pub fn road_width_for_class(class: u64) -> f64 {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_PRIMARY { 14.0 }
+    else if c == LANE_CLASS_SECONDARY { 11.0 }
+    else if c == LANE_CLASS_TERTIARY { 8.5 }
+    else if c == LANE_CLASS_RESIDENTIAL { 7.0 }
+    else if c == LANE_CLASS_LIVING_STREET { 6.0 }
+    else if c == LANE_CLASS_SERVICE { 5.0 }
+    else if c == LANE_CLASS_FOOTWAY { 0.0 }
+    else { 6.5 }
+}
+
+/// Minimum carriageway width (metres) accepted for a per-way width override.
+pub fn road_class_min_width(class: u64) -> f64 {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_PRIMARY { 11.0 }
+    else if c == LANE_CLASS_SECONDARY { 9.0 }
+    else if c == LANE_CLASS_TERTIARY { 7.0 }
+    else if c == LANE_CLASS_RESIDENTIAL { 6.0 }
+    else if c == LANE_CLASS_LIVING_STREET { 5.0 }
+    else if c == LANE_CLASS_SERVICE { 4.5 }
+    else if c == LANE_CLASS_FOOTWAY { 0.0 }
+    else { 5.5 }
+}
+
+/// Maximum carriageway width (metres) accepted for a per-way width override.
+pub fn road_class_max_width(class: u64) -> f64 {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_PRIMARY { 17.0 }
+    else if c == LANE_CLASS_SECONDARY { 13.0 }
+    else if c == LANE_CLASS_TERTIARY { 10.0 }
+    else if c == LANE_CLASS_RESIDENTIAL { 8.0 }
+    else if c == LANE_CLASS_LIVING_STREET { 6.5 }
+    else if c == LANE_CLASS_SERVICE { 6.0 }
+    else if c == LANE_CLASS_FOOTWAY { 0.0 }
+    else { 8.0 }
+}
+
+/// Carriageway width after applying an optional per-way override (`width_m <= 0`
+/// or non-finite selects the class default); overrides clamp to the class range
+/// (`road_class_min_width`..`road_class_max_width`), footways are always `0`.
+pub fn road_width_clamped(class: u64, width_m: f64) -> f64 {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_FOOTWAY { return 0.0 }
+    if width_m > 0.0 && std.f64.is_finite(width_m) {
+        clamp_f64(width_m, road_class_min_width(c), road_class_max_width(c))
+    } else {
+        road_width_for_class(c)
+    }
+}
+
+/// True for path-only classes (footway/path): no carriageway, no junction
+/// asphalt polygon, no road strip and no lane paint.
+pub fn road_is_path_class(class: u64) -> bool {
+    rn_class_valid(class) == LANE_CLASS_FOOTWAY
+}
+
+/// True when a class/width pair draws a dashed centre line: residential,
+/// tertiary, secondary, primary or unclassified with carriageway `>= 6.0 m`
+/// (never service, living street or footway).
+pub fn road_class_has_center_line(class: u64, width_m: f64) -> bool {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_FOOTWAY || c == LANE_CLASS_SERVICE || c == LANE_CLASS_LIVING_STREET {
+        return false
+    }
+    width_m >= 6.0
+}
+
+/// Stable lowercase name of a highway class (`"footway"` for unknown codes >= 8).
+pub fn road_class_name(class: u64) -> str {
+    let c = rn_class_valid(class)
+    if c == LANE_CLASS_PRIMARY { "primary" }
+    else if c == LANE_CLASS_SECONDARY { "secondary" }
+    else if c == LANE_CLASS_TERTIARY { "tertiary" }
+    else if c == LANE_CLASS_RESIDENTIAL { "residential" }
+    else if c == LANE_CLASS_LIVING_STREET { "living_street" }
+    else if c == LANE_CLASS_SERVICE { "service" }
+    else if c == LANE_CLASS_FOOTWAY { "footway" }
+    else { "unclassified" }
+}
+
+// ---------------------------------------------------------------- graph types
+
+/// One input way for `road_network_from_polylines`: a flat `[x0, z0, x1, z1, ...]`
+/// polyline, a `LANE_CLASS_*` code, an optional width hint (`width_m <= 0` uses
+/// the class default; positive values clamp to the class range) and a oneway tag.
+pub struct RoadWay {
+    pub points_xz: Vec<f64>,
+    pub class: u64,
+    pub width_m: f64,
+    pub oneway: bool,
+}
+
+/// Builds a `RoadWay` with the class default carriageway width (two-way).
+pub fn road_way(points_xz: [f64], class: u64) -> RoadWay {
+    let pts = Vec.with_capacity<f64>(points_xz.len())
+    let i = 0u64
+    while i < points_xz.len() {
+        pts.push(points_xz[i])
+        i += 1u64
+    }
+    RoadWay { points_xz: pts, class: class, width_m: 0.0, oneway: false }
+}
+
+/// Builds a `RoadWay` with an explicit width hint (metres; clamped to the
+/// class range by `road_width_clamped`) and oneway tag.
+pub fn road_way_width(points_xz: [f64], class: u64, width_m: f64, oneway: bool) -> RoadWay {
+    let pts = Vec.with_capacity<f64>(points_xz.len())
+    let i = 0u64
+    while i < points_xz.len() {
+        pts.push(points_xz[i])
+        i += 1u64
+    }
+    RoadWay { points_xz: pts, class: class, width_m: width_m, oneway: oneway }
+}
+
+/// One half-way (half-edge) incident to a node: its id, which end touches the
+/// node (`at_from` true = the half-way's `from` end) and its road class.
+@derive(Copy)
+pub struct NodeIncident {
+    pub half_id: u64,
+    pub at_from: bool,
+    pub class: u64,
+}
+
+/// A junction/end node of the road network: `id` (its index in
+/// `RoadNetwork.nodes`), world position `(x, z)` and every incident half-way.
+pub struct RoadNode {
+    pub id: u64,
+    pub x: f64,
+    pub z: f64,
+    pub incident: Vec<NodeIncident>,
+}
+
+/// A half-way between two nodes: `from`/`to` node ids, the flat polyline from
+/// the `from` node position to the `to` node position (interior vertices kept,
+/// endpoints seated on the nodes), class, clamped carriageway width, oneway
+/// tag, arc length and the source way index.
+pub struct RoadHalfWay {
+    pub id: u64,
+    pub from: u64,
+    pub to: u64,
+    pub points_xz: Vec<f64>,
+    pub class: u64,
+    pub width_m: f64,
+    pub oneway: bool,
+    pub length_m: f64,
+    pub source_way: u64,
+}
+
+/// Road graph produced by `road_network_from_polylines`: compacted nodes in
+/// first-appearance order and half-ways in (way, chunk) order.
+pub struct RoadNetwork {
+    pub nodes: Vec<RoadNode>,
+    pub half_ways: Vec<RoadHalfWay>,
+}
+
+/// Summary counts returned by `network_stats`.
+@derive(Copy)
+pub struct NetworkStats {
+    pub nodes: u64,
+    /// Nodes with three or more carriageway half-ways (X / T / Y / skew).
+    pub junctions: u64,
+    /// Nodes with exactly one carriageway half-way (cul-de-sac / way end).
+    pub dead_ends: u64,
+    /// Nodes with exactly two carriageway half-ways (pass-through / bend).
+    pub pass_through: u64,
+    pub half_ways: u64,
+    pub path_half_ways: u64,
+    pub total_length_m: f64,
+    pub carriageway_length_m: f64,
+    pub path_length_m: f64,
+    pub carriageway_area_m2: f64,
+    pub min_width_m: f64,
+    pub max_width_m: f64,
+}
+
+/// Counts and lengths over a `RoadNetwork` (carriageway classes only count
+/// toward `junctions`/`dead_ends`/`pass_through`; path-only half-ways are
+/// counted in `path_half_ways` / `path_length_m`).
+pub fn network_stats(network: RoadNetwork) -> NetworkStats {
+    let nodes = network.nodes.len()
+    let nh = network.half_ways.len()
+    let mut_j = 0u64
+    let mut_d = 0u64
+    let mut_p = 0u64
+    let i = 0u64
+    while i < nodes {
+        let inc = network.nodes[i].incident
+        let mut_cw = 0u64
+        let q = 0u64
+        while q < inc.len() {
+            if !road_is_path_class(inc[q].class) {
+                mut_cw += 1u64
+            }
+            q += 1u64
+        }
+        if mut_cw >= 3u64 { mut_j += 1u64 }
+        else if mut_cw == 1u64 { mut_d += 1u64 }
+        else if mut_cw == 2u64 { mut_p += 1u64 }
+        i += 1u64
+    }
+    let mut_path_n = 0u64
+    let mut_total = 0.0
+    let mut_cw_len = 0.0
+    let mut_path_len = 0.0
+    let mut_area = 0.0
+    let mut_minw = 1.0e300
+    let mut_maxw = 0.0
+    let h = 0u64
+    while h < nh {
+        let cls = network.half_ways[h].class
+        let w = network.half_ways[h].width_m
+        let l = network.half_ways[h].length_m
+        mut_total += l
+        if road_is_path_class(cls) || w <= 0.0 {
+            mut_path_n += 1u64
+            mut_path_len += l
+        } else {
+            mut_cw_len += l
+            mut_area += l * w
+            if w < mut_minw { mut_minw = w }
+            if w > mut_maxw { mut_maxw = w }
+        }
+        h += 1u64
+    }
+    if mut_minw == 1.0e300 { mut_minw = 0.0 }
+    NetworkStats {
+        nodes: nodes,
+        junctions: mut_j,
+        dead_ends: mut_d,
+        pass_through: mut_p,
+        half_ways: nh,
+        path_half_ways: mut_path_n,
+        total_length_m: mut_total,
+        carriageway_length_m: mut_cw_len,
+        path_length_m: mut_path_len,
+        carriageway_area_m2: mut_area,
+        min_width_m: mut_minw,
+        max_width_m: mut_maxw,
+    }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+priv fn rn_poly_len(polyline_xz: [f64]) -> f64 {
+    let n = polyline_xz.len() / 2u64
+    let total = 0.0
+    let i = 0u64
+    while i + 1u64 < n {
+        let dx = polyline_xz[(i + 1u64) * 2u64] - polyline_xz[i * 2u64]
+        let dz = polyline_xz[(i + 1u64) * 2u64 + 1u64] - polyline_xz[i * 2u64 + 1u64]
+        total += std.f64.sqrt(dx * dx + dz * dz)
+        i += 1u64
+    }
+    total
+}
+
+priv fn rn_copy_xz(polyline_xz: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(polyline_xz.len())
+    let i = 0u64
+    while i < polyline_xz.len() {
+        out.push(polyline_xz[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn rn_wrap_tau(a: f64) -> f64 {
+    let t = std.f64.rem_euclid(a, std.f64.TAU)
+    if t >= std.f64.TAU { 0.0 } else { t }
+}
+
+/// Wraps an angle into `[-PI, PI)`.
+priv fn rn_wrap_pi(a: f64) -> f64 {
+    std.f64.rem_euclid(a + std.f64.PI, std.f64.TAU) - std.f64.PI
+}
+
+/// Segment count for an arc of `sweep_rad` with `per_quarter` segments per
+/// quarter circle (minimum 2).
+priv fn rn_arc_segments(sweep_rad: f64, per_quarter: u64) -> u64 {
+    let pq = if per_quarter < 1u64 { 1u64 } else { per_quarter }
+    let q = sweep_rad / (std.f64.PI * 0.5)
+    let n0 = std.f64.ceil(q * pq.to_f64() - 1.0e-9)
+    let n = if n0 < 2.0 { 2u64 } else { n0.to_u64() }
+    n
+}
+
+/// Unit Catmull-Rom component (same polynomial as `catmull_densify`).
+priv fn rn_catmull1(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Guarded Catmull-Rom densification (same smoother as the kerb/sidewalk
+/// ribbons, KI-6 overshoot guard on): densifies to roughly `step * 0.5`
+/// spacing and clamps every densified point to its control segment's AABB.
+priv fn rn_densify(polyline_xz: [f64], step: f64, guard: bool) -> Vec<f64> {
+    let np = polyline_xz.len() / 2u64
+    let dense = Vec.with_capacity<f64>(0u64)
+    if np < 2u64 { return dense }
+    if np >= 3u64 {
+        let k = 0u64
+        while k + 1u64 < np {
+            let i0 = if k == 0u64 { 0u64 } else { k - 1u64 }
+            let i3 = if k + 2u64 < np { k + 2u64 } else { np - 1u64 }
+            let x0 = polyline_xz[i0 * 2u64]
+            let z0 = polyline_xz[i0 * 2u64 + 1u64]
+            let x1 = polyline_xz[k * 2u64]
+            let z1 = polyline_xz[k * 2u64 + 1u64]
+            let x2 = polyline_xz[(k + 1u64) * 2u64]
+            let z2 = polyline_xz[(k + 1u64) * 2u64 + 1u64]
+            let x3 = polyline_xz[i3 * 2u64]
+            let z3 = polyline_xz[i3 * 2u64 + 1u64]
+            let sdx = x2 - x1
+            let sdz = z2 - z1
+            let seg = std.f64.sqrt(sdx * sdx + sdz * sdz)
+            let m0 = if seg <= 1.0e-9 { 1.0 } else { std.f64.ceil(seg / (step * 0.5)) }
+            let m = if m0 < 1.0 { 1u64 } else { m0.to_u64() }
+            let lox = std.f64.min(x1, x2)
+            let hix = std.f64.max(x1, x2)
+            let loz = std.f64.min(z1, z2)
+            let hiz = std.f64.max(z1, z2)
+            let j = 0u64
+            while j < m {
+                let t = j.to_f64() / m.to_f64()
+                let px0 = rn_catmull1(x0, x1, x2, x3, t)
+                let pz0 = rn_catmull1(z0, z1, z2, z3, t)
+                let px = if guard { clamp_f64(px0, lox, hix) } else { px0 }
+                let pz = if guard { clamp_f64(pz0, loz, hiz) } else { pz0 }
+                dense.push(px)
+                dense.push(pz)
+                j += 1u64
+            }
+            k += 1u64
+        }
+        dense.push(polyline_xz[(np - 1u64) * 2u64])
+        dense.push(polyline_xz[(np - 1u64) * 2u64 + 1u64])
+    } else {
+        let k = 0u64
+        while k < np {
+            dense.push(polyline_xz[k * 2u64])
+            dense.push(polyline_xz[k * 2u64 + 1u64])
+            k += 1u64
+        }
+    }
+    dense
+}
+
+/// Position `(x, z, tx, tz)` at arc distance `d` along a flat polyline with the
+/// unit tangent of the segment containing `d` (clamped to the ends).
+priv fn rn_polyline_at(polyline_xz: [f64], d: f64) -> (f64, f64, f64, f64) {
+    let n = polyline_xz.len() / 2u64
+    let remain = d
+    let i = 0u64
+    while i + 1u64 < n {
+        let ax = polyline_xz[i * 2u64]
+        let az = polyline_xz[i * 2u64 + 1u64]
+        let bx = polyline_xz[(i + 1u64) * 2u64]
+        let bz = polyline_xz[(i + 1u64) * 2u64 + 1u64]
+        let dx = bx - ax
+        let dz = bz - az
+        let len = std.f64.sqrt(dx * dx + dz * dz)
+        if len > 1.0e-9 {
+            if remain <= len || i + 2u64 >= n {
+                let t = clamp_f64(remain / len, 0.0, 1.0)
+                return (ax + dx * t, az + dz * t, dx / len, dz / len)
+            }
+            remain -= len
+        }
+        i += 1u64
+    }
+    if n == 0u64 { return (0.0, 0.0, 0.0, 1.0) }
+    let lx = polyline_xz[(n - 1u64) * 2u64]
+    let lz = polyline_xz[(n - 1u64) * 2u64 + 1u64]
+    (lx, lz, 0.0, 1.0)
+}
+
+priv fn rn_insert_xz(pts: [f64], at: u64, x: f64, z: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(pts.len() + 2u64)
+    let n = pts.len() / 2u64
+    let i = 0u64
+    while i < n {
+        if i == at {
+            out.push(x)
+            out.push(z)
+        }
+        out.push(pts[i * 2u64])
+        out.push(pts[i * 2u64 + 1u64])
+        i += 1u64
+    }
+    if at >= n {
+        out.push(x)
+        out.push(z)
+    }
+    out
+}
+
+priv fn rn_insert_u64(ids: [u64], at: u64, v: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ids.len() + 1u64)
+    let n = ids.len()
+    let i = 0u64
+    while i < n {
+        if i == at { out.push(v) }
+        out.push(ids[i])
+        i += 1u64
+    }
+    if at >= n { out.push(v) }
+    out
+}
+
+// ---------------------------------------------------------------- network graph
+
+/// Total occurrences of node id `nid` across every way of a working copy.
+priv fn rn_occ_of(wid: Vec<Vec<u64>>, nid: u64) -> u64 {
+    let c = 0u64
+    let w = 0u64
+    while w < wid.len() {
+        let n = wid[w].len()
+        let j = 0u64
+        while j < n {
+            if wid[w][j] == nid { c += 1u64 }
+            j += 1u64
+        }
+        w += 1u64
+    }
+    c
+}
+
+/// Creates or looks up the compacted node for old node `old` (lazy, in
+/// first-appearance order); `remap[old]` is updated. Returns the new node id.
+priv fn rn_node_for(
+    mut remap: Vec<u64>,
+    mut out_nodes: Vec<RoadNode>,
+    xs: Vec<f64>,
+    zs: Vec<f64>,
+    old: u64,
+) -> u64 {
+    let served = remap[old]
+    if served != 0xFFFFFFFFu64 {
+        return served
+    }
+    let nid = out_nodes.len()
+    remap[old] = nid
+    out_nodes.push(RoadNode {
+        id: nid,
+        x: xs[old],
+        z: zs[old],
+        incident: Vec.with_capacity<NodeIncident>(0u64),
+    })
+    nid
+}
+
+/// Builds the junction graph from input ways: vertices within `0.5 m` of
+/// another way's vertex become one node (shared OSM junction vertices), a way
+/// endpoint inside another way's carriageway half-width (`+ 0.25 m`) snaps onto
+/// that way's interior (T junction: a node is inserted into the other way and
+/// the endpoint node moves to the projection point), ways are split at every
+/// shared node, half-ways shorter than `1 m` are dropped. Crossings without a
+/// shared node or a qualifying endpoint are left untouched. Deterministic:
+/// nodes in first-appearance order, half-ways in (way, chunk) order.
+pub fn road_network_from_polylines(ways: Vec<RoadWay>) -> RoadNetwork {
+    let nw = ways.len()
+    let wpts = Vec.with_capacity<Vec<f64>>(nw)
+    let wid = Vec.with_capacity<Vec<u64>>(nw)
+    let wcls = Vec.with_capacity<u64>(nw)
+    let wwid = Vec.with_capacity<f64>(nw)
+    let wone = Vec.with_capacity<bool>(nw)
+    let wi = 0u64
+    while wi < nw {
+        let src = ways[wi].points_xz.view_of()
+        let np = src.len() / 2u64
+        let pts = Vec.with_capacity<f64>(np * 2u64)
+        let ids = Vec.with_capacity<u64>(np)
+        let k = 0u64
+        while k < np {
+            pts.push(src[k * 2u64])
+            pts.push(src[k * 2u64 + 1u64])
+            ids.push(0u64)
+            k += 1u64
+        }
+        wpts.push(pts)
+        wid.push(ids)
+        let cls = rn_class_valid(ways[wi].class)
+        wcls.push(cls)
+        wwid.push(road_width_clamped(cls, ways[wi].width_m))
+        wone.push(ways[wi].oneway)
+        wi += 1u64
+    }
+
+    // 1. Vertex clustering within 0.5 m (never merges consecutive vertices of
+    //    the same way, so dense polylines stay intact).
+    let nodes_x = Vec.with_capacity<f64>(0u64)
+    let nodes_z = Vec.with_capacity<f64>(0u64)
+    let nodes_way = Vec.with_capacity<u64>(0u64)
+    let nodes_last = Vec.with_capacity<u64>(0u64)
+    let eps = 0.5
+    let eps2 = eps * eps
+    let seq = 0u64
+    let w = 0u64
+    while w < nw {
+        let np = wpts[w].len() / 2u64
+        let j = 0u64
+        while j < np {
+            let px = wpts[w][j * 2u64]
+            let pz = wpts[w][j * 2u64 + 1u64]
+            let nn = nodes_x.len()
+            let mut_best = nn
+            let mut_best_d = 1.0e300
+            let k = 0u64
+            while k < nn {
+                let dx = nodes_x[k] - px
+                let dz = nodes_z[k] - pz
+                if dx <= eps && dx >= -eps && dz <= eps && dz >= -eps {
+                    let d2 = dx * dx + dz * dz
+                    let adjacent = nodes_way[k] == w && nodes_last[k] + 1u64 == seq
+                    if d2 <= eps2 && d2 < mut_best_d && !adjacent {
+                        mut_best_d = d2
+                        mut_best = k
+                    }
+                }
+                k += 1u64
+            }
+            if mut_best < nn {
+                wid[w][j] = mut_best
+                nodes_last[mut_best] = seq
+            } else {
+                wid[w][j] = nodes_x.len()
+                nodes_x.push(px)
+                nodes_z.push(pz)
+                nodes_way.push(w)
+                nodes_last.push(seq)
+            }
+            seq += 1u64
+            j += 1u64
+        }
+        w += 1u64
+    }
+
+    // 2. T junctions: snap a unique way endpoint onto another way's interior
+    //    segment when it lies within that way's half-width (+ 0.25 m).
+    let wt = 0u64
+    while wt < nw {
+        let np = wpts[wt].len() / 2u64
+        if np >= 2u64 {
+            let e = 0u64
+            while e < 2u64 {
+                let jj = if e == 0u64 { 0u64 } else { np - 1u64 }
+                let nid = wid[wt][jj]
+                if rn_occ_of(wid, nid) <= 1u64 {
+                    let px = wpts[wt][jj * 2u64]
+                    let pz = wpts[wt][jj * 2u64 + 1u64]
+                    let best_way = nw
+                    let best_seg = 0u64
+                    let best_d = 1.0e300
+                    let best_qx = 0.0
+                    let best_qz = 0.0
+                    let o = 0u64
+                    while o < nw {
+                        if o != wt {
+                            let onp = wpts[o].len() / 2u64
+                            let ohalf = wwid[o] * 0.5
+                            let tol = ohalf + 0.25
+                            let s = 0u64
+                            while s + 1u64 < onp {
+                                let ax = wpts[o][s * 2u64]
+                                let az = wpts[o][s * 2u64 + 1u64]
+                                let bx = wpts[o][(s + 1u64) * 2u64]
+                                let bz = wpts[o][(s + 1u64) * 2u64 + 1u64]
+                                let dx = bx - ax
+                                let dz = bz - az
+                                let l2 = dx * dx + dz * dz
+                                if l2 > 1.0e-9 && ohalf > 0.0 {
+                                    let t = ((px - ax) * dx + (pz - az) * dz) / l2
+                                    if t > 0.05 && t < 0.95 {
+                                        let qx = ax + dx * t
+                                        let qz = az + dz * t
+                                        let ex = px - qx
+                                        let ez = pz - qz
+                                        let d = std.f64.sqrt(ex * ex + ez * ez)
+                                        if d <= tol && d < best_d {
+                                            best_d = d
+                                            best_way = o
+                                            best_seg = s
+                                            best_qx = qx
+                                            best_qz = qz
+                                        }
+                                    }
+                                }
+                                s += 1u64
+                            }
+                        }
+                        o += 1u64
+                    }
+                    if best_way < nw {
+                        nodes_x[nid] = best_qx
+                        nodes_z[nid] = best_qz
+                        wpts[best_way] = rn_insert_xz(wpts[best_way].view_of(), best_seg + 1u64, best_qx, best_qz)
+                        wid[best_way] = rn_insert_u64(wid[best_way].view_of(), best_seg + 1u64, nid)
+                    }
+                }
+                e += 1u64
+            }
+        }
+        wt += 1u64
+    }
+
+    // 3. Node occurrence / distinct-way counts.
+    let nn = nodes_x.len()
+    let n_occ = Vec.with_capacity<u64>(nn)
+    let n_ways = Vec.with_capacity<u64>(nn)
+    let stamp = Vec.with_capacity<u64>(nn)
+    let z0 = 0u64
+    while z0 < nn {
+        n_occ.push(0u64)
+        n_ways.push(0u64)
+        stamp.push(0u64)
+        z0 += 1u64
+    }
+    let wc = 0u64
+    while wc < nw {
+        let np = wpts[wc].len() / 2u64
+        let j = 0u64
+        while j < np {
+            let nid = wid[wc][j]
+            n_occ[nid] += 1u64
+            if stamp[nid] != wc + 1u64 {
+                stamp[nid] = wc + 1u64
+                n_ways[nid] += 1u64
+            }
+            j += 1u64
+        }
+        wc += 1u64
+    }
+
+    // 4. Split ways at shared nodes and endpoints; drop chunks < 1 m.
+    let remap = Vec.with_capacity<u64>(nn)
+    let r0 = 0u64
+    while r0 < nn {
+        remap.push(0xFFFFFFFFu64)
+        r0 += 1u64
+    }
+    let out_nodes = Vec.with_capacity<RoadNode>(0u64)
+    let out_halves = Vec.with_capacity<RoadHalfWay>(0u64)
+    let ws = 0u64
+    while ws < nw {
+        let np = wpts[ws].len() / 2u64
+        if np >= 2u64 {
+            let marks = Vec.with_capacity<u64>(np)
+            let j = 0u64
+            while j < np {
+                let nid = wid[ws][j]
+                let is_end = j == 0u64 || j + 1u64 == np
+                let shared = n_ways[nid] >= 2u64 || n_occ[nid] >= 2u64
+                if is_end || shared {
+                    if marks.len() == 0u64 || marks[marks.len() - 1u64] != j {
+                        marks.push(j)
+                    }
+                }
+                j += 1u64
+            }
+            if marks.len() == 0u64 || marks[marks.len() - 1u64] != np - 1u64 {
+                marks.push(np - 1u64)
+            }
+            let m = 0u64
+            while m + 1u64 < marks.len() {
+                let i0 = marks[m]
+                let i1 = marks[m + 1u64]
+                let chunk = Vec.with_capacity<f64>((i1 - i0 + 1u64) * 2u64)
+                let k = i0
+                while k <= i1 {
+                    if k == i0 {
+                        let nid = wid[ws][i0]
+                        chunk.push(nodes_x[nid])
+                        chunk.push(nodes_z[nid])
+                    } else if k == i1 {
+                        let nid = wid[ws][i1]
+                        chunk.push(nodes_x[nid])
+                        chunk.push(nodes_z[nid])
+                    } else {
+                        chunk.push(wpts[ws][k * 2u64])
+                        chunk.push(wpts[ws][k * 2u64 + 1u64])
+                    }
+                    k += 1u64
+                }
+                let len = rn_poly_len(chunk.view_of())
+                if len >= 1.0 {
+                    let hid = out_halves.len()
+                    let f2 = rn_node_for(mut remap, mut out_nodes, nodes_x, nodes_z, wid[ws][i0])
+                    let t2 = rn_node_for(mut remap, mut out_nodes, nodes_x, nodes_z, wid[ws][i1])
+                    let cls = wcls[ws]
+                    out_halves.push(RoadHalfWay {
+                        id: hid,
+                        from: f2,
+                        to: t2,
+                        points_xz: chunk,
+                        class: cls,
+                        width_m: wwid[ws],
+                        oneway: wone[ws],
+                        length_m: len,
+                        source_way: ws,
+                    })
+                    out_nodes[f2].incident.push(NodeIncident { half_id: hid, at_from: true, class: cls })
+                    out_nodes[t2].incident.push(NodeIncident { half_id: hid, at_from: false, class: cls })
+                }
+                m += 1u64
+            }
+        }
+        ws += 1u64
+    }
+    RoadNetwork { nodes: out_nodes, half_ways: out_halves }
+}
+
+// ---------------------------------------------------------------- junction polygons
+
+/// Junction polygon options. `fillet_radius_m <= 0` selects
+/// `clamp(max half-width at the node, 2.5, 8.0)`; `arc_segments_per_quarter`
+/// is the number of chords per quarter circle of each fillet / bridge arc.
+@derive(Copy)
+pub struct JunctionOpts {
+    pub fillet_radius_m: f64,
+    pub arc_segments_per_quarter: u64,
+}
+
+/// Default junction options: automatic fillet radius, 6 segments per quarter.
+pub fn JunctionOpts.default() -> JunctionOpts {
+    JunctionOpts { fillet_radius_m: 0.0, arc_segments_per_quarter: 6u64 }
+}
+
+/// One carriageway approach of a junction (in ring/angular order): half-way
+/// id and end, class, carriageway width, outward unit direction, trim distance
+/// along the half-way to the seam cross-section, seam corner coordinates
+/// (`low` = -N side, ring entry; `high` = +N side, ring exit), their ring
+/// vertex indices and global corner ids (`low_corner`, `high_corner`,
+/// `gap_corner` = the next approach's low corner reached through this
+/// approach's ring gap).
+@derive(Copy)
+pub struct JunctionApproach {
+    pub half_id: u64,
+    pub at_from: bool,
+    pub class: u64,
+    pub width_m: f64,
+    pub dir_x: f64,
+    pub dir_z: f64,
+    pub trim_m: f64,
+    pub trim_x: f64,
+    pub trim_z: f64,
+    pub low_x: f64,
+    pub low_z: f64,
+    pub high_x: f64,
+    pub high_z: f64,
+    pub low_index: u64,
+    pub high_index: u64,
+    pub low_corner: u64,
+    pub high_corner: u64,
+    pub gap_corner: u64,
+}
+
+/// A junction polygon around one network node: ring (CCW in x, z, no closing
+/// duplicate, seam corners at every carriageway mouth, sampled fillet arcs),
+/// per-approach trim/seam data, fillet radius used, fillet arc count
+/// (`corner_arcs` = number of filleted/rounded corners between adjacent
+/// approaches), area and the base of its global corner ids.
+pub struct Junction {
+    pub node_id: u64,
+    pub x: f64,
+    pub z: f64,
+    pub degree: u64,
+    pub fillet_radius_m: f64,
+    pub corner_arcs: u64,
+    pub arc_segments: u64,
+    pub ring_xz: Vec<f64>,
+    pub approaches: Vec<JunctionApproach>,
+    pub area_m2: f64,
+    pub corner_base: u64,
+    pub corner_count: u64,
+}
+
+/// Signed area of a flat `[x0, z0, ...]` ring (positive = counter-clockwise in
+/// the (x, z) plane). Fewer than 3 points returns 0.
+pub fn ring_signed_area_xz(ring_xz: [f64]) -> f64 {
+    let n = ring_xz.len() / 2u64
+    if n < 3u64 { return 0.0 }
+    let acc = 0.0
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        acc += ring_xz[i * 2u64] * ring_xz[j * 2u64 + 1u64] - ring_xz[j * 2u64] * ring_xz[i * 2u64 + 1u64]
+        i += 1u64
+    }
+    0.5 * acc
+}
+
+/// Absolute area of a flat `[x0, z0, ...]` ring in m².
+pub fn ring_area_xz(ring_xz: [f64]) -> f64 {
+    std.f64.abs(ring_signed_area_xz(ring_xz))
+}
+
+/// Even-odd point-in-ring test for a flat `[x0, z0, ...]` ring. Points exactly
+/// on an edge are undefined (treat the ring as a closed set for containment
+/// decisions done by callers).
+pub fn ring_contains_xz(ring_xz: [f64], x: f64, z: f64) -> bool {
+    let n = ring_xz.len() / 2u64
+    if n < 3u64 { return false }
+    let inside = false
+    let i = 0u64
+    while i < n {
+        let j = (i + n - 1u64) % n
+        let xi = ring_xz[i * 2u64]
+        let zi = ring_xz[i * 2u64 + 1u64]
+        let xj = ring_xz[j * 2u64]
+        let zj = ring_xz[j * 2u64 + 1u64]
+        let cross = (zi > z) != (zj > z)
+        if cross {
+            let xint = (xj - xi) * (z - zi) / (zj - zi) + xi
+            if x < xint { inside = !inside }
+        }
+        i += 1u64
+    }
+    inside
+}
+
+/// Signed area of triangle `[ax, az, bx, bz, cx, cz]` (positive = CCW in x, z).
+pub fn tri_area_xz(a: [f64; 6]) -> f64 {
+    0.5 * ((a[2] - a[0]) * (a[5] - a[1]) - (a[3] - a[1]) * (a[4] - a[0]))
+}
+
+/// Overlap area (m²) of two triangles given as `[ax, az, bx, bz, cx, cz]`,
+/// computed by clipping the first triangle against the second (Sutherland–
+/// Hodgman against the three edges of a CCW-oriented clip triangle).
+pub fn tri_overlap_area_xz(a: [f64; 6], b: [f64; 6]) -> f64 {
+    let ba = tri_area_xz(b)
+    if std.f64.abs(ba) <= 1.0e-12 || std.f64.abs(tri_area_xz(a)) <= 1.0e-12 { return 0.0 }
+    // clip triangle b oriented CCW
+    let bx: [f64; 3] = if ba > 0.0 { [b[0], b[2], b[4]] } else { [b[0], b[4], b[2]] }
+    let bz: [f64; 3] = if ba > 0.0 { [b[1], b[3], b[5]] } else { [b[1], b[5], b[3]] }
+    let mut_subj = Vec.with_capacity<f64>(12u64)
+    mut_subj.push(a[0])
+    mut_subj.push(a[1])
+    mut_subj.push(a[2])
+    mut_subj.push(a[3])
+    mut_subj.push(a[4])
+    mut_subj.push(a[5])
+    let e = 0u64
+    while e < 3u64 && mut_subj.len() >= 6u64 {
+        let ex0 = bx[e]
+        let ez0 = bz[e]
+        let ex1 = bx[(e + 1u64) % 3u64]
+        let ez1 = bz[(e + 1u64) % 3u64]
+        let out = Vec.with_capacity<f64>(12u64)
+        let m = mut_subj.len() / 2u64
+        let i = 0u64
+        while i < m {
+            let j = (i + 1u64) % m
+            let px = mut_subj[i * 2u64]
+            let pz = mut_subj[i * 2u64 + 1u64]
+            let qx = mut_subj[j * 2u64]
+            let qz = mut_subj[j * 2u64 + 1u64]
+            let dc = (ex1 - ex0) * (pz - ez0) - (ez1 - ez0) * (px - ex0)
+            let dn = (ex1 - ex0) * (qz - ez0) - (ez1 - ez0) * (qx - ex0)
+            if dc >= 0.0 {
+                out.push(px)
+                out.push(pz)
+            }
+            if (dc >= 0.0) != (dn >= 0.0) {
+                let denom = dc - dn
+                let t = if std.f64.abs(denom) > 1.0e-18 { dc / denom } else { 0.0 }
+                out.push(px + (qx - px) * t)
+                out.push(pz + (qz - pz) * t)
+            }
+            i += 1u64
+        }
+        mut_subj = out
+        e += 1u64
+    }
+    if mut_subj.len() < 6u64 { 0.0 } else { ring_area_xz(mut_subj.view_of()) }
+}
+
+/// Pushes `(x, z)` onto a ring unless it equals the last point (within 1e-9 m).
+priv fn rn_ring_push(mut ring: Vec<f64>, x: f64, z: f64) {
+    let n = ring.len() / 2u64
+    if n > 0u64 {
+        let dx = ring[(n - 1u64) * 2u64] - x
+        let dz = ring[(n - 1u64) * 2u64 + 1u64] - z
+        if dx * dx + dz * dz <= 1.0e-18 { return }
+    }
+    ring.push(x)
+    ring.push(z)
+}
+
+/// Builds the junction polygon for node `ni` (returns `.None` when the node
+/// has no carriageway approach).
+///
+/// Construction: every carriageway approach contributes a buffer (its first
+/// straight segment widened to the road half-width, with a disc of radius
+/// `max half-width at the node` at the node). Between adjacent approaches
+/// around the node:
+/// - angular gap `< PI`: the two facing side lines meet at a concave corner
+///   point `P`; the corner is filleted with a circular arc tangent to both
+///   side lines at distance `r * cot(gap/2)` from `P`, where
+///   `R = clamp(max half-width, 2.5, 8.0)` and `r <= R` tightens when the
+///   tangency would exceed `2R` (closely spaced arms).
+/// - angular gap `>= PI` (cul-de-sac, bend, pass-through, identical width
+///   pass-through): disc bridge — the side line runs to the node disc, the
+///   ring wraps the disc arc, and the next side line continues.
+/// The mouth of every approach is the straight cross-section at its trim
+/// distance (the furthest corner tangency / bridge point / half-width), so the
+/// ring carries exactly `2` seam vertices per approach (`low`, `high`).
+priv fn rn_build_junction(
+    net: RoadNetwork,
+    ni: u64,
+    opts: JunctionOpts,
+    corner_base: u64,
+) -> Option<Junction> {
+    let nx = net.nodes[ni].x
+    let nz = net.nodes[ni].z
+    let node_id = net.nodes[ni].id
+    let k0 = net.nodes[ni].incident.len()
+    let t_half = Vec.with_capacity<u64>(k0)
+    let t_from = Vec.with_capacity<bool>(k0)
+    let t_cls = Vec.with_capacity<u64>(k0)
+    let t_w = Vec.with_capacity<f64>(k0)
+    let t_dx = Vec.with_capacity<f64>(k0)
+    let t_dz = Vec.with_capacity<f64>(k0)
+    let t_ang = Vec.with_capacity<f64>(k0)
+    let ii = 0u64
+    while ii < k0 {
+        let hid = net.nodes[ni].incident[ii].half_id
+        let atf = net.nodes[ni].incident[ii].at_from
+        let cls = net.half_ways[hid].class
+        let wfull = net.half_ways[hid].width_m
+        if !road_is_path_class(cls) && wfull > 0.0 {
+            let npts = net.half_ways[hid].points_xz.len() / 2u64
+            let mut_dx = 0.0
+            let mut_dz = 0.0
+            if npts >= 2u64 {
+                if atf {
+                    let ex = net.half_ways[hid].points_xz[2u64] - net.half_ways[hid].points_xz[0u64]
+                    let ez = net.half_ways[hid].points_xz[3u64] - net.half_ways[hid].points_xz[1u64]
+                    let l = std.f64.sqrt(ex * ex + ez * ez)
+                    if l > 1.0e-9 {
+                        mut_dx = ex / l
+                        mut_dz = ez / l
+                    }
+                } else {
+                    let b = (npts - 1u64) * 2u64
+                    let ex = net.half_ways[hid].points_xz[b - 2u64] - net.half_ways[hid].points_xz[b]
+                    let ez = net.half_ways[hid].points_xz[b - 1u64] - net.half_ways[hid].points_xz[b + 1u64]
+                    let l = std.f64.sqrt(ex * ex + ez * ez)
+                    if l > 1.0e-9 {
+                        mut_dx = ex / l
+                        mut_dz = ez / l
+                    }
+                }
+            }
+            if mut_dx * mut_dx + mut_dz * mut_dz > 0.5 {
+                t_half.push(hid)
+                t_from.push(atf)
+                t_cls.push(cls)
+                t_w.push(wfull * 0.5)
+                t_dx.push(mut_dx)
+                t_dz.push(mut_dz)
+                t_ang.push(rn_wrap_tau(std.f64.atan2(mut_dz, mut_dx)))
+            }
+        }
+        ii += 1u64
+    }
+    let kt = t_ang.len()
+    if kt == 0u64 { return .None }
+
+    // Angular order (selection sort on (angle, half_id, at_from)).
+    let used = Vec.with_capacity<u8>(kt)
+    let q0 = 0u64
+    while q0 < kt {
+        used.push(0u8)
+        q0 += 1u64
+    }
+    let a_half = Vec.with_capacity<u64>(kt)
+    let a_from = Vec.with_capacity<bool>(kt)
+    let a_cls = Vec.with_capacity<u64>(kt)
+    let a_w = Vec.with_capacity<f64>(kt)
+    let a_dx = Vec.with_capacity<f64>(kt)
+    let a_dz = Vec.with_capacity<f64>(kt)
+    let a_ang = Vec.with_capacity<f64>(kt)
+    let c = 0u64
+    while c < kt {
+        let mut_best = kt
+        let mut_ba = 0.0
+        let mut_bh = 0u64
+        let mut_bf = false
+        let p = 0u64
+        while p < kt {
+            if used[p] == 0u8 {
+                let take = if mut_best == kt { true } else {
+                    if t_ang[p] < mut_ba - 1.0e-12 { true }
+                    else if t_ang[p] > mut_ba + 1.0e-12 { false }
+                    else if t_half[p] < mut_bh { true }
+                    else if t_half[p] > mut_bh { false }
+                    else { !t_from[p] && mut_bf }
+                }
+                if take {
+                    mut_best = p
+                    mut_ba = t_ang[p]
+                    mut_bh = t_half[p]
+                    mut_bf = t_from[p]
+                }
+            }
+            p += 1u64
+        }
+        used[mut_best] = 1u8
+        a_half.push(t_half[mut_best])
+        a_from.push(t_from[mut_best])
+        a_cls.push(t_cls[mut_best])
+        a_w.push(t_w[mut_best])
+        a_dx.push(t_dx[mut_best])
+        a_dz.push(t_dz[mut_best])
+        a_ang.push(t_ang[mut_best])
+        c += 1u64
+    }
+    let k = kt
+    let r0 = 0.0
+    let b = 0u64
+    while b < k {
+        if a_w[b] > r0 { r0 = a_w[b] }
+        b += 1u64
+    }
+    let radius = if opts.fillet_radius_m > 0.0 && std.f64.is_finite(opts.fillet_radius_m) {
+        opts.fillet_radius_m
+    } else {
+        clamp_f64(r0, 2.5, 8.0)
+    }
+    let arc_seg = if opts.arc_segments_per_quarter < 1u64 { 1u64 } else { opts.arc_segments_per_quarter }
+
+    // Gap classification between approach a and approach a+1 (cyclic).
+    let g_kind = Vec.with_capacity<u64>(k)
+    let g_sp = Vec.with_capacity<f64>(k)
+    let g_tp = Vec.with_capacity<f64>(k)
+    let g_reff = Vec.with_capacity<f64>(k)
+    let g_tang = Vec.with_capacity<f64>(k)
+    let g_st = Vec.with_capacity<f64>(k)
+    let g_tt = Vec.with_capacity<f64>(k)
+    let bx = Vec.with_capacity<f64>(k)
+    let ba = 0u64
+    while ba < k {
+        let d2 = r0 * r0 - a_w[ba] * a_w[ba]
+        bx.push(if d2 > 0.0 { std.f64.sqrt(d2) } else { 0.0 })
+        ba += 1u64
+    }
+    let g = 0u64
+    while g < k {
+        let j = (g + 1u64) % k
+        let mut_d = a_ang[j] - a_ang[g]
+        if k == 1u64 {
+            mut_d = std.f64.TAU
+        } else if mut_d <= 1.0e-9 {
+            mut_d += std.f64.TAU
+        }
+        let mut_corner = false
+        let mut_sp = 0.0
+        let mut_tp = 0.0
+        let mut_reff = radius
+        let mut_tang = 0.0
+        if mut_d > 1.0e-3 && mut_d < std.f64.PI - 1.0e-3 {
+            let sd = std.f64.sin(mut_d)
+            let cd = std.f64.cos(mut_d)
+            let sp = (a_w[g] * cd + a_w[j]) / sd
+            let tp = (a_w[g] + a_w[j] * cd) / sd
+            if sp > 0.0 && tp > 0.0 && std.f64.is_finite(sp) && std.f64.is_finite(tp) {
+                // Tangency distance from the corner along each side line is
+                // `r * cot(delta / 2)` (notch opening angle = delta); capped at
+                // `2 * R` by tightening the radius for closely spaced arms.
+                let tmax = 2.0 * radius
+                let cot_half = (1.0 + cd) / sd
+                let t0 = radius * cot_half
+                if t0 > tmax {
+                    mut_tang = tmax
+                    mut_reff = if cot_half > 1.0e-9 { tmax / cot_half } else { radius }
+                } else {
+                    mut_tang = t0
+                    mut_reff = radius
+                }
+                mut_sp = sp
+                mut_tp = tp
+                mut_corner = true
+            }
+        }
+        if mut_corner {
+            g_kind.push(0u64)
+            g_sp.push(mut_sp)
+            g_tp.push(mut_tp)
+            g_reff.push(mut_reff)
+            g_tang.push(mut_tang)
+            g_st.push(mut_sp + mut_tang)
+            g_tt.push(mut_tp + mut_tang)
+        } else {
+            g_kind.push(1u64)
+            g_sp.push(0.0)
+            g_tp.push(0.0)
+            g_reff.push(mut_reff)
+            g_tang.push(0.0)
+            g_st.push(0.0)
+            g_tt.push(0.0)
+        }
+        g += 1u64
+    }
+
+    // Trim distances, seam corners.
+    let trims = Vec.with_capacity<f64>(k)
+    let lo_x = Vec.with_capacity<f64>(k)
+    let lo_z = Vec.with_capacity<f64>(k)
+    let hi_x = Vec.with_capacity<f64>(k)
+    let hi_z = Vec.with_capacity<f64>(k)
+    let aa = 0u64
+    while aa < k {
+        let prev = (aa + k - 1u64) % k
+        let mut_tr = a_w[aa]
+        if g_kind[aa] == 0u64 {
+            if g_st[aa] > mut_tr { mut_tr = g_st[aa] }
+        } else if bx[aa] > mut_tr {
+            mut_tr = bx[aa]
+        }
+        if g_kind[prev] == 0u64 {
+            if g_tt[prev] > mut_tr { mut_tr = g_tt[prev] }
+        } else if bx[aa] > mut_tr {
+            mut_tr = bx[aa]
+        }
+        trims.push(mut_tr)
+        let tx = nx + mut_tr * a_dx[aa]
+        let tz = nz + mut_tr * a_dz[aa]
+        // N = (-dz, dx): -w*N = (+w*dz, -w*dx)
+        lo_x.push(tx + a_w[aa] * a_dz[aa])
+        lo_z.push(tz - a_w[aa] * a_dx[aa])
+        hi_x.push(tx - a_w[aa] * a_dz[aa])
+        hi_z.push(tz + a_w[aa] * a_dx[aa])
+        aa += 1u64
+    }
+
+    // Ring assembly.
+    let ring = Vec.with_capacity<f64>(0u64)
+    let low_idx = Vec.with_capacity<u64>(k)
+    let high_idx = Vec.with_capacity<u64>(k)
+    let corners = 0u64
+    let ra = 0u64
+    while ra < k {
+        let j = (ra + 1u64) % k
+        rn_ring_push(mut ring, lo_x[ra], lo_z[ra])
+        let li = ring.len() / 2u64 - 1u64
+        rn_ring_push(mut ring, hi_x[ra], hi_z[ra])
+        let hi = ring.len() / 2u64 - 1u64
+        low_idx.push(li)
+        high_idx.push(hi)
+        if g_kind[ra] == 0u64 {
+            let px = nx + g_sp[ra] * a_dx[ra] - a_w[ra] * a_dz[ra]
+            let pz = nz + g_sp[ra] * a_dz[ra] + a_w[ra] * a_dx[ra]
+            let re = g_reff[ra]
+            let cx = px + g_tang[ra] * a_dx[ra] - re * a_dz[ra]
+            let cz = pz + g_tang[ra] * a_dz[ra] + re * a_dx[ra]
+            let ta_x = cx + re * a_dz[ra]
+            let ta_z = cz - re * a_dx[ra]
+            let tj_x = cx - re * a_dz[j]
+            let tj_z = cz + re * a_dx[j]
+            if trims[ra] > g_st[ra] + 1.0e-6 {
+                rn_ring_push(mut ring, ta_x, ta_z)
+            }
+            let a0 = std.f64.atan2(ta_z - cz, ta_x - cx)
+            let am0 = std.f64.atan2(pz - cz, px - cx)
+            let a1 = std.f64.atan2(tj_z - cz, tj_x - cx)
+            let da0 = rn_wrap_pi(a0 - am0)
+            let da1 = rn_wrap_pi(a1 - am0)
+            let sweep = std.f64.abs(da0) + std.f64.abs(da1)
+            let nseg = rn_arc_segments(sweep, arc_seg)
+            let t = 1u64
+            while t < nseg {
+                let f = t.to_f64() / nseg.to_f64()
+                let ang = am0 + da0 * (1.0 - f) + da1 * f
+                rn_ring_push(mut ring, cx + re * std.f64.cos(ang), cz + re * std.f64.sin(ang))
+                t += 1u64
+            }
+            if trims[j] > g_tt[ra] + 1.0e-6 {
+                rn_ring_push(mut ring, tj_x, tj_z)
+            }
+            corners += 1u64
+        } else {
+            let b0x = nx + bx[ra] * a_dx[ra] - a_w[ra] * a_dz[ra]
+            let b0z = nz + bx[ra] * a_dz[ra] + a_w[ra] * a_dx[ra]
+            let b1x = nx + bx[j] * a_dx[j] + a_w[j] * a_dz[j]
+            let b1z = nz + bx[j] * a_dz[j] - a_w[j] * a_dx[j]
+            if trims[ra] > bx[ra] + 1.0e-6 {
+                rn_ring_push(mut ring, b0x, b0z)
+            }
+            let ang0 = std.f64.atan2(b0z - nz, b0x - nx)
+            let ang1 = std.f64.atan2(b1z - nz, b1x - nx)
+            let sweep = rn_wrap_tau(ang1 - ang0)
+            if sweep > 1.0e-6 {
+                let nseg = rn_arc_segments(sweep, arc_seg)
+                let t = 1u64
+                while t < nseg {
+                    let ang = ang0 + sweep * t.to_f64() / nseg.to_f64()
+                    rn_ring_push(mut ring, nx + r0 * std.f64.cos(ang), nz + r0 * std.f64.sin(ang))
+                    t += 1u64
+                }
+            }
+            if trims[j] > bx[j] + 1.0e-6 {
+                rn_ring_push(mut ring, b1x, b1z)
+            }
+        }
+        ra += 1u64
+    }
+
+    let approaches = Vec.with_capacity<JunctionApproach>(k)
+    let ap_i = 0u64
+    while ap_i < k {
+        approaches.push(JunctionApproach {
+            half_id: a_half[ap_i],
+            at_from: a_from[ap_i],
+            class: a_cls[ap_i],
+            width_m: a_w[ap_i] * 2.0,
+            dir_x: a_dx[ap_i],
+            dir_z: a_dz[ap_i],
+            trim_m: trims[ap_i],
+            trim_x: nx + trims[ap_i] * a_dx[ap_i],
+            trim_z: nz + trims[ap_i] * a_dz[ap_i],
+            low_x: lo_x[ap_i],
+            low_z: lo_z[ap_i],
+            high_x: hi_x[ap_i],
+            high_z: hi_z[ap_i],
+            low_index: low_idx[ap_i],
+            high_index: high_idx[ap_i],
+            low_corner: corner_base + 2u64 * ap_i,
+            high_corner: corner_base + 2u64 * ap_i + 1u64,
+            gap_corner: corner_base + 2u64 * ((ap_i + 1u64) % k),
+        })
+        ap_i += 1u64
+    }
+    let area = ring_area_xz(ring.view_of())
+    let ar = if area > 1.0e-6 {
+        .Some(Junction {
+            node_id: node_id,
+            x: nx,
+            z: nz,
+            degree: k,
+            fillet_radius_m: radius,
+            corner_arcs: corners,
+            arc_segments: arc_seg,
+            ring_xz: ring,
+            approaches: approaches,
+            area_m2: area,
+            corner_base: corner_base,
+            corner_count: 2u64 * k,
+        })
+    } else {
+        .None
+    }
+    ar
+}
+
+/// Junction polygons for every network node with at least one carriageway
+/// approach (one `Junction` per such node, in node order). Adjacent node
+/// junctions never overlap unless a half-way is shorter than the sum of its
+/// two trim distances (see docs/known-issues.md KI-27). Deterministic.
+pub fn junction_polygons(network: RoadNetwork, opts: JunctionOpts) -> Vec<Junction> {
+    let out = Vec.with_capacity<Junction>(network.nodes.len())
+    let corner_next = 0u64
+    let ni = 0u64
+    while ni < network.nodes.len() {
+        let got = rn_build_junction(network, ni, opts, corner_next)
+        match got {
+            .Some(j) => {
+                corner_next += j.corner_count
+                out.push(j)
+            }
+            .None => {}
+        }
+        ni += 1u64
+    }
+    out
+}
+
+/// Finds `(junction index, approach index)` for half-way `half_id` at node
+/// `node_id` on end `at_from`. Returns `(junctions.len(), 0)` when not found.
+priv fn rn_find_approach(
+    junctions: Vec<Junction>,
+    node_id: u64,
+    half_id: u64,
+    at_from: bool,
+) -> (u64, u64) {
+    let j = 0u64
+    while j < junctions.len() {
+        if junctions[j].node_id == node_id {
+            let a = 0u64
+            while a < junctions[j].approaches.len() {
+                let ap = junctions[j].approaches[a]
+                if ap.half_id == half_id && ap.at_from == at_from {
+                    return (j, a)
+                }
+                a += 1u64
+            }
+            return (junctions.len(), 0u64)
+        }
+        j += 1u64
+    }
+    (junctions.len(), 0u64)
+}
+
+// ---------------------------------------------------------------- drape_polygon_mesh
+
+/// Result of `drape_polygon_mesh` / `junction_surface_mesh`: interleaved xyz
+/// positions/normals, uv pairs (world-anchored metres: `x / uv_tile_m`,
+/// `z / uv_tile_m`), u32 triangle indices (front faces +Y), counts, world
+/// bounds, number of merged surfaces (`parts`) and the ring vertex count.
+pub struct DrapedPoly {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub tris: u64,
+    pub verts: u64,
+    pub bounds: Bounds,
+    pub parts: u64,
+    pub ring_verts: u64,
+}
+
+priv fn rn_cross2(ax: f64, az: f64, bx: f64, bz: f64, cx: f64, cz: f64) -> f64 {
+    (bx - ax) * (cz - az) - (bz - az) * (cx - ax)
+}
+
+priv fn rn_pt_in_tri(ax: f64, az: f64, bx: f64, bz: f64, cx: f64, cz: f64, px: f64, pz: f64) -> bool {
+    let c1 = rn_cross2(ax, az, bx, bz, px, pz)
+    let c2 = rn_cross2(bx, bz, cx, cz, px, pz)
+    let c3 = rn_cross2(cx, cz, ax, az, px, pz)
+    c1 >= -1.0e-9 && c2 >= -1.0e-9 && c3 >= -1.0e-9
+}
+
+/// Ear-clip triangulation of a simple CCW ring (`xs`, `zs` length `n`):
+/// returns flat index triples (CCW in x, z). Collinear vertices are dropped
+/// first (keeping the polygon), then convex ear with no other vertex inside is
+/// clipped repeatedly; a deadlock fallback clips the most convex vertex. Fewer
+/// than 3 vertices returns an empty vector.
+priv fn rn_ear_clip(xs: [f64], zs: [f64], n: u64) -> Vec<u64> {
+    let tris = Vec.with_capacity<u64>(if n >= 3u64 { (n - 2u64) * 3u64 } else { 0u64 })
+    if n < 3u64 { return tris }
+    let act = Vec.with_capacity<u64>(n)
+    let i = 0u64
+    while i < n {
+        act.push(i)
+        i += 1u64
+    }
+    // Drop collinear vertices (straight boundary points).
+    let changed = true
+    while changed && act.len() > 3u64 {
+        let mut_c = false
+        let m = act.len()
+        let p = 0u64
+        while p < m && !mut_c {
+            let ip = act[(p + m - 1u64) % m]
+            let ic = act[p]
+            let inx = act[(p + 1u64) % m]
+            let cr = rn_cross2(xs[ip], zs[ip], xs[ic], zs[ic], xs[inx], zs[inx])
+            if std.f64.abs(cr) <= 1.0e-9 {
+                let na = Vec.with_capacity<u64>(m - 1u64)
+                let q = 0u64
+                while q < m {
+                    if q != p { na.push(act[q]) }
+                    q += 1u64
+                }
+                act = na
+                mut_c = true
+            }
+            p += 1u64
+        }
+        changed = mut_c
+    }
+    let guard = 0u64
+    let max_iter = n * n + 16u64
+    while act.len() > 3u64 && guard < max_iter {
+        let m = act.len()
+        let mut_found = false
+        let p = 0u64
+        while p < m && !mut_found {
+            let ip = act[(p + m - 1u64) % m]
+            let ic = act[p]
+            let inx = act[(p + 1u64) % m]
+            let cr = rn_cross2(xs[ip], zs[ip], xs[ic], zs[ic], xs[inx], zs[inx])
+            if cr > 1.0e-9 {
+                let mut_blocked = false
+                let q = 0u64
+                while q < m && !mut_blocked {
+                    let iq = act[q]
+                    if iq != ip && iq != ic && iq != inx {
+                        if rn_pt_in_tri(xs[ip], zs[ip], xs[ic], zs[ic], xs[inx], zs[inx], xs[iq], zs[iq]) {
+                            mut_blocked = true
+                        }
+                    }
+                    q += 1u64
+                }
+                if !mut_blocked {
+                    tris.push(ip)
+                    tris.push(ic)
+                    tris.push(inx)
+                    let na = Vec.with_capacity<u64>(m - 1u64)
+                    let q2 = 0u64
+                    while q2 < m {
+                        if q2 != p { na.push(act[q2]) }
+                        q2 += 1u64
+                    }
+                    act = na
+                    mut_found = true
+                }
+            }
+            p += 1u64
+        }
+        if !mut_found {
+            // Deadlock fallback: clip the most convex remaining vertex.
+            let m2 = act.len()
+            let mut_best = 0u64
+            let mut_bestc = -1.0e300
+            let p2 = 0u64
+            while p2 < m2 {
+                let ip = act[(p2 + m2 - 1u64) % m2]
+                let ic = act[p2]
+                let inx = act[(p2 + 1u64) % m2]
+                let cr = rn_cross2(xs[ip], zs[ip], xs[ic], zs[ic], xs[inx], zs[inx])
+                if p2 == 0u64 || cr > mut_bestc {
+                    mut_bestc = cr
+                    mut_best = p2
+                }
+                p2 += 1u64
+            }
+            let ip = act[(mut_best + m2 - 1u64) % m2]
+            let ic = act[mut_best]
+            let inx = act[(mut_best + 1u64) % m2]
+            tris.push(ip)
+            tris.push(ic)
+            tris.push(inx)
+            let na = Vec.with_capacity<u64>(m2 - 1u64)
+            let q3 = 0u64
+            while q3 < m2 {
+                if q3 != mut_best { na.push(act[q3]) }
+                q3 += 1u64
+            }
+            act = na
+        }
+        guard += 1u64
+    }
+    if act.len() == 3u64 {
+        tris.push(act[0])
+        tris.push(act[1])
+        tris.push(act[2])
+    }
+    tris
+}
+
+priv fn rn_bounds_add(b: Bounds, x: f64, y: f64, z: f64) -> Bounds {
+    let mut_b = b
+    if x < mut_b.min_x { mut_b.min_x = x }
+    if x > mut_b.max_x { mut_b.max_x = x }
+    if y < mut_b.min_y { mut_b.min_y = y }
+    if y > mut_b.max_y { mut_b.max_y = y }
+    if z < mut_b.min_z { mut_b.min_z = z }
+    if z > mut_b.max_z { mut_b.max_z = z }
+    mut_b
+}
+
+/// Pushes one vertex at `(x, height_at + y_off, z)` with normal from
+/// `normal_at` and world-anchored uv `(x / tile, z / tile)`. Returns the
+/// updated bounds.
+priv fn rn_emit_vert(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    b: Bounds,
+    hf: Heightfield,
+    x: f64,
+    z: f64,
+    y_off: f64,
+    tile: f64,
+) -> Bounds {
+    let y = height_at(hf, x, z) + y_off
+    let n = normal_at(hf, x, z)
+    pos.push(x.to_f32())
+    pos.push(y.to_f32())
+    pos.push(z.to_f32())
+    nrm.push(n[0].to_f32())
+    nrm.push(n[1].to_f32())
+    nrm.push(n[2].to_f32())
+    uv.push((x / tile).to_f32())
+    uv.push((z / tile).to_f32())
+    rn_bounds_add(b, x, y, z)
+}
+
+priv fn rn_empty_poly() -> DrapedPoly {
+    DrapedPoly {
+        positions: Vec.with_capacity<f32>(0u64),
+        normals: Vec.with_capacity<f32>(0u64),
+        uvs: Vec.with_capacity<f32>(0u64),
+        indices: Vec.with_capacity<u32>(0u64),
+        tris: 0u64,
+        verts: 0u64,
+        bounds: Bounds.empty(),
+        parts: 0u64,
+        ring_verts: 0u64,
+    }
+}
+
+/// Drapes a flat `[x0, z0, ...]` polygon ring on `hf`: ear-clip triangulates
+/// the ring (collinear boundary points dropped, CCW or CW input accepted), one
+/// vertex per ring vertex seated at `height_at(hf, x, z) + lift_m` with normal
+/// from `normal_at`, world-anchored uv `(x / uv_tile_m, z / uv_tile_m)` and
+/// triangles wound so front faces point +Y. Fewer than 3 distinct ring points
+/// (or a zero-area ring) returns an empty `DrapedPoly`.
+pub fn drape_polygon_mesh(hf: Heightfield, ring_xz: [f64], lift_m: f64, uv_tile_m: f64) -> DrapedPoly {
+    let tile = if uv_tile_m > 0.01 { uv_tile_m } else { 1.0 }
+    let np = ring_xz.len() / 2u64
+    if np < 3u64 { return rn_empty_poly() }
+    // Clean: drop consecutive duplicates and a repeated closing point.
+    let ring = Vec.with_capacity<f64>(np * 2u64)
+    let i = 0u64
+    while i < np {
+        let x = ring_xz[i * 2u64]
+        let z = ring_xz[i * 2u64 + 1u64]
+        let n = ring.len() / 2u64
+        let mut_push = true
+        if n > 0u64 {
+            let dx = ring[(n - 1u64) * 2u64] - x
+            let dz = ring[(n - 1u64) * 2u64 + 1u64] - z
+            if dx * dx + dz * dz <= 1.0e-18 { mut_push = false }
+        }
+        if mut_push {
+            ring.push(x)
+            ring.push(z)
+        }
+        i += 1u64
+    }
+    let mut_n = ring.len() / 2u64
+    if mut_n >= 2u64 {
+        let dx = ring[(mut_n - 1u64) * 2u64] - ring[0u64]
+        let dz = ring[(mut_n - 1u64) * 2u64 + 1u64] - ring[1u64]
+        if dx * dx + dz * dz <= 1.0e-18 {
+            let trimmed = Vec.with_capacity<f64>((mut_n - 1u64) * 2u64)
+            let q = 0u64
+            while q + 1u64 < mut_n {
+                trimmed.push(ring[q * 2u64])
+                trimmed.push(ring[q * 2u64 + 1u64])
+                q += 1u64
+            }
+            ring = trimmed
+            mut_n = mut_n - 1u64
+        }
+    }
+    if mut_n < 3u64 { return rn_empty_poly() }
+    let a0 = ring_signed_area_xz(ring.view_of())
+    if std.f64.abs(a0) <= 1.0e-9 { return rn_empty_poly() }
+    if ring_signed_area_xz(ring.view_of()) < 0.0 {
+        // reverse pair order
+        let half = mut_n / 2u64
+        let q = 0u64
+        while q < half {
+            let m = mut_n - 1u64 - q
+            let tx = ring[q * 2u64]
+            let tz = ring[q * 2u64 + 1u64]
+            ring[q * 2u64] = ring[m * 2u64]
+            ring[q * 2u64 + 1u64] = ring[m * 2u64 + 1u64]
+            ring[m * 2u64] = tx
+            ring[m * 2u64 + 1u64] = tz
+            q += 1u64
+        }
+    }
+    let xs = Vec.with_capacity<f64>(mut_n)
+    let zs = Vec.with_capacity<f64>(mut_n)
+    let q2 = 0u64
+    while q2 < mut_n {
+        xs.push(ring[q2 * 2u64])
+        zs.push(ring[q2 * 2u64 + 1u64])
+        q2 += 1u64
+    }
+    let tri_idx = rn_ear_clip(xs.view_of(), zs.view_of(), mut_n)
+    let positions = Vec.with_capacity<f32>(mut_n * 3u64)
+    let normals = Vec.with_capacity<f32>(mut_n * 3u64)
+    let uvs = Vec.with_capacity<f32>(mut_n * 2u64)
+    let indices = Vec.with_capacity<u32>(tri_idx.len())
+    let mut_b = Bounds.empty()
+    let q3 = 0u64
+    while q3 < mut_n {
+        let b2 = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, xs[q3], zs[q3], lift_m, tile)
+        mut_b = b2
+        q3 += 1u64
+    }
+    let nt = tri_idx.len() / 3u64
+    let t = 0u64
+    while t < nt {
+        // ear clip returns CCW (x, z) triangles; emit reversed for +Y
+        indices.push(tri_idx[t * 3u64].to_u32())
+        indices.push(tri_idx[t * 3u64 + 2u64].to_u32())
+        indices.push(tri_idx[t * 3u64 + 1u64].to_u32())
+        t += 1u64
+    }
+    DrapedPoly {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: nt,
+        verts: mut_n,
+        bounds: mut_b,
+        parts: 1u64,
+        ring_verts: mut_n,
+    }
+}
+
+/// Drapes every junction ring from `junctions` on `hf` (`lift_m` above the
+/// terrain, world-anchored uv tile `uv_tile_m`) and merges them into one mesh
+/// (`parts` = number of junctions, indices offset). The junction surfaces are
+/// asphalt only; kerb returns along the junction boundary are emitted by
+/// `trimmed_kerb_sidewalk`.
+pub fn junction_surface_mesh(
+    junctions: Vec<Junction>,
+    hf: Heightfield,
+    lift_m: f64,
+    uv_tile_m: f64,
+) -> DrapedPoly {
+    let positions = Vec.with_capacity<f32>(0u64)
+    let normals = Vec.with_capacity<f32>(0u64)
+    let uvs = Vec.with_capacity<f32>(0u64)
+    let indices = Vec.with_capacity<u32>(0u64)
+    let mut_b = Bounds.empty()
+    let mut_tris = 0u64
+    let mut_verts = 0u64
+    let mut_parts = 0u64
+    let mut_ring = 0u64
+    let j = 0u64
+    while j < junctions.len() {
+        let p = drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), lift_m, uv_tile_m)
+        let vbase = positions.len() / 3u64
+        let k = 0u64
+        while k < p.positions.len() {
+            positions.push(p.positions[k])
+            k += 1u64
+        }
+        let k2 = 0u64
+        while k2 < p.normals.len() {
+            normals.push(p.normals[k2])
+            k2 += 1u64
+        }
+        let k3 = 0u64
+        while k3 < p.uvs.len() {
+            uvs.push(p.uvs[k3])
+            k3 += 1u64
+        }
+        let k4 = 0u64
+        while k4 < p.indices.len() {
+            indices.push((p.indices[k4].to_u64() + vbase).to_u32())
+            k4 += 1u64
+        }
+        mut_tris += p.tris
+        mut_verts += p.verts
+        mut_ring += p.ring_verts
+        mut_parts += 1u64
+        if p.verts > 0u64 {
+            let nb = Bounds {
+                min_x: std.f64.min(mut_b.min_x, p.bounds.min_x),
+                min_y: std.f64.min(mut_b.min_y, p.bounds.min_y),
+                min_z: std.f64.min(mut_b.min_z, p.bounds.min_z),
+                max_x: std.f64.max(mut_b.max_x, p.bounds.max_x),
+                max_y: std.f64.max(mut_b.max_y, p.bounds.max_y),
+                max_z: std.f64.max(mut_b.max_z, p.bounds.max_z),
+            }
+            mut_b = nb
+        }
+        j += 1u64
+    }
+    DrapedPoly {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: mut_tris,
+        verts: mut_verts,
+        bounds: mut_b,
+        parts: mut_parts,
+        ring_verts: mut_ring,
+    }
+}
+
+// ---------------------------------------------------------------- trimmed road strips
+
+/// Road strip options: `lift_m` is the uniform height above `height_at`
+/// (default 0.02 m — pass the same lift to `junction_surface_mesh` and
+/// `MarkingOpts.surface_lift_m`), `step_m` the along-road row spacing (2 m),
+/// `uv_tile_m` the world UV tile (8 m), `smooth` toggles the guarded
+/// Catmull-Rom densifier (KI-6) on the half-way polyline.
+@derive(Copy)
+pub struct RoadStripOpts {
+    pub lift_m: f64,
+    pub step_m: f64,
+    pub uv_tile_m: f64,
+    pub smooth: bool,
+}
+
+/// Default road strip options: 0.02 m lift, 2 m step, 8 m UV tile, smooth on.
+pub fn RoadStripOpts.default() -> RoadStripOpts {
+    RoadStripOpts { lift_m: 0.02, step_m: 2.0, uv_tile_m: 8.0, smooth: true }
+}
+
+/// Trimmed carriageway mesh from `trimmed_road_strips`: interleaved xyz
+/// positions/normals, world uv pairs, u32 indices (front faces +Y), counts,
+/// `seam_verts` (vertices seated on junction seam corners), total strip length
+/// and world bounds. Strips have 3 columns (left edge, centre, right edge) and
+/// 2-vertex seam rows on the first and last row (those two vertices are the
+/// junction mouth corners, shared bit-for-bit with the junction ring).
+pub struct RoadStripMesh {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub tris: u64,
+    pub verts: u64,
+    pub strips: u64,
+    pub seam_verts: u64,
+    pub length_m: f64,
+    pub bounds: Bounds,
+}
+
+/// Builds the carriageway quad strips for every non-path half-way, clipped to
+/// the junction seams: row 0 is the junction A mouth cross-section (the two
+/// seam corner vertices of the junction's approach), interior rows every
+/// ~`step_m` along the guarded-smoothed half-way, the last row is the junction
+/// B mouth cross-section. Every vertex is at `height_at(hf, x, z) + lift_m`
+/// with normal from `normal_at`, so the first/last rows coincide with the
+/// junction surface seam vertices (same x, y, z) and stitching is watertight.
+/// Half-ways whose available length (`length_m - trim_a - trim_b`) is under
+/// 0.5 m are skipped. `u = x / uv_tile_m`, `v = z / uv_tile_m`.
+pub fn trimmed_road_strips(
+    hf: Heightfield,
+    network: RoadNetwork,
+    junctions: Vec<Junction>,
+    opts: RoadStripOpts,
+) -> RoadStripMesh {
+    let positions = Vec.with_capacity<f32>(0u64)
+    let normals = Vec.with_capacity<f32>(0u64)
+    let uvs = Vec.with_capacity<f32>(0u64)
+    let indices = Vec.with_capacity<u32>(0u64)
+    let mut_b = Bounds.empty()
+    let step = if opts.step_m > 0.25 { opts.step_m } else { 0.25 }
+    let tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
+    let lift = opts.lift_m
+    let mut_strips = 0u64
+    let mut_seam = 0u64
+    let mut_len = 0.0
+    let nh = network.half_ways.len()
+    let hs = 0u64
+    while hs < nh {
+        let cls = network.half_ways[hs].class
+        let wfull = network.half_ways[hs].width_m
+        if !road_is_path_class(cls) && wfull > 0.5 {
+            let hw = wfull * 0.5
+            let fnode = network.nodes[network.half_ways[hs].from].id
+            let tnode = network.nodes[network.half_ways[hs].to].id
+            let (ja, aa) = rn_find_approach(junctions, fnode, hs, true)
+            let (jb, ab) = rn_find_approach(junctions, tnode, hs, false)
+            let ok_a = ja < junctions.len() && aa < junctions[ja].approaches.len()
+                && junctions[ja].approaches[aa].half_id == hs && junctions[ja].approaches[aa].at_from
+            let ok_b = jb < junctions.len() && ab < junctions[jb].approaches.len()
+                && junctions[jb].approaches[ab].half_id == hs && !junctions[jb].approaches[ab].at_from
+            let trim_a = if ok_a { junctions[ja].approaches[aa].trim_m } else { 0.0 }
+            let trim_b = if ok_b { junctions[jb].approaches[ab].trim_m } else { 0.0 }
+            let pts = network.half_ways[hs].points_xz.view_of()
+            let dense = if opts.smooth { rn_densify(pts, step, true) } else { rn_copy_xz(pts) }
+            let total = rn_poly_len(dense.view_of())
+            let s0 = trim_a
+            let s1 = total - trim_b
+            let avail = s1 - s0
+            if total > 1.0e-6 && avail >= 0.5 {
+                let nseg0 = std.f64.ceil(avail / step)
+                let nseg = if nseg0 < 1.0 { 1u64 } else { nseg0.to_u64() }
+                let stepa = avail / nseg.to_f64()
+                let row_idx = Vec.with_capacity<u64>(nseg + 1u64)
+                // row 0: [left, right] = junction A [high, low]
+                let mut_lx = 0.0
+                let mut_lz = 0.0
+                let mut_rx = 0.0
+                let mut_rz = 0.0
+                if ok_a {
+                    let ap = junctions[ja].approaches[aa]
+                    mut_lx = ap.high_x
+                    mut_lz = ap.high_z
+                    mut_rx = ap.low_x
+                    mut_rz = ap.low_z
+                } else {
+                    let (cx, cz, tx, tz) = rn_polyline_at(dense.view_of(), s0)
+                    let sx = tz
+                    let sz = -tx
+                    mut_lx = cx - hw * sx
+                    mut_lz = cz - hw * sz
+                    mut_rx = cx + hw * sx
+                    mut_rz = cz + hw * sz
+                }
+                row_idx.push(positions.len() / 3u64)
+                let b0 = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, mut_lx, mut_lz, lift, tile)
+                mut_b = b0
+                let b1 = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, mut_rx, mut_rz, lift, tile)
+                mut_b = b1
+                // interior rows: 3 columns
+                let r = 1u64
+                while r < nseg {
+                    row_idx.push(positions.len() / 3u64)
+                    let s = s0 + stepa * r.to_f64()
+                    let (cx, cz, tx, tz) = rn_polyline_at(dense.view_of(), s)
+                    let sx = tz
+                    let sz = -tx
+                    let bb = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, cx - hw * sx, cz - hw * sz, lift, tile)
+                    mut_b = bb
+                    let bc = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, cx, cz, lift, tile)
+                    mut_b = bc
+                    let br = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, cx + hw * sx, cz + hw * sz, lift, tile)
+                    mut_b = br
+                    r += 1u64
+                }
+                // last row: [left, right] = junction B [low, high]
+                if ok_b {
+                    let ap = junctions[jb].approaches[ab]
+                    mut_lx = ap.low_x
+                    mut_lz = ap.low_z
+                    mut_rx = ap.high_x
+                    mut_rz = ap.high_z
+                } else {
+                    let (cx, cz, tx, tz) = rn_polyline_at(dense.view_of(), s1)
+                    let sx = tz
+                    let sz = -tx
+                    mut_lx = cx - hw * sx
+                    mut_lz = cz - hw * sz
+                    mut_rx = cx + hw * sx
+                    mut_rz = cz + hw * sz
+                }
+                row_idx.push(positions.len() / 3u64)
+                let b2 = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, mut_lx, mut_lz, lift, tile)
+                mut_b = b2
+                let b3 = rn_emit_vert(mut positions, mut normals, mut uvs, mut_b, hf, mut_rx, mut_rz, lift, tile)
+                mut_b = b3
+                // indices (upward winding: CW in x, z)
+                let r0 = row_idx[0]
+                if nseg == 1u64 {
+                    let l0 = r0.to_u32()
+                    let rr0 = (r0 + 1u64).to_u32()
+                    let rn2 = row_idx[1]
+                    let l1 = rn2.to_u32()
+                    let rr1 = (rn2 + 1u64).to_u32()
+                    indices.push(l0)
+                    indices.push(l1)
+                    indices.push(rr0)
+                    indices.push(l1)
+                    indices.push(rr1)
+                    indices.push(rr0)
+                } else {
+                    let l0 = r0.to_u32()
+                    let rr0 = (r0 + 1u64).to_u32()
+                    let bq = row_idx[1]
+                    let l1 = bq.to_u32()
+                    let c1 = (bq + 1u64).to_u32()
+                    let rt1 = (bq + 2u64).to_u32()
+                    indices.push(l0)
+                    indices.push(l1)
+                    indices.push(c1)
+                    indices.push(l0)
+                    indices.push(c1)
+                    indices.push(rr0)
+                    indices.push(c1)
+                    indices.push(rt1)
+                    indices.push(rr0)
+                    let rq = 1u64
+                    while rq + 1u64 < nseg {
+                        let a_row = row_idx[rq]
+                        let b_row = row_idx[rq + 1u64]
+                        let la = a_row.to_u32()
+                        let ca = (a_row + 1u64).to_u32()
+                        let ra2 = (a_row + 2u64).to_u32()
+                        let lb = b_row.to_u32()
+                        let cb = (b_row + 1u64).to_u32()
+                        let rb = (b_row + 2u64).to_u32()
+                        indices.push(la)
+                        indices.push(lb)
+                        indices.push(ca)
+                        indices.push(lb)
+                        indices.push(cb)
+                        indices.push(ca)
+                        indices.push(ca)
+                        indices.push(cb)
+                        indices.push(ra2)
+                        indices.push(cb)
+                        indices.push(rb)
+                        indices.push(ra2)
+                        rq += 1u64
+                    }
+                    let a_row = row_idx[nseg - 1u64]
+                    let en = row_idx[nseg]
+                    let la = a_row.to_u32()
+                    let ca = (a_row + 1u64).to_u32()
+                    let ra2 = (a_row + 2u64).to_u32()
+                    let ln = en.to_u32()
+                    let rn2 = (en + 1u64).to_u32()
+                    indices.push(la)
+                    indices.push(ln)
+                    indices.push(ca)
+                    indices.push(ln)
+                    indices.push(rn2)
+                    indices.push(ca)
+                    indices.push(ca)
+                    indices.push(rn2)
+                    indices.push(ra2)
+                }
+                mut_strips += 1u64
+                if ok_a { mut_seam += 2u64 }
+                if ok_b { mut_seam += 2u64 }
+                mut_len += avail
+            }
+        }
+        hs += 1u64
+    }
+    RoadStripMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: indices.len() / 3u64,
+        verts: positions.len() / 3u64,
+        strips: mut_strips,
+        seam_verts: mut_seam,
+        length_m: mut_len,
+        bounds: mut_b,
+    }
+}
+
+// ---------------------------------------------------------------- kerb + sidewalk
+
+/// Match radius (metres) from a `DroppedKerb` centre to the kerb path: a zone
+/// applies to a loop when its centre lies within this distance of the loop.
+pub const DROPPED_KERB_MATCH_M: f64 = 3.0
+
+/// A dropped-kerb zone (e.g. at a crosswalk): the kerb height is flattened to
+/// `dropped_height_m` within `half_len_m` arc distance of the kerb loop point
+/// nearest `(x, z)`, ramping back to the full kerb height over `dropped_ramp_m`.
+@derive(Copy)
+pub struct DroppedKerb {
+    pub x: f64,
+    pub z: f64,
+    pub half_len_m: f64,
+}
+
+/// Kerb + sidewalk options for `trimmed_kerb_sidewalk`. Defaults: kerb 0.18 m
+/// wide × 0.12 m high (`kerb_width_m` clamps to 0.15–0.30, `kerb_height_m` to
+/// 0.02–0.50), sidewalk 2.0 m (`sidewalk_width_m` clamps to 1.7–2.2) with
+/// 0.02 m crown, base lift 0.02 m (sidewalk sits `kerb_height_m` above the
+/// kerb base so the curb edge joins the kerb top flush), dropped-kerb height
+/// 0.02 m with a 1.0 m ramp, junction arcs on, no dropped zones.
+pub struct KerbSidewalkOpts {
+    pub kerb_width_m: f64,
+    pub kerb_height_m: f64,
+    pub sidewalk_width_m: f64,
+    pub crown_m: f64,
+    pub lift_m: f64,
+    pub dropped_height_m: f64,
+    pub dropped_ramp_m: f64,
+    pub junction_arcs: bool,
+    pub zones: Vec<DroppedKerb>,
+}
+
+/// Default kerb + sidewalk options (see field docs).
+pub fn KerbSidewalkOpts.default() -> KerbSidewalkOpts {
+    KerbSidewalkOpts {
+        kerb_width_m: 0.18,
+        kerb_height_m: 0.12,
+        sidewalk_width_m: 2.0,
+        crown_m: 0.02,
+        lift_m: 0.02,
+        dropped_height_m: 0.02,
+        dropped_ramp_m: 1.0,
+        junction_arcs: true,
+        zones: Vec.with_capacity<DroppedKerb>(0u64),
+    }
+}
+
+/// Appends a dropped-kerb zone centred at `(x, z)` with half-length `half_len_m`.
+pub fn kerb_opts_add_zone(mut opts: KerbSidewalkOpts, x: f64, z: f64, half_len_m: f64) {
+    opts.zones.push(DroppedKerb { x: x, z: z, half_len_m: half_len_m })
+}
+
+/// Result of `trimmed_kerb_sidewalk`: kerb L-prism `RibbonMesh` and sidewalk
+/// band `RibbonMesh` (6-column kerb / 3-column sidewalk, `u` along length for
+/// the kerb as in `kerb_ribbon_mesh`), number of kerb chains (`paths`),
+/// closed loops (`closed_loops`), fillet arcs followed (`corner_arcs`) and
+/// dropped-kerb zones applied (`dropped_kerbs`).
+pub struct KerbSidewalkMesh {
+    pub kerb: RibbonMesh,
+    pub sidewalk: RibbonMesh,
+    pub paths: u64,
+    pub closed_loops: u64,
+    pub corner_arcs: u64,
+    pub dropped_kerbs: u64,
+}
+
+priv struct RnEdge {
+    start: u64,
+    end: u64,
+    side: u64,
+    pts: Vec<f64>,
+}
+
+/// Miter offset of a flat polyline (`closed` loops wrap the join at the last
+/// vertex); same math as `offset_polyline` (side = right of travel `(tz, -tx)`,
+/// miter clamp `dot >= 0.35`).
+priv fn rn_offset_loop(pts: [f64], dist: f64, closed: bool) -> Vec<f64> {
+    let n = pts.len() / 2u64
+    let out = Vec.with_capacity<f64>(n * 2u64)
+    if n == 0u64 { return out }
+    if n == 1u64 || !std.f64.is_finite(dist) || dist == 0.0 { return rn_copy_xz(pts) }
+    let i = 0u64
+    while i < n {
+        let has_prev = if closed { true } else { i > 0u64 }
+        let has_next = if closed { true } else { i + 1u64 < n }
+        let mut_n1x = 0.0
+        let mut_n1z = -1.0
+        let mut_n2x = 0.0
+        let mut_n2z = -1.0
+        if has_prev {
+            let ip = (i + n - 1u64) % n
+            let dx = pts[i * 2u64] - pts[ip * 2u64]
+            let dz = pts[i * 2u64 + 1u64] - pts[ip * 2u64 + 1u64]
+            let l = std.f64.sqrt(dx * dx + dz * dz)
+            if l > 1.0e-9 {
+                mut_n1x = dz / l
+                mut_n1z = -dx / l
+            }
+        }
+        if has_next {
+            let inx = (i + 1u64) % n
+            let dx = pts[inx * 2u64] - pts[i * 2u64]
+            let dz = pts[inx * 2u64 + 1u64] - pts[i * 2u64 + 1u64]
+            let l = std.f64.sqrt(dx * dx + dz * dz)
+            if l > 1.0e-9 {
+                mut_n2x = dz / l
+                mut_n2z = -dx / l
+            }
+        }
+        if !has_prev {
+            mut_n1x = mut_n2x
+            mut_n1z = mut_n2z
+        }
+        if !has_next {
+            mut_n2x = mut_n1x
+            mut_n2z = mut_n1z
+        }
+        let mx = mut_n1x + mut_n2x
+        let mz = mut_n1z + mut_n2z
+        let ml = std.f64.sqrt(mx * mx + mz * mz)
+        let ux = if ml > 1.0e-9 { mx / ml } else { mut_n1x }
+        let uz = if ml > 1.0e-9 { mz / ml } else { mut_n1z }
+        let ch = ux * mut_n1x + uz * mut_n1z
+        let cd = if ch < 0.35 { 0.35 } else { ch }
+        let sc = dist / cd
+        out.push(pts[i * 2u64] + ux * sc)
+        out.push(pts[i * 2u64 + 1u64] + uz * sc)
+        i += 1u64
+    }
+    out
+}
+
+/// Reverses the pair order of a flat `[x0, z0, ...]` polyline.
+priv fn rn_reverse_pairs(pts: [f64]) -> Vec<f64> {
+    let n = pts.len() / 2u64
+    let out = Vec.with_capacity<f64>(n * 2u64)
+    let i = 0u64
+    while i < n {
+        let src = n - 1u64 - i
+        out.push(pts[src * 2u64])
+        out.push(pts[src * 2u64 + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+/// Builds kerb + sidewalk ribbons along the road-edge boundary of the network:
+/// each half-way contributes its left and right strip edge polylines (from the
+/// junction A seam corner to the junction B seam corner), and every junction
+/// contributes the ring gaps between consecutive approaches (side lines +
+/// fillet arcs + bridge arcs — never a mouth edge). The edges and gaps are
+/// chained at the global junction corner ids into closed loops around the
+/// network/blocks (CW chains are reversed to CCW, so the road lies on the left
+/// and the legacy right-hand side `(tz, -tx)` points away from the road).
+///
+/// Each chain becomes: a raised kerb L-prism following the boundary (inner
+/// face at the road edge, top `kerb_width_m` wide at `height_at + lift_m +
+/// kerb_height_m`, outer face down to the terrain; the height drops to
+/// `dropped_height_m` inside a `DroppedKerb` zone with a `dropped_ramp_m`
+/// linear ramp) and a sidewalk band `kerb_width_m .. kerb_width_m +
+/// sidewalk_width_m` beside it (edges at `height_at + lift_m + kerb height`,
+/// mid column + `crown_m`). Sidewalk bands stop at every road mouth because
+/// the chain only uses the junction ring gaps, and wrap every corner on the
+/// fillet arc. With `junction_arcs = false` only the strip edge polylines are
+/// emitted (open paths, no corner arcs). Deterministic.
+pub fn trimmed_kerb_sidewalk(
+    hf: Heightfield,
+    network: RoadNetwork,
+    junctions: Vec<Junction>,
+    opts: KerbSidewalkOpts,
+) -> KerbSidewalkMesh {
+    let kw = clamp_f64(opts.kerb_width_m, 0.15, 0.30)
+    let kh = clamp_f64(opts.kerb_height_m, 0.02, 0.50)
+    let sw = clamp_f64(opts.sidewalk_width_m, 1.7, 2.2)
+    let crown = if opts.crown_m > 0.0 { opts.crown_m } else { 0.0 }
+    let lift = opts.lift_m
+    let drop_h = clamp_f64(opts.dropped_height_m, 0.0, kh)
+    let ramp = if opts.dropped_ramp_m > 0.0 { opts.dropped_ramp_m } else { 0.0 }
+    let step = 2.0
+    let sentinel = 0xFFFFFFFFu64
+
+    // global corner tables
+    let nj = junctions.len()
+    let mut_nc = 0u64
+    let ji0 = 0u64
+    while ji0 < nj {
+        let e = junctions[ji0].corner_base + junctions[ji0].corner_count
+        if e > mut_nc { mut_nc = e }
+        ji0 += 1u64
+    }
+    let fwd = Vec.with_capacity<u64>(mut_nc)
+    let back = Vec.with_capacity<u64>(mut_nc)
+    let fwd_gap = Vec.with_capacity<Vec<f64>>(mut_nc)
+    let back_gap = Vec.with_capacity<Vec<f64>>(mut_nc)
+    let zf = 0u64
+    while zf < mut_nc {
+        fwd.push(sentinel)
+        back.push(sentinel)
+        fwd_gap.push(Vec.with_capacity<f64>(0u64))
+        back_gap.push(Vec.with_capacity<f64>(0u64))
+        zf += 1u64
+    }
+    let ji = 0u64
+    while ji < nj {
+        let kja = junctions[ji].approaches.len()
+        let ringn = junctions[ji].ring_xz.len() / 2u64
+        let a = 0u64
+        while a < kja && ringn >= 3u64 {
+            let ap = junctions[ji].approaches[a]
+            let apn = junctions[ji].approaches[(a + 1u64) % kja]
+            if ap.high_corner < mut_nc && apn.low_corner < mut_nc {
+                let mut_to = if apn.low_index <= ap.high_index { apn.low_index + ringn } else { apn.low_index }
+                let gp = Vec.with_capacity<f64>((mut_to - ap.high_index + 1u64) * 2u64)
+                let q = ap.high_index
+                while q <= mut_to {
+                    let idx = q % ringn
+                    gp.push(junctions[ji].ring_xz[idx * 2u64])
+                    gp.push(junctions[ji].ring_xz[idx * 2u64 + 1u64])
+                    q += 1u64
+                }
+                let gp2 = Vec.with_capacity<f64>(gp.len())
+                let q2 = 0u64
+                while q2 < gp.len() {
+                    gp2.push(gp[q2])
+                    q2 += 1u64
+                }
+                fwd[ap.high_corner] = apn.low_corner
+                back[apn.low_corner] = ap.high_corner
+                fwd_gap[ap.high_corner] = gp
+                back_gap[apn.low_corner] = gp2
+            }
+            a += 1u64
+        }
+        ji += 1u64
+    }
+
+    // strip edge polylines
+    let edges = Vec.with_capacity<RnEdge>(0u64)
+    let corner_edge = Vec.with_capacity<u64>(mut_nc)
+    let zs0 = 0u64
+    while zs0 < mut_nc {
+        corner_edge.push(sentinel)
+        zs0 += 1u64
+    }
+    let nh = network.half_ways.len()
+    let hs = 0u64
+    while hs < nh {
+        let cls = network.half_ways[hs].class
+        let wfull = network.half_ways[hs].width_m
+        if !road_is_path_class(cls) && wfull > 0.5 {
+            let hw = wfull * 0.5
+            let fnode = network.nodes[network.half_ways[hs].from].id
+            let tnode = network.nodes[network.half_ways[hs].to].id
+            let (ja, aa) = rn_find_approach(junctions, fnode, hs, true)
+            let (jb, ab) = rn_find_approach(junctions, tnode, hs, false)
+            let ok_a = ja < nj && aa < junctions[ja].approaches.len()
+                && junctions[ja].approaches[aa].half_id == hs && junctions[ja].approaches[aa].at_from
+            let ok_b = jb < nj && ab < junctions[jb].approaches.len()
+                && junctions[jb].approaches[ab].half_id == hs && !junctions[jb].approaches[ab].at_from
+            if ok_a && ok_b {
+                let ap_a = junctions[ja].approaches[aa]
+                let ap_b = junctions[jb].approaches[ab]
+                let trim_a = ap_a.trim_m
+                let trim_b = ap_b.trim_m
+                let pts = network.half_ways[hs].points_xz.view_of()
+                let dense = rn_densify(pts, step, true)
+                let total = rn_poly_len(dense.view_of())
+                let s0 = trim_a
+                let s1 = total - trim_b
+                let avail = s1 - s0
+                if total > 1.0e-6 && avail >= 0.5 {
+                    let nseg0 = std.f64.ceil(avail / step)
+                    let nseg = if nseg0 < 1.0 { 1u64 } else { nseg0.to_u64() }
+                    let stepa = avail / nseg.to_f64()
+                    let lp = Vec.with_capacity<f64>((nseg + 1u64) * 2u64)
+                    let rp = Vec.with_capacity<f64>((nseg + 1u64) * 2u64)
+                    lp.push(ap_a.high_x)
+                    lp.push(ap_a.high_z)
+                    rp.push(ap_a.low_x)
+                    rp.push(ap_a.low_z)
+                    let r = 1u64
+                    while r < nseg {
+                        let s = s0 + stepa * r.to_f64()
+                        let (cx, cz, tx, tz) = rn_polyline_at(dense.view_of(), s)
+                        let sx = tz
+                        let sz = -tx
+                        lp.push(cx - hw * sx)
+                        lp.push(cz - hw * sz)
+                        rp.push(cx + hw * sx)
+                        rp.push(cz + hw * sz)
+                        r += 1u64
+                    }
+                    lp.push(ap_b.low_x)
+                    lp.push(ap_b.low_z)
+                    rp.push(ap_b.high_x)
+                    rp.push(ap_b.high_z)
+                    if ap_a.high_corner < mut_nc && ap_b.low_corner < mut_nc {
+                        let eid = edges.len()
+                        corner_edge[ap_a.high_corner] = eid
+                        corner_edge[ap_b.low_corner] = eid
+                        edges.push(RnEdge { start: ap_a.high_corner, end: ap_b.low_corner, side: 0u64, pts: lp })
+                    }
+                    if ap_a.low_corner < mut_nc && ap_b.high_corner < mut_nc {
+                        let eid = edges.len()
+                        corner_edge[ap_a.low_corner] = eid
+                        corner_edge[ap_b.high_corner] = eid
+                        edges.push(RnEdge { start: ap_a.low_corner, end: ap_b.high_corner, side: 1u64, pts: rp })
+                    }
+                }
+            }
+        }
+        hs += 1u64
+    }
+
+    // chain edges + junction gaps into paths
+    let used_e = Vec.with_capacity<u8>(edges.len())
+    let ze = 0u64
+    while ze < edges.len() {
+        used_e.push(0u8)
+        ze += 1u64
+    }
+    let paths = Vec.with_capacity<Vec<f64>>(0u64)
+    let closeds = Vec.with_capacity<bool>(0u64)
+    let e0 = 0u64
+    while e0 < edges.len() {
+        if used_e[e0] == 0u8 {
+            used_e[e0] = 1u8
+            let start_c = edges[e0].start
+            let first_side = edges[e0].side
+            let path = rn_copy_xz(edges[e0].pts.view_of())
+            let mut_cur = edges[e0].end
+            let mut_closed = false
+            let guard = 0u64
+            while guard < edges.len() * 2u64 + 8u64 && !mut_closed {
+                if mut_cur == start_c {
+                    mut_closed = true
+                } else if !opts.junction_arcs || mut_nc == 0u64 {
+                    guard = edges.len() * 2u64 + 16u64
+                } else {
+                    let mut_next = sentinel
+                    if fwd[mut_cur] != sentinel {
+                        let gp = fwd_gap[mut_cur].view_of()
+                        let gn = gp.len() / 2u64
+                        let q = 1u64
+                        while q < gn {
+                            path.push(gp[q * 2u64])
+                            path.push(gp[q * 2u64 + 1u64])
+                            q += 1u64
+                        }
+                        mut_next = fwd[mut_cur]
+                    } else if back[mut_cur] != sentinel {
+                        let gp = back_gap[mut_cur].view_of()
+                        let gn = gp.len() / 2u64
+                        if gn >= 2u64 {
+                            let q = gn - 1u64
+                            while q > 0u64 {
+                                q -= 1u64
+                                path.push(gp[q * 2u64])
+                                path.push(gp[q * 2u64 + 1u64])
+                            }
+                        }
+                        mut_next = back[mut_cur]
+                    }
+                    if mut_next == sentinel {
+                        guard = edges.len() * 2u64 + 16u64
+                    } else {
+                        mut_cur = mut_next
+                        if mut_cur == start_c {
+                            mut_closed = true
+                        } else {
+                            let ne = corner_edge[mut_cur]
+                            if ne == sentinel || used_e[ne] == 1u8 {
+                                guard = edges.len() * 2u64 + 16u64
+                            } else {
+                                let ep = edges[ne].pts.view_of()
+                                let en = ep.len() / 2u64
+                                if edges[ne].start == mut_cur {
+                                    let q2 = 1u64
+                                    while q2 < en {
+                                        path.push(ep[q2 * 2u64])
+                                        path.push(ep[q2 * 2u64 + 1u64])
+                                        q2 += 1u64
+                                    }
+                                    mut_cur = edges[ne].end
+                                } else {
+                                    let q2 = en - 1u64
+                                    while q2 > 0u64 {
+                                        q2 -= 1u64
+                                        path.push(ep[q2 * 2u64])
+                                        path.push(ep[q2 * 2u64 + 1u64])
+                                    }
+                                    mut_cur = edges[ne].start
+                                }
+                                used_e[ne] = 1u8
+                                guard += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            // drop the duplicated closing point on closed loops
+            let mut_path = path
+            if mut_closed {
+                let pn = mut_path.len() / 2u64
+                if pn >= 2u64 {
+                    let dx = mut_path[(pn - 1u64) * 2u64] - mut_path[0u64]
+                    let dz = mut_path[(pn - 1u64) * 2u64 + 1u64] - mut_path[1u64]
+                    if dx * dx + dz * dz <= 1.0e-12 {
+                        let cut = Vec.with_capacity<f64>((pn - 1u64) * 2u64)
+                        let q = 0u64
+                        while q + 1u64 < pn {
+                            cut.push(mut_path[q * 2u64])
+                            cut.push(mut_path[q * 2u64 + 1u64])
+                            q += 1u64
+                        }
+                        mut_path = cut
+                    }
+                }
+            }
+            if mut_path.len() / 2u64 >= 2u64 {
+                let mut_rev = false
+                if mut_closed {
+                    if ring_signed_area_xz(mut_path.view_of()) < 0.0 { mut_rev = true }
+                } else if first_side == 0u64 {
+                    mut_rev = true
+                }
+                if mut_rev {
+                    let rv = rn_reverse_pairs(mut_path.view_of())
+                    paths.push(rv)
+                } else {
+                    paths.push(mut_path)
+                }
+                closeds.push(mut_closed)
+            }
+        }
+        e0 += 1u64
+    }
+
+    // build kerb + sidewalk meshes
+    let kpos = Vec.with_capacity<f32>(0u64)
+    let knrm = Vec.with_capacity<f32>(0u64)
+    let kuv = Vec.with_capacity<f32>(0u64)
+    let kidx = Vec.with_capacity<u32>(0u64)
+    let spos = Vec.with_capacity<f32>(0u64)
+    let snrm = Vec.with_capacity<f32>(0u64)
+    let suv = Vec.with_capacity<f32>(0u64)
+    let sidx = Vec.with_capacity<u32>(0u64)
+    let mut_kb = Bounds.empty()
+    let mut_sb = Bounds.empty()
+    let mut_paths = 0u64
+    let mut_loops = 0u64
+    let mut_drop = 0u64
+    let mut_kerb_len = 0.0
+    let mut_sw_len = 0.0
+    let pi = 0u64
+    while pi < paths.len() {
+        let pts = paths[pi].view_of()
+        let closed = closeds[pi]
+        let n = pts.len() / 2u64
+        if n >= 2u64 {
+            let arcs = Vec.with_capacity<f64>(n)
+            let mut_a = 0.0
+            let q = 0u64
+            while q < n {
+                arcs.push(mut_a)
+                let has_next = if closed { true } else { q + 1u64 < n }
+                if has_next {
+                    let nq = (q + 1u64) % n
+                    let dx = pts[nq * 2u64] - pts[q * 2u64]
+                    let dz = pts[nq * 2u64 + 1u64] - pts[q * 2u64 + 1u64]
+                    mut_a += std.f64.sqrt(dx * dx + dz * dz)
+                }
+                q += 1u64
+            }
+            let loop_len = mut_a
+            let kout = rn_offset_loop(pts, kw, closed)
+            let smid = rn_offset_loop(pts, kw + sw * 0.5, closed)
+            let sout = rn_offset_loop(pts, kw + sw, closed)
+            let hs_v = Vec.with_capacity<f64>(n)
+            let q1 = 0u64
+            while q1 < n {
+                hs_v.push(kh)
+                q1 += 1u64
+            }
+            // dropped-kerb zones
+            let zi = 0u64
+            while zi < opts.zones.len() {
+                let zx = opts.zones[zi].x
+                let zz = opts.zones[zi].z
+                let mut_best = n
+                let mut_bd = 1.0e300
+                let q2 = 0u64
+                while q2 < n {
+                    let dx = pts[q2 * 2u64] - zx
+                    let dz = pts[q2 * 2u64 + 1u64] - zz
+                    let d2 = dx * dx + dz * dz
+                    if d2 < mut_bd {
+                        mut_bd = d2
+                        mut_best = q2
+                    }
+                    q2 += 1u64
+                }
+                if mut_best < n && mut_bd <= DROPPED_KERB_MATCH_M * DROPPED_KERB_MATCH_M {
+                    mut_drop += 1u64
+                    let s0z = arcs[mut_best]
+                    let half = if opts.zones[zi].half_len_m > 0.1 { opts.zones[zi].half_len_m } else { 0.1 }
+                    let q3 = 0u64
+                    while q3 < n {
+                        let mut_d = std.f64.abs(arcs[q3] - s0z)
+                        if closed {
+                            let alt = loop_len - mut_d
+                            if alt < mut_d { mut_d = alt }
+                        }
+                        let mut_h = kh
+                        if mut_d <= half {
+                            mut_h = drop_h
+                        } else if ramp > 0.0 && mut_d < half + ramp {
+                            mut_h = drop_h + (kh - drop_h) * ((mut_d - half) / ramp)
+                        }
+                        if mut_h < hs_v[q3] { hs_v[q3] = mut_h }
+                        q3 += 1u64
+                    }
+                }
+                zi += 1u64
+            }
+            // kerb stations
+            let kbase = kpos.len() / 3u64
+            let q4 = 0u64
+            while q4 < n {
+                let p0x = pts[q4 * 2u64]
+                let p0z = pts[q4 * 2u64 + 1u64]
+                let p1x = kout[q4 * 2u64]
+                let p1z = kout[q4 * 2u64 + 1u64]
+                let dx = p1x - p0x
+                let dz = p1z - p0z
+                let dl = std.f64.sqrt(dx * dx + dz * dz)
+                let mut_sx = 0.0
+                let mut_sz = -1.0
+                if dl > 1.0e-9 {
+                    mut_sx = dx / dl
+                    mut_sz = dz / dl
+                } else {
+                    // fall back to the path side normal
+                    let ip = (q4 + n - 1u64) % n
+                    let inx = (q4 + 1u64) % n
+                    let tdx = pts[inx * 2u64] - pts[ip * 2u64]
+                    let tdz = pts[inx * 2u64 + 1u64] - pts[ip * 2u64 + 1u64]
+                    let tl = std.f64.sqrt(tdx * tdx + tdz * tdz)
+                    if tl > 1.0e-9 {
+                        mut_sx = tdz / tl
+                        mut_sz = -tdx / tl
+                    }
+                }
+                let g0 = height_at(hf, p0x, p0z)
+                let g1 = height_at(hf, p1x, p1z)
+                let hi = hs_v[q4]
+                let y_ib = g0 + lift - 0.02
+                let y_it = g0 + lift + hi
+                let y_ot = g1 + lift + hi
+                let y_ob = g1 + lift - 0.02
+                let nin = normal_at(hf, p0x, p0z)
+                let nout = normal_at(hf, p1x, p1z)
+                let u = arcs[q4] / KERB_UV_TILE_M
+                // 6 profile vertices (inner bottom, inner top, top inner, top outer, outer top, outer bottom)
+                kpos.push(p0x.to_f32()); kpos.push(y_ib.to_f32()); kpos.push(p0z.to_f32())
+                knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
+                kuv.push(u.to_f32()); kuv.push(0.0f32)
+                kpos.push(p0x.to_f32()); kpos.push(y_it.to_f32()); kpos.push(p0z.to_f32())
+                knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
+                kuv.push(u.to_f32()); kuv.push(0.2f32)
+                kpos.push(p0x.to_f32()); kpos.push(y_it.to_f32()); kpos.push(p0z.to_f32())
+                knrm.push(nin[0].to_f32()); knrm.push(nin[1].to_f32()); knrm.push(nin[2].to_f32())
+                kuv.push(u.to_f32()); kuv.push(0.4f32)
+                kpos.push(p1x.to_f32()); kpos.push(y_ot.to_f32()); kpos.push(p1z.to_f32())
+                knrm.push(nout[0].to_f32()); knrm.push(nout[1].to_f32()); knrm.push(nout[2].to_f32())
+                kuv.push(u.to_f32()); kuv.push(0.6f32)
+                kpos.push(p1x.to_f32()); kpos.push(y_ot.to_f32()); kpos.push(p1z.to_f32())
+                knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
+                kuv.push(u.to_f32()); kuv.push(0.8f32)
+                kpos.push(p1x.to_f32()); kpos.push(y_ob.to_f32()); kpos.push(p1z.to_f32())
+                knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
+                kuv.push(u.to_f32()); kuv.push(1.0f32)
+                mut_kb = rn_bounds_add(mut_kb, p0x, y_it, p0z)
+                mut_kb = rn_bounds_add(mut_kb, p1x, y_ot, p1z)
+                mut_kb = rn_bounds_add(mut_kb, p1x, y_ob, p1z)
+                q4 += 1u64
+            }
+            // sidewalk stations
+            let sbase = spos.len() / 3u64
+            let q5 = 0u64
+            while q5 < n {
+                let hi = hs_v[q5]
+                let v = arcs[q5] / KERB_UV_TILE_M
+                let mut_c = 0u64
+                while mut_c < 3u64 {
+                    let ox = if mut_c == 0u64 { kout[q5 * 2u64] } else if mut_c == 1u64 { smid[q5 * 2u64] } else { sout[q5 * 2u64] }
+                    let oz = if mut_c == 0u64 { kout[q5 * 2u64 + 1u64] } else if mut_c == 1u64 { smid[q5 * 2u64 + 1u64] } else { sout[q5 * 2u64 + 1u64] }
+                    let extra = if mut_c == 1u64 { crown } else { 0.0 }
+                    let oy = height_at(hf, ox, oz) + lift + hi + extra
+                    let no = normal_at(hf, ox, oz)
+                    spos.push(ox.to_f32()); spos.push(oy.to_f32()); spos.push(oz.to_f32())
+                    snrm.push(no[0].to_f32()); snrm.push(no[1].to_f32()); snrm.push(no[2].to_f32())
+                    suv.push((mut_c.to_f64() * 0.5).to_f32()); suv.push(v.to_f32())
+                    mut_sb = rn_bounds_add(mut_sb, ox, oy, oz)
+                    mut_c += 1u64
+                }
+                q5 += 1u64
+            }
+            // indices
+            let bands = if closed { n } else { n - 1u64 }
+            let r = 0u64
+            while r < bands {
+                let nxt = (r + 1u64) % n
+                let pairs = 0u64
+                while pairs < 3u64 {
+                    let c = pairs * 2u64
+                    let a0 = (kbase + r * 6u64 + c).to_u32()
+                    let a1 = (kbase + r * 6u64 + c + 1u64).to_u32()
+                    let b0 = (kbase + nxt * 6u64 + c).to_u32()
+                    let b1 = (kbase + nxt * 6u64 + c + 1u64).to_u32()
+                    kidx.push(a0); kidx.push(b0); kidx.push(a1)
+                    kidx.push(b0); kidx.push(b1); kidx.push(a1)
+                    pairs += 1u64
+                }
+                let c2 = 0u64
+                while c2 < 2u64 {
+                    let a0 = (sbase + r * 3u64 + c2).to_u32()
+                    let a1 = (sbase + r * 3u64 + c2 + 1u64).to_u32()
+                    let b0 = (sbase + nxt * 3u64 + c2).to_u32()
+                    let b1 = (sbase + nxt * 3u64 + c2 + 1u64).to_u32()
+                    sidx.push(a0); sidx.push(b0); sidx.push(a1)
+                    sidx.push(b0); sidx.push(b1); sidx.push(a1)
+                    c2 += 1u64
+                }
+                r += 1u64
+            }
+            mut_paths += 1u64
+            if closed { mut_loops += 1u64 }
+            mut_kerb_len += loop_len
+            mut_sw_len += loop_len
+        }
+        pi += 1u64
+    }
+    let mut_ca = 0u64
+    if opts.junction_arcs {
+        let jc = 0u64
+        while jc < nj {
+            mut_ca += junctions[jc].corner_arcs
+            jc += 1u64
+        }
+    }
+    KerbSidewalkMesh {
+        kerb: RibbonMesh {
+            positions: kpos,
+            normals: knrm,
+            uvs: kuv,
+            indices: kidx,
+            tris: kidx.len() / 3u64,
+            verts: kpos.len() / 3u64,
+            length_m: mut_kerb_len,
+            width_m: kw,
+            bounds: mut_kb,
+        },
+        sidewalk: RibbonMesh {
+            positions: spos,
+            normals: snrm,
+            uvs: suv,
+            indices: sidx,
+            tris: sidx.len() / 3u64,
+            verts: spos.len() / 3u64,
+            length_m: mut_sw_len,
+            width_m: sw,
+            bounds: mut_sb,
+        },
+        paths: mut_paths,
+        closed_loops: mut_loops,
+        corner_arcs: mut_ca,
+        dropped_kerbs: mut_drop,
+    }
+}
+
+// ---------------------------------------------------------------- trimmed markings
+
+/// One approach that gets a zebra crossing (`half_id` at the `at_from` end).
+@derive(Copy)
+pub struct ZebraApproach {
+    pub half_id: u64,
+    pub at_from: bool,
+}
+
+/// Trimmed lane-marking options for `road_markings_trimmed`. Defaults:
+/// `surface_lift_m 0.02` (match `RoadStripOpts.lift_m`), `paint_lift_m 0.02`
+/// (total paint lift 0.04 above terrain, 0.02 above the road surface),
+/// `uv_tile_m 8.0`, edge line `edge_width_m 0.12` inset `edge_inset_m 0.12`
+/// from the carriageway edge sampled every `edge_step_m 4.0`, centre line
+/// `center_width_m 0.12` with `dash_m 3.0` / `gap_m 6.0`, `clip_m 2.0` before
+/// the junction boundary, `stop_bars true` (`stop_bar_inset_m 1.0`,
+/// `stop_bar_width_m 0.4` at junctions with degree >= 3), bars laterally
+/// inset `edge_bar_m 0.15`, zebra `zebra_offset_m 2.0` from the seam with
+/// `zebra_bar_m 0.5` bars every `zebra_bar_m + zebra_gap_m` (0.6 gap), at most
+/// `zebra_max_bars 4` bars, and no zebra approaches.
+pub struct MarkingOpts {
+    pub surface_lift_m: f64,
+    pub paint_lift_m: f64,
+    pub uv_tile_m: f64,
+    pub edge_inset_m: f64,
+    pub edge_width_m: f64,
+    pub edge_step_m: f64,
+    pub center_width_m: f64,
+    pub dash_m: f64,
+    pub gap_m: f64,
+    pub clip_m: f64,
+    pub stop_bars: bool,
+    pub stop_bar_inset_m: f64,
+    pub stop_bar_width_m: f64,
+    pub edge_bar_m: f64,
+    pub zebra_offset_m: f64,
+    pub zebra_bar_m: f64,
+    pub zebra_gap_m: f64,
+    pub zebra_max_bars: u64,
+    pub zebra_approaches: Vec<ZebraApproach>,
+}
+
+/// Default marking options (see field docs).
+pub fn MarkingOpts.default() -> MarkingOpts {
+    MarkingOpts {
+        surface_lift_m: 0.02,
+        paint_lift_m: ROAD_PAINT_LIFT_M,
+        uv_tile_m: 8.0,
+        edge_inset_m: 0.12,
+        edge_width_m: 0.12,
+        edge_step_m: 4.0,
+        center_width_m: 0.12,
+        dash_m: 3.0,
+        gap_m: 6.0,
+        clip_m: 2.0,
+        stop_bars: true,
+        stop_bar_inset_m: 1.0,
+        stop_bar_width_m: 0.4,
+        edge_bar_m: 0.15,
+        zebra_offset_m: 2.0,
+        zebra_bar_m: 0.5,
+        zebra_gap_m: 0.6,
+        zebra_max_bars: 4u64,
+        zebra_approaches: Vec.with_capacity<ZebraApproach>(0u64),
+    }
+}
+
+/// Requests a zebra crossing across the carriageway of half-way `half_id` at
+/// the `at_from` end (its junction approach).
+pub fn marking_opts_add_zebra(mut opts: MarkingOpts, half_id: u64, at_from: bool) {
+    opts.zebra_approaches.push(ZebraApproach { half_id: half_id, at_from: at_from })
+}
+
+/// Trimmed lane-marking mesh: interleaved xyz positions/normals, world uv
+/// pairs, u32 indices (front faces +Y), counts and bounds, plus per-kind
+/// element counts (`center_dashes`, `edge_lines`, `stop_bars`, `zebra_bars`).
+pub struct MarkingMesh {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub tris: u64,
+    pub verts: u64,
+    pub bounds: Bounds,
+    pub center_dashes: u64,
+    pub edge_lines: u64,
+    pub stop_bars: u64,
+    pub zebra_bars: u64,
+}
+
+/// Pushes one upward-facing paint quad from four perimeter corners
+/// `[x0, z0, x1, z1, x2, z2, x3, z3]` at `height_at + y_off`; winding is chosen
+/// from the 2D signed area so the front face always points +Y. Degenerate
+/// (zero-area) quads are skipped.
+priv fn rn_mark_quad(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    mut idx: Vec<u32>,
+    b: Bounds,
+    hf: Heightfield,
+    c: [f64; 8],
+    y_off: f64,
+    tile: f64,
+) -> Bounds {
+    let area = 0.5 * (c[0] * c[3] - c[2] * c[1] + c[2] * c[5] - c[4] * c[3]
+        + c[4] * c[7] - c[6] * c[5] + c[6] * c[1] - c[0] * c[7])
+    if std.f64.abs(area) <= 1.0e-12 { return b }
+    let mut_b = b
+    let base = pos.len() / 3u64
+    let q = 0u64
+    while q < 4u64 {
+        let nb = rn_emit_vert(mut pos, mut nrm, mut uv, mut_b, hf, c[q * 2u64], c[q * 2u64 + 1u64], y_off, tile)
+        mut_b = nb
+        q += 1u64
+    }
+    let b0 = base.to_u32()
+    let b1 = (base + 1u64).to_u32()
+    let b2 = (base + 2u64).to_u32()
+    let b3 = (base + 3u64).to_u32()
+    if area > 0.0 {
+        // CCW in (x, z) -> reverse pairs for +Y
+        idx.push(b0); idx.push(b2); idx.push(b1)
+        idx.push(b0); idx.push(b3); idx.push(b2)
+    } else {
+        idx.push(b0); idx.push(b1); idx.push(b2)
+        idx.push(b0); idx.push(b2); idx.push(b3)
+    }
+    mut_b
+}
+
+/// Emits a straight bar across the carriageway of `dense` between along-road
+/// distances `s_a < s_b`, spanning lateral `[-lat, +lat]` around the
+/// centreline. Returns the updated bounds.
+priv fn rn_mark_bar(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    mut idx: Vec<u32>,
+    b: Bounds,
+    hf: Heightfield,
+    dense: [f64],
+    s_a: f64,
+    s_b: f64,
+    lat: f64,
+    y_off: f64,
+    tile: f64,
+) -> Bounds {
+    let (cxa, cza, txa, tza) = rn_polyline_at(dense, s_a)
+    let (cxb, czb, txb, tzb) = rn_polyline_at(dense, s_b)
+    let sax = tza
+    let saz = -txa
+    let sbx = tzb
+    let sbz = -txb
+    let q: [f64; 8] = [
+        cxa - sax * lat, cza - saz * lat,
+        cxa + sax * lat, cza + saz * lat,
+        cxb + sbx * lat, czb + sbz * lat,
+        cxb - sbx * lat, czb - sbz * lat,
+    ]
+    rn_mark_quad(mut pos, mut nrm, mut uv, mut idx, b, hf, q, y_off, tile)
+}
+
+/// Hull-free helper: true when half-way `hs` has a usable junction approach at
+/// its `at_from`/other end (fills `trim` when found).
+priv fn rn_end_trim(
+    junctions: Vec<Junction>,
+    node_id: u64,
+    half_id: u64,
+    at_from: bool,
+) -> (bool, f64, u64, u64) {
+    let (j, a) = rn_find_approach(junctions, node_id, half_id, at_from)
+    if j < junctions.len() && a < junctions[j].approaches.len() {
+        let ap = junctions[j].approaches[a]
+        if ap.half_id == half_id && ap.at_from == at_from {
+            return (true, ap.trim_m, j, a)
+        }
+    }
+    (false, 0.0, 0u64, 0u64)
+}
+
+/// Trimmed lane markings for every non-path half-way (nothing inside any
+/// junction polygon: every marking is clipped `clip_m` before the mouth
+/// cross-section, stop bars sit `stop_bar_inset_m` beyond the seam):
+/// - centre dashes (`dash_m` / `gap_m`, `center_width_m` wide, clip to clip)
+///   only for `road_class_has_center_line` (residential/tertiary/secondary/
+///   primary/unclassified with width >= 6.0; never service, living street or
+///   footway);
+/// - solid edge lines `edge_inset_m` in from each carriageway edge
+///   (`edge_width_m` wide, rows every `edge_step_m`, offset via
+///   `offset_polyline`), clipped `clip_m` before both junction seams;
+/// - stop bars (`stop_bar_width_m` across the carriageway minus `edge_bar_m`)
+///   at `stop_bar_inset_m` beyond each seam of a junction with degree >= 3;
+/// - zebra bars (spanning the carriageway, `zebra_bar_m` along the road every
+///   `zebra_bar_m + zebra_gap_m`, starting `zebra_offset_m` beyond the seam)
+///   for each `ZebraApproach` in `opts.zebra_approaches`, up to
+///   `zebra_max_bars`.
+/// Every vertex is at `height_at + surface_lift_m + paint_lift_m` (paint
+/// resting `paint_lift_m` above the road strip), uv `(x, z) / uv_tile_m`.
+pub fn road_markings_trimmed(
+    hf: Heightfield,
+    network: RoadNetwork,
+    junctions: Vec<Junction>,
+    opts: MarkingOpts,
+) -> MarkingMesh {
+    let positions = Vec.with_capacity<f32>(0u64)
+    let normals = Vec.with_capacity<f32>(0u64)
+    let uvs = Vec.with_capacity<f32>(0u64)
+    let indices = Vec.with_capacity<u32>(0u64)
+    let mut_b = Bounds.empty()
+    let y_off = opts.surface_lift_m + opts.paint_lift_m
+    let tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
+    let clip = if opts.clip_m > 0.0 { opts.clip_m } else { 0.0 }
+    let step = 2.0
+    let mut_dashes = 0u64
+    let mut_edges = 0u64
+    let mut_stops = 0u64
+    let mut_zebra = 0u64
+    let nh = network.half_ways.len()
+    let hs = 0u64
+    while hs < nh {
+        let cls = network.half_ways[hs].class
+        let wfull = network.half_ways[hs].width_m
+        if !road_is_path_class(cls) && wfull > 1.0 {
+            let hw = wfull * 0.5
+            let fnode = network.nodes[network.half_ways[hs].from].id
+            let tnode = network.nodes[network.half_ways[hs].to].id
+            let (ok_a, trim_a, ja, aa) = rn_end_trim(junctions, fnode, hs, true)
+            let (ok_b, trim_b, jb, ab) = rn_end_trim(junctions, tnode, hs, false)
+            let pts = network.half_ways[hs].points_xz.view_of()
+            let dense = rn_densify(pts, step, true)
+            let total = rn_poly_len(dense.view_of())
+            let s0 = trim_a + clip
+            let s1 = total - trim_b - clip
+            if total > 1.0e-6 && s1 - s0 > 1.0e-6 {
+                // centre dashes
+                if road_class_has_center_line(cls, wfull) && opts.dash_m > 0.1 && opts.gap_m >= 0.0 {
+                    let dash = opts.dash_m
+                    let gap = opts.gap_m
+                    let cw = clamp_f64(opts.center_width_m, 0.05, 0.4)
+                    let mut_s = s0
+                    while mut_s + dash <= s1 + 1.0e-6 {
+                        let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), mut_s, mut_s + dash, cw * 0.5, y_off, tile)
+                        mut_b = nb
+                        mut_dashes += 1u64
+                        mut_s += dash + gap
+                    }
+                }
+                // edge lines
+                if opts.edge_width_m > 0.02 && s1 - s0 >= 2.0 {
+                    let ew = clamp_f64(opts.edge_width_m, 0.05, 0.25)
+                    let inset = clamp_f64(opts.edge_inset_m, 0.05, hw * 0.5)
+                    let estep = if opts.edge_step_m > 0.5 { opts.edge_step_m } else { 4.0 }
+                    let nse0 = std.f64.ceil((s1 - s0) / estep)
+                    let nse = if nse0 < 1.0 { 1u64 } else { nse0.to_u64() }
+                    let sub = Vec.with_capacity<f64>((nse + 1u64) * 2u64)
+                    let q = 0u64
+                    while q <= nse {
+                        let s = s0 + (s1 - s0) * q.to_f64() / nse.to_f64()
+                        let (cx, cz, _tx, _tz) = rn_polyline_at(dense.view_of(), s)
+                        sub.push(cx)
+                        sub.push(cz)
+                        q += 1u64
+                    }
+                    let sidei = 0u64
+                    while sidei < 2u64 {
+                        let sgn = if sidei == 0u64 { 1.0 } else { -1.0 }
+                        let outer = offset_polyline(sub.view_of(), sgn * (hw - inset))
+                        let inner = offset_polyline(sub.view_of(), sgn * (hw - inset - ew))
+                        let on = outer.len() / 2u64
+                        let rq = 0u64
+                        while rq + 1u64 < on {
+                            let m: [f64; 8] = [
+                                outer[rq * 2u64], outer[rq * 2u64 + 1u64],
+                                inner[rq * 2u64], inner[rq * 2u64 + 1u64],
+                                inner[(rq + 1u64) * 2u64], inner[(rq + 1u64) * 2u64 + 1u64],
+                                outer[(rq + 1u64) * 2u64], outer[(rq + 1u64) * 2u64 + 1u64],
+                            ]
+                            let nb = rn_mark_quad(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, m, y_off, tile)
+                            mut_b = nb
+                            rq += 1u64
+                        }
+                        mut_edges += 1u64
+                        sidei += 1u64
+                    }
+                }
+                // stop bars
+                if opts.stop_bars && opts.stop_bar_width_m > 0.05 {
+                    let lat = std.f64.max(hw - clamp_f64(opts.edge_bar_m, 0.0, hw * 0.5), 0.05)
+                    let bw = clamp_f64(opts.stop_bar_width_m, 0.1, 0.8)
+                    if ok_a && junctions[ja].degree >= 3u64 {
+                        let sa = trim_a + opts.stop_bar_inset_m
+                        if sa + bw <= total - trim_b - 0.05 {
+                            let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), sa, sa + bw, lat, y_off, tile)
+                            mut_b = nb
+                            mut_stops += 1u64
+                        }
+                    }
+                    if ok_b && junctions[jb].degree >= 3u64 {
+                        let sb = trim_b + opts.stop_bar_inset_m
+                        if sb + bw <= total - trim_a - 0.05 {
+                            let lo = total - (sb + bw)
+                            let hi = total - sb
+                            let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), lo, hi, lat, y_off, tile)
+                            mut_b = nb
+                            mut_stops += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        hs += 1u64
+    }
+    // zebra crossings (per requested approach)
+    let zi = 0u64
+    while zi < opts.zebra_approaches.len() {
+        let zh = opts.zebra_approaches[zi].half_id
+        let zat = opts.zebra_approaches[zi].at_from
+        if zh < nh {
+            let cls = network.half_ways[zh].class
+            let wfull = network.half_ways[zh].width_m
+            if !road_is_path_class(cls) && wfull > 1.0 {
+                let hw = wfull * 0.5
+                let fnode = network.nodes[network.half_ways[zh].from].id
+                let tnode = network.nodes[network.half_ways[zh].to].id
+                let node_id = if zat { fnode } else { tnode }
+                let (okz, trim_z, _jz, _az) = rn_end_trim(junctions, node_id, zh, zat)
+                if okz {
+                    let (ok_o, trim_o, _jo, _ao) = rn_end_trim(junctions, if zat { tnode } else { fnode }, zh, !zat)
+                    let dense = rn_densify(network.half_ways[zh].points_xz.view_of(), step, true)
+                    let total = rn_poly_len(dense.view_of())
+                    let far = if ok_o { total - trim_o - 0.5 } else { total - 0.5 }
+                    let lat = std.f64.max(hw - clamp_f64(opts.edge_bar_m, 0.0, hw * 0.5), 0.05)
+                    let bar = clamp_f64(opts.zebra_bar_m, 0.1, 2.0)
+                    let gapz = if opts.zebra_gap_m > 0.0 { opts.zebra_gap_m } else { 0.0 }
+                    let zb = 0u64
+                    while zb < opts.zebra_max_bars {
+                        let d0 = trim_z + opts.zebra_offset_m + zb.to_f64() * (bar + gapz)
+                        let d1 = d0 + bar
+                        if d1 > far { zb = opts.zebra_max_bars }
+                        else {
+                            let sa = if zat { d0 } else { total - d1 }
+                            let sb = if zat { d1 } else { total - d0 }
+                            let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), sa, sb, lat, y_off, tile)
+                            mut_b = nb
+                            mut_zebra += 1u64
+                            zb += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        zi += 1u64
+    }
+    MarkingMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: indices.len() / 3u64,
+        verts: positions.len() / 3u64,
+        bounds: mut_b,
+        center_dashes: mut_dashes,
+        edge_lines: mut_edges,
+        stop_bars: mut_stops,
+        zebra_bars: mut_zebra,
+    }
+}
