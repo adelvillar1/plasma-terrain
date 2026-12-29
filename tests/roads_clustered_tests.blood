@@ -658,7 +658,7 @@ test "clustered junctions: short link merges two nodes, node_ids sorted, trims c
     let strips = trimmed_road_strips(hf, net, jc, RoadStripOpts.default())
     assert strips.strips == 4u64
     assert strips.tris > 0u64 && strips.seam_verts == 16u64
-    let jt = junction_surface_mesh(jc, hf, 0.02, 8.0)
+    let jt = junction_surface_mesh(jc, hf, 0.02, 8.0, false)
     assert jt.tris > 0u64 && jt.verts == jt.positions.len() / 3u64
     // deterministic
     let jc2 = junction_polygons_clustered(rc_short_link_net(), opts)
@@ -678,7 +678,7 @@ test "clustered junctions: short link merges two nodes, node_ids sorted, trims c
     // kerb detail defaults (v0.6.0, spike 0R): 0.24 m kerb, 1.5 m ramp, 3.4 m zone
     let ko = KerbSidewalkOpts.default()
     assert rn_ok(ko.kerb_width_m, 0.24, 1.0e-12)
-    assert rn_ok(ko.dropped_ramp_m, 1.5, 1.0e-12)
+    assert rn_ok(ko.dropped_ramp_m, DROPPED_RAMP_M, 1.0e-12)
     assert rn_ok(DROPPED_KERB_HALF_LEN_M, 3.4, 1.0e-12)
 }
 
@@ -744,10 +744,10 @@ test "clustered junctions: four real site networks pass merge gates (probe table
         // strip tris, kerb paths, kerb loops, corner arcs, chamfers, marking
         // tris, clipped-mouth strip seam misses
         let exp: [u64; 48] = [
-            182, 22, 49, 4, 231, 17818, 64, 41, 267, 21, 10178, 12,
-            112, 9, 18, 0, 145, 35704, 38, 33, 204, 48, 19920, 0,
-            43, 1, 2, 0, 46, 13371, 16, 7, 49, 15, 7372, 0,
-            233, 24, 53, 2, 302, 30134, 103, 53, 374, 44, 16836, 10,
+            182, 22, 49, 4, 231, 17818, 64, 41, 267, 21, 10108, 12,
+            112, 9, 18, 0, 145, 35704, 38, 33, 204, 48, 19912, 0,
+            43, 1, 2, 0, 46, 13371, 16, 7, 49, 15, 7368, 0,
+            233, 24, 53, 2, 302, 30134, 103, 53, 374, 44, 16762, 10,
         ]
         let si = 0u64
         while si < sites.len() {

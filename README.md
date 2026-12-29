@@ -25,16 +25,48 @@ placement/density helpers including a **vegetation `DensityGrid`**
 (`density_from_cells` max-per-cell rule, `class_at`, `species_weights_at`,
 `tree_density_grid`). Pure L1 library; no GPU, I/O, services or failures.
 
-Status: **v0.8.0** (Blood 0.0.19, macOS arm64; Wave 14B A2.1). Pure
+Status: **v0.9.0** (Blood 0.0.19, macOS arm64; Wave 15 Phase C.2). Pure
 library: no `needs`, no failures, no I/O. Dependencies `geom` and `png`
 (`Dep { name: "geom" }`, `Dep { name: "png" }`; `png` is only used for
 `png.Image` return types — callers call `png.encode`). No app/sky vocabulary,
-no `dem` dependency (plain f32 grid input). **v0.8.0 adds the road-ground
-detail set (spike 0T):** an **8-column kerb profile** (0.30 m concrete gutter
-pan 5 mm above the asphalt + 0.15 m kerbstone, `KerbProfile` /
-`kerb_profile_columns` / `kerb_profile_mesh` / `kerb_profile_for`, 8 tris per
-station; dropped kerbs flatten at crossings), **planar per-apron UVs**
-(`apron_uv_mode` / `apron_frame` / `apron_strip_uvs`, widest approach frame,
+no `dem` dependency (plain f32 grid input). **v0.9.0 redoes the kerb / gutter /
+crossing system and the road tile:**
+- **Kerb arc-length UVs** (`KerbUv.{ArcLength, Legacy}`, `kerb_uv_name`,
+  `ROAD_KERB_JOINT_M 1.0`): `u = arc_length / 1.0 m`, `v = profile perimeter
+  fraction` (`kerb_profile_v_fractions`), so the road tile's stone-joint lane
+  lays one 1.0 m kerbstone per tile and the face never stretches on curves.
+  Geometry is byte-identical to the v0.8.0 `Legacy` UVs.
+- **Gutter pan** as its own dirt-streaked concrete lane with a lip line + lip
+  AO (`ROAD_UV_ROLE_GUTTER`, `ApronUvMode.GutterBand`, `GUTTER_LANE`
+  `[0, 0.3509]` of the kerb profile atlas; no geometry change).
+- **Corner-fan paver remap**: each sidewalk column takes its own arc length
+  (`v = column_arc / SIDEWALK_PAVER_TILE_M 2.4 m`) so pavers stay square around
+  fillet arcs (no sheared grid).
+- **Dropped kerbs**: flush **0.0 m** lip (`KERB_DROPPED_HEIGHT_M`), a **1.75 m**
+  ramp blend (`DROPPED_RAMP_M`, `dropped_kerb_height`), and a **0.6 m tactile
+  blister strip** (`TACTILE_W_M`, `KerbSidewalkMesh.tactile` /
+  `tactile_zones`); the lip shadow is baked as ORM AO, never geometry.
+- **Road-tile atlas lanes** (`src/road_tile.blood`): asphalt / **apron**
+  (`ROAD_LANE_APRON`, clean low-contrast, contrast ≤ 0.6× the asphalt lane) /
+  **gutter** / **kerb stone-joint** / **tactile** / **junction paint** cells,
+  PNG twins + `road_atlas_manifest.tsv` (`road_atlas_bake`,
+  `road_lane_contrast`, `road_lane_mean_luma`). `junction_surface_mesh(…,
+  paint)` maps apron vertices to `apron_strip_uvs` (clean lane) or
+  `junction_paint_uvs` (baked zebra/stop-bar paint).
+- **Markings are decals** (rule R-MARK): `road_markings_trimmed` returns
+  `lift 0`, `decal = true` quads with per-quad `MarkingRole.{StripDecal,
+  JunctionPaint}` and counts; any quad whose centroid falls inside a junction
+  polygon is dropped (`dropped_in_junction`) in favour of the baked apron paint.
+  The lifted-quad path is retired.
+- **Wear normal** (`road_wear_apply_normal`): wheel polish flattens the normal,
+  kerb grime / gutter streaks roughen it (ORM roughness already existed).
+- **Nested `DemPatch`** contract (`DemPatch`, `dem_patch_sample`,
+  `dem_grid_sample_nested`, `dem_grid_sample_at`): a 1 m near patch over the
+  10 m base grid, highest priority wins; 3DEP Golden is Wave 16 data.
+v0.8.0 added the road-ground detail set (spike 0T): an 8-column kerb profile
+(0.30 m concrete gutter pan 5 mm above the asphalt + 0.15 m kerbstone) and
+planar per-apron UVs
+ (`apron_uv_mode` / `apron_frame` / `apron_strip_uvs`, widest approach frame,
 u squeezed 0.15–0.85 so no kerb-edge grime or gutter streak lands on a
 junction), **shipped road-wear gains** (`ROAD_WEAR_WHEEL_GAIN` 0.45 in the
 0.42–0.48 window, 0.60 m wheel band, kerb/gutter 0.30, 0.60 m edge ramp;
@@ -72,10 +104,12 @@ v4, triplanar/cavity/macro bake, detail normal+height tiles),
 ribbons + polyline offset), `src/roads_network.blood` (v0.6.0 road-network
 graph, junction polygons + clustered junction merges, trimmed strips,
 kerb/sidewalk loops + chamfers, trimmed markings, draped junction surfaces;
-v0.8.0 kerb profile / apron UVs / ribbon safety clips)
+v0.8.0 kerb profile / apron UVs / ribbon safety clips; v0.9.0 ArcLength kerb
+UVs, gutter lane, tactile strips, decal markings, apron/paint junction UVs),
+`src/road_tile.blood` (v0.9.0 road-tile atlas lanes + PNG/manifest bake)
 and `src/placement.blood` (point rules, density
 maps, building pads, vegetation DensityGrid), `src/wear.blood` (v0.7.0 road
-wear rules + RGBA mask bake, v0.8.0 shipped gains). World units are metres, +Y up;
+wear rules + RGBA mask bake, v0.8.0 shipped gains, v0.9.0 wear normal). World units are metres, +Y up;
 X/Z are the ground plane. All outputs are deterministic for the given
 params/seed/arguments; fixtures pin the outputs (`tests/fixtures/NOTES.md`).
 
@@ -175,6 +209,20 @@ in this library.
 - `base_elevation(hf) -> f64` — height at the grid centre (`origin_x, origin_z`),
   the observer's real elevation.
 - `relief_m(hf) -> (f64, f64)` — `(min_h, max_h)` in metres.
+- **v0.9.0 nested near-patch contract.** `DemPatch { grid: DemGrid,
+  origin_x, origin_z, cell_m, priority }` places a
+  higher-resolution grid over a region of the base `DemGrid` (its own
+  placement, so `grid.origin_*`/`grid.cell_m` may differ):
+  - `dem_patch_valid(p) -> bool` — valid height array + positive finite
+    placement; `dem_patch_covers(p, x, z) -> bool` — inclusive extent with half
+    a cell of tolerance.
+  - `dem_patch_sample(patches, x, z) -> Option<f64>` — highest `priority`
+    covering patch (ties keep the lower patch index; deterministic), `.None`
+    when no patch covers the point.
+  - `dem_grid_sample_nested(grid, patches, x, z) -> f64` — the patch sample or
+    the base grid bilinear sample; `dem_grid_sample_at(grid, x, z)` exposes the
+    base sampler. Fixture: a synthetic 1 m patch over the 10 m base grid
+    (`tests/roads_v9_tests.blood`); 3DEP Golden 1 m data is Wave 16 content.
 - `dem_micro_detail_at(seed, x, z, amplitude_m) -> f64` — zero-mean 3-octave
   value fBm at ~110 m wavelength, `±amplitude_m`, amp clamped `0..=1 m`.
 - `dem_micro_detail(hf, amp_m, seed) -> Heightfield` — returns a copy with
@@ -873,11 +921,13 @@ side at every approach of a junction with degree `>= 3` (`stop_bars true`);
 zebra bars spanning the carriageway for each `marking_opts_add_zebra(mut opts,
 half_id, at_from)` request: `zebra_bar_m 0.5` bars every `0.5 + 0.6 m`
 starting `zebra_offset_m 2.0` beyond the seam, at most `zebra_max_bars 4`.
-Heights `height_at + surface_lift_m (0.02) + paint_lift_m (0.02)`
-(`ROAD_PAINT_LIFT_M = 0.02` above the road surface); uv world-anchored
+Heights `height_at + surface_lift_m (0.02) + paint_lift_m (0.0)` — **v0.9.0
+decal contract**: paint rests on the road strip (`lift_m 0`, `decal = true`),
+the renderer draws it with a depth-equal decal pass (ε 0.02 m); uv world-anchored
 `(x, z) / uv_tile_m`; winding always +Y (chosen from each quad's 2D signed
 area). `MarkingMesh { positions, normals, uvs, indices, tris, verts, bounds,
-center_dashes, edge_lines, stop_bars, zebra_bars }`. Paint albedo belongs to
+center_dashes, edge_lines, stop_bars, zebra_bars, lift_m, decal, roles,
+strip_decals, junction_paints, dropped_in_junction }`. Paint albedo belongs to
 the app material: keep it `<= ROAD_PAINT_ALBEDO_MAX` (0.34 linear). X: 20
 dashes, 8 edge lines, 4 stop bars (240 tris); service / living street /
 footway: 0 centre dashes; straight 100 m residential: 10 dashes, 2 edge lines
@@ -897,18 +947,22 @@ Spike 0T road-ground set, all pure and deterministic.
   KerbProfileColumns` — lateral `[-g, 0, 0, 0, 0, k, k, k]`, rises
   `[0.005, 0.005, 0.005, h, h, h, h, -0.02]` (`h` = the dropped height when
   `profile.dropped`, else `height_m`; width 0.15–0.30, gutter 0–0.60).
-  `kerb_profile_mesh(hf, polyline_xz: [f64], width_m, profile, lift_m) ->
-  RibbonMesh` builds one polyline's 8-column profile (`u = arc / 8 m`,
-  `v = column / 7`, 4 quads / 8 tris per station; a 2-point polyline is
+  `kerb_profile_mesh(hf, polyline_xz: [f64], width_m, profile, lift_m, uv:
+  KerbUv) -> RibbonMesh` builds one polyline's 8-column profile (`KerbUv.Legacy`:
+  `u = arc / 8 m`, `v = column / 7`; `KerbUv.ArcLength` — v0.9.0 default in
+  `trimmed_kerb_sidewalk`: `u = arc / ROAD_KERB_JOINT_M 1 m`, `v = profile
+  perimeter fraction`; 4 quads / 8 tris per station; a 2-point polyline is
   subdivided at 2 m first; 100 m straight = 832 verts / 824 tris).
   Constants: `KERB_PROFILE_HEIGHT_M 0.15`, `KERB_PROFILE_GUTTER_W_M 0.30`,
   `KERB_PROFILE_GUTTER_LIFT_M 0.005` (gutter 4–6 mm above the road-strip
   surface, else it is invisible), `KERB_PROFILE_BURY_M 0.02`,
   `KERB_PROFILE_COLUMNS 8`, `KERB_PROFILE_QUADS 4`.
-- **Apron UVs.** `ROAD_UV_ROLE_LANE 0` / `ROAD_UV_ROLE_APRON 1`;
-  `@derive(Copy, Eq) enum ApronUvMode { LaneRelative, PlanarApron }`,
+- **Apron UVs.** `ROAD_UV_ROLE_LANE 0` / `ROAD_UV_ROLE_APRON 1` /
+  **`ROAD_UV_ROLE_GUTTER 2`** (v0.9.0);
+  `@derive(Copy, Eq) enum ApronUvMode { LaneRelative, PlanarApron, GutterBand }`,
   `apron_uv_mode(role: u64) -> ApronUvMode`,
-  `apron_uv_mode_name(mode) -> str` (`"lane-relative"` / `"planar-apron"`).
+  `apron_uv_mode_name(mode) -> str` (`"lane-relative"` / `"planar-apron"` /
+  `"gutter-band"`).
   `@derive(Copy) struct ApronFrame { found, approach_index, dir_x, dir_z,
   trim_x, trim_z, width_m }`; `apron_frame(junction: Junction) -> ApronFrame`
   picks the **widest non-path approach** (ties: lower index).
@@ -946,13 +1000,85 @@ Spike 0T road-ground set, all pure and deterministic.
   KI-44 (junction ring clip is centroid-based, not a polygon subtraction);
   KI-45 (strip-seam wear v-phase mismatch at apron/strip seams).
 
-**Junction surface — `drape_polygon_mesh(hf, ring_xz, lift_m, uv_tile_m) -> DrapedPoly`, `junction_surface_mesh(junctions, hf, lift_m, uv_tile_m) -> DrapedPoly`.**
+### Kerb / gutter / crossing redesign + road-tile atlas (`src/roads_network.blood`, `src/road_tile.blood`, v0.9.0)
+
+Wave 15 Phase C.2. All pure and deterministic; the v0.8.0 geometry is kept
+except where the dropped-kerb profile and tactile strip say otherwise.
+
+- **Kerb arc-length UVs.** `@derive(Copy, Eq) enum KerbUv { ArcLength, Legacy }`
+  + `kerb_uv_name`; `ROAD_KERB_JOINT_M 1.0`.
+  `kerb_profile_v_fractions(profile, kerb_width_m, dropped_height_m) -> [f64; 8]`
+  returns the cumulative cross-section perimeter fraction per column (default
+  profile 0.855 m: `[0, 0.3509, 0.3509, 0.5205, 0.5205, 0.8012, 0.8012, 1]`).
+  `trimmed_kerb_sidewalk` now emits `KerbUv.ArcLength` UVs
+  (`u = arc / 1 m`, `v = the station's perimeter fraction`, recomputed with the
+  local dropped height), so one 1.0 m stone-joint tile spans exactly one
+  kerbstone; `kerb_profile_mesh` takes the mode explicitly (Legacy keeps the
+  v0.8.0 UVs for byte-identity). Positions/normals are identical between modes
+  (pinned in tests).
+- **Gutter pan lane.** `GUTTER_LANE [0.0, 0.3509]` / `KERB_STONE_LANE
+  [0.3509, 1.0]` are the v bands of the kerb profile atlas; `ROAD_LANE_GUTTER`
+  is a dirt-streaked concrete cell with a dark lip line and lip AO at the kerb
+  toe (AO in ORM, no geometry).
+- **Corner-fan paver remap.** Sidewalk `v = column_arc / SIDEWALK_PAVER_TILE_M`
+  (2.4 m), each of the 3 columns using its own offset polyline arc, so pavers
+  stay square around fillet arcs (measured on `net_x`: outer-column total
+  `v` 208.46 vs inner 203.24; straight-run per-station increments equal to
+  1e-4).
+- **Dropped kerbs.** `KERB_DROPPED_HEIGHT_M 0.0` (flush lip),
+  `DROPPED_RAMP_M 1.75` (1.5–2.0 m band), `TACTILE_W_M 0.6`,
+  `dropped_kerb_height(arc, half_len, drop_h, full_h, ramp) -> f64` (pure ramp
+  profile: drop inside `half_len`, linear blend over `ramp`, full beyond).
+  `KerbSidewalkOpts.default()` now uses 0.0 / 1.75. `KerbSidewalkMesh` gains
+  `tactile: RibbonMesh` (a 0.6 m band on the sidewalk across each contiguous
+  dropped run: flat lip + both ramps) and `tactile_zones`. The tactile UVs are
+  `u` 0..1 across the band, `v = arc / 0.6 m`; the 512² `road_tactile` cell
+  carries the blister domes. `net_x` + one 3.2 m zone: 8 tactile tris.
+- **Road-tile atlas (`src/road_tile.blood`).** `ROAD_LANE_{ASPHALT, APRON,
+  GUTTER, KERB, TACTILE, PAINT}`, `ROAD_LANE_COUNT 6`,
+  `ROAD_LANE_CELL 512`, `ROAD_KERB_ATLAS_{W 1024,H 512}`; `road_lane_name`,
+  `road_lane_stem`, `road_lane_uv_role`, `RoadLaneTex { lane, w, h, v0, v1,
+  albedo, orm }`; generators `road_lane_asphalt` (wear-baked, same rules as
+  the app road tile), `road_lane_apron` (contrast ×0.35, no wheel/edge grime),
+  `road_lane_gutter`, `road_lane_kerb` (pan rows `0..GUTTER_LANE[1]`, stone
+  joints at each `u` wrap, lip AO), `road_lane_tactile`, `road_lane_paint`
+  (0.4 m stop bar + two 0.5 m zebra bars per 4.4 m cell);
+  `road_atlas_bake(seed, n) -> Vec<RoadLaneTex>`; stats
+  `road_lane_mean_luma` / `road_lane_contrast` (apron ≤ 0.6 × asphalt), PNG
+  views `road_lane_albedo_png` / `road_lane_orm_png`, and
+  `road_atlas_manifest(lanes) -> str` (TSV `file lane w h v0 v1 mean_luma
+  contrast albedo_sha256`). The example writes `tests/fixtures/roads/`
+  (`road_*_albedo.png` / `_orm.png` + `road_atlas_manifest.tsv`, 512², ~1.2 s
+  release); the app copies `road_lane_*` as `road_albedo.png` / `road_orm.png`
+  plus the new lane cells.
+- **Markings are decals.** `MarkingOpts` defaults to `paint_lift_m 0.0`;
+  `road_markings_trimmed` returns `lift_m 0`, `decal = true`,
+  `roles: Vec<MarkingRole>` (one per quad), `strip_decals`, `junction_paints`
+  and `dropped_in_junction`; `MarkingRole { StripDecal, JunctionPaint }` +
+  `marking_role_name`. Stop bars / zebra are `JunctionPaint`, dashes / edge
+  lines `StripDecal`; any quad whose centroid falls inside a junction polygon
+  is dropped (baked apron paint replaces it). The lifted path
+  (`ROAD_PAINT_LIFT_M`) is retired.
+- **Wear normal.** `road_wear_apply_normal(sample, normal, strength) -> [f64;3]`
+  — wheel polish flattens the normal (tangent ×(1−0.55·strength·wheel)), kerb /
+  gutter grime roughens it (× (1+0.80·strength·(kerb+gutter))), renormalised.
+- **Kerb tri budgets** (unchanged geometry from v0.8.0): 8 columns / 4 quads
+  per station → 824 tris / 832 verts per 100 m straight; `net_x` closed loop
+  2,240 kerb tris / 2,240 verts, 1,120 sidewalk tris; the tactile strip only
+  exists inside dropped runs.
+
+**Junction surface — `drape_polygon_mesh(hf, ring_xz, lift_m, uv_tile_m) -> DrapedPoly`, `junction_surface_mesh(junctions, hf, lift_m, uv_tile_m, paint: bool) -> DrapedPoly`.**
 Ear-clip triangulation of a simple ring (collinear boundary points dropped,
 closing duplicate dropped, CW or CCW input normalised to CCW, zero-area ring →
-empty), one vertex per ring vertex at `height_at + lift_m`, `normal_at`,
-world uv `(x, z) / uv_tile_m`, triangles wound +Y (CCW ear-clip triangles
-reversed). `DrapedPoly { positions, normals, uvs, indices, tris, verts, bounds,
-parts, ring_verts }`; `junction_surface_mesh` concatenates every junction ring
+empty), one vertex per ring vertex at `height_at + lift_m`, `normal_at`;
+**v0.9.0 UVs:** `apron_strip_uvs` per junction (the clean apron lane,
+u 0.15–0.85) or, with `paint = true`, `junction_paint_uvs` (u 0–1 across the
+approach, `v = frac(along / JUNCTION_PAINT_V_TILE_M 4.4 m)` into the road tile's
+junction-paint cell — stop bar + zebra bars baked into the apron material, no
+geometry inside a junction polygon). `DrapedPoly` gains `paint: bool`.
+Triangles are wound +Y (CCW ear-clip triangles reversed). `DrapedPoly {
+positions, normals, uvs, indices, tris, verts, bounds,
+parts, ring_verts, paint }`; `junction_surface_mesh` concatenates every junction ring
 (`parts` = junction count; X = 5 parts, 78 tris, 88 verts = 26 centre + 4 × 13
 caps). Kerb returns along the junction boundary are the kerb mesh's arc
 segments (`trimmed_kerb_sidewalk`); the junction surface is asphalt only.
@@ -1326,14 +1452,23 @@ terrain.density_set_grid(mut dp, move grid)
   probe (pinned junction/cluster/strip/kerb/marking counts, jj/sj overlap ≤
   gates = 0, loop trim 0, seam counts; §Real-site probe table in
   `tests/fixtures/NOTES.md`).
+- `tests/roads_v9_tests.blood` — **8 v0.9.0 tests**: kerb arc-length UVs
+  (perimeter fractions, monotone u/v, Legacy geometry identity), road atlas
+  (lanes, apron contrast ≤ 0.6 × asphalt, gutter row in the manifest + fixture
+  PNG, stone-joint seam, determinism), dropped kerbs (flush 0.0 m lip, 1.75 m
+  ramp pins, 0.6 m tactile strip), decal markings (lift 0, roles/counts, no
+  quad inside a junction polygon, zebra stays outside), wear normal stats,
+  nested `DemPatch` sampling + priority + ties, corner-fan paver remap
+  (per-column arc on arcs, equal increments on straights) and junction
+  apron/paint UVs.
 - Fresh workspace copy verification: `blood check .` ok;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test . --release` → **84/84 passed**
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --release` → **92/92 passed**
   (59 `terrain_tests` + 20 `roads_network_tests` + 5
-  `roads_clustered_tests`; v0.8.0).
+  `roads_clustered_tests` + 8 `roads_v9_tests`; v0.9.0).
 
 ## Known issues
 
-See `docs/known-issues.md` (KI-1..KI-45): analytic erosion approximation,
+See `docs/known-issues.md` (KI-1..KI-49): analytic erosion approximation,
 texture memory/bake cost, polar-ring pinch handling, uniform Catmull-Rom road
 overshoot, simple markings, visual residuals from the v0.1 sheet review,
 DEM-grid cell/fixture limits, no DEM erosion, ORM/detail limits, ribbon
@@ -1381,4 +1516,17 @@ exact polygon subtraction — 492 of 79,810 res sidewalk triangles still touch
 road/junction; the SW-corner paver tongue is removed in geometry, vision
 confirmation deferred to the A2.4 re-capture) and KI-45 (apron/strip wear
 v-phase mismatch: apron v = along/32 m from the trim, strip v is world-anchored
-x/z / 8, so the wear noise phase jumps at the seam).**
+|x/z / 8, so the wear noise phase jumps at the seam).**
+**v0.9.0 adds KI-46 (kerb arc-length UV limits: `u` wraps at each 1.0 m joint,
+a closed loop's seam repeats the joint; `v` is recomputed from the local
+dropped height, so a ramp cross-section compresses the stone band), KI-47
+(dropped-kerb tactile strip: emitted per contiguous dropped run at the 2 m kerb
+station spacing — a run shorter than ~4 m can produce a single quad or none;
+ramps shorter than a station are sampled, not tessellated), KI-48 (road-tile
+atlas limits: apron contrast floor is procedural, the app's scanned base may
+differ; junction paint is one 4.4 m cell phase-locked to the widest approach, so
+skewed aprons shear the zebra bars; paint quads inside a junction are dropped,
+never re-projected) and KI-49 (nested `DemPatch`: patches are sampled by their
+own placement and priority; no blending/feathering at a patch edge and no
+heightfield-resample helper for patches yet — Wave 16 3DEP/CHMv1 data).**
+

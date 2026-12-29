@@ -1,0 +1,561 @@
+/// v0.9.0 (Wave 15 Phase C.2) tests: kerb arc-length UVs + stone-joint lane,
+/// gutter band, dropped-kerb ramp/tactile pins, apron-lane low contrast,
+/// decal markings (lift 0, no crossing quad inside a junction), wear normal,
+/// nested `DemPatch` sampling, corner-fan paver remap and baked junction paint.
+namespace terrain
+
+// ---------------------------------------------------------------- helpers
+
+priv fn v9_ok(a: f64, b: f64, eps: f64) -> bool {
+    let d = std.f64.abs(a - b)
+    if d != d { false } else { d <= eps }
+}
+
+priv fn v9_fnv_u8(xs: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < xs.len() {
+        h = h ^ xs[i].to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    h
+}
+
+priv fn v9_fnv_f32(xs: [f32]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < xs.len() {
+        h = h ^ std.f32.to_bits(xs[i]).to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    h
+}
+
+/// Rolling synthetic heightfield over ±120 m (same as the road tests).
+priv fn v9_nhf() -> Heightfield {
+    let n = 129u64
+    let half = 120.0
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = -half + cell * iz.to_f64()
+        let ix = 0u64
+        while ix < n {
+            let x = -half + cell * ix.to_f64()
+            let h = 10.0 + 0.035 * x + 0.012 * z + 1.6 * std.f64.sin(0.05 * x) * std.f64.cos(0.043 * z)
+            hs.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    match heightfield_from_dem(hs, 0.0, 0.0, half, n) {
+        .Some(v) => v,
+        .None => heightfield_new(HeightParams.default(), 0.0, 0.0, 4.0, 2u64),
+    }
+}
+
+priv fn v9_net_x() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(2u64)
+    ways.push(road_way([-60.0, 0.0, 0.0, 0.0, 60.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    ways.push(road_way([0.0, -60.0, 0.0, 0.0, 0.0, 60.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+priv fn v9_net_straight_100() -> RoadNetwork {
+    let ways = Vec.with_capacity<RoadWay>(1u64)
+    ways.push(road_way([0.0, 0.0, 100.0, 0.0], LANE_CLASS_RESIDENTIAL))
+    road_network_from_polylines(ways)
+}
+
+priv fn v9_juncs(net: RoadNetwork) -> Vec<Junction> {
+    junction_polygons(net, JunctionOpts.default())
+}
+
+/// Counts marking triangles with a vertex or centroid inside `ring`.
+priv fn v9_mark_tris_inside(pos: [f32], idx: [u32], ring: [f64]) -> u64 {
+    let bad = 0u64
+    let t = 0u64
+    let nt = idx.len() / 3u64
+    while t < nt {
+        let ia = idx[t * 3u64].to_u64()
+        let ib = idx[t * 3u64 + 1u64].to_u64()
+        let ic = idx[t * 3u64 + 2u64].to_u64()
+        let ax = pos[ia * 3u64].to_f64()
+        let az = pos[ia * 3u64 + 2u64].to_f64()
+        let bx = pos[ib * 3u64].to_f64()
+        let bz = pos[ib * 3u64 + 2u64].to_f64()
+        let cx = pos[ic * 3u64].to_f64()
+        let cz = pos[ic * 3u64 + 2u64].to_f64()
+        let mut_hit = false
+        if ring_contains_xz(ring, ax, az) || ring_contains_xz(ring, bx, bz) || ring_contains_xz(ring, cx, cz) { mut_hit = true }
+        if ring_contains_xz(ring, (ax + bx + cx) / 3.0, (az + bz + cz) / 3.0) { mut_hit = true }
+        if mut_hit { bad += 1u64 }
+        t += 1u64
+    }
+    bad
+}
+
+/// True when every mesh vertex sits at `height_at + y_off`.
+priv fn v9_heights_ok(hf: Heightfield, pos: [f32], y_off: f64, eps: f64) -> bool {
+    let n = pos.len() / 3u64
+    let i = 0u64
+    while i < n {
+        let x = pos[i * 3u64].to_f64()
+        let y = pos[i * 3u64 + 1u64].to_f64()
+        let z = pos[i * 3u64 + 2u64].to_f64()
+        if !v9_ok(y, height_at(hf, x, z) + y_off, eps) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------- tests
+
+test "v0.9.0 kerb UVs: arc-length u = arc / 1 m, v = profile perimeter fraction" {
+    let p = KerbProfile.default()
+    let vf = kerb_profile_v_fractions(p, 0.24, 0.0)
+    // default profile perimeter 0.855 m: pan 0.30, face 0.145, top 0.24, outer 0.17
+    assert v9_ok(vf[0], 0.0, 1.0e-12)
+    assert v9_ok(vf[1], 0.3508771929824561, 1.0e-12)
+    assert v9_ok(vf[2], vf[1], 1.0e-12)
+    assert v9_ok(vf[3], 0.5204678362573099, 1.0e-12)
+    assert v9_ok(vf[4], vf[3], 1.0e-12)
+    assert v9_ok(vf[5], 0.8011695906432748, 1.0e-12)
+    assert v9_ok(vf[6], vf[5], 1.0e-12)
+    assert v9_ok(vf[7], 1.0, 1.0e-12)
+    assert v9_ok(GUTTER_LANE[1], vf[2], 1.0e-12)
+    assert kerb_uv_name(KerbUv.ArcLength) == "arc-length"
+    assert kerb_uv_name(KerbUv.Legacy) == "legacy"
+    assert rn_ok(ROAD_KERB_JOINT_M, 1.0, 1.0e-12)
+    // 10 m straight profile: u = arc / 1.0, monotonically increasing per station
+    let hf = v9_nhf()
+    let pts: [f64; 4] = [-5.0, 0.0, 5.0, 0.0]
+    let m = kerb_profile_mesh(hf, pts, 0.24, p, 0.02, KerbUv.ArcLength)
+    assert m.tris > 0u64 && m.verts % 8u64 == 0u64
+    let nst = m.verts / 8u64
+    let last_u = -1.0
+    let i = 0u64
+    while i < nst {
+        // column 3 (kerb inner face top) carries the station u
+        let u = m.uvs[(i * 8u64 + 3u64) * 2u64].to_f64()
+        assert u > last_u
+        last_u = u
+        let v = m.uvs[(i * 8u64 + 3u64) * 2u64 + 1u64].to_f64()
+        assert v9_ok(v, vf[3], 1.0e-6)
+        i += 1u64
+    }
+    assert v9_ok(last_u, m.length_m / ROAD_KERB_JOINT_M, 1.0e-5)
+    assert last_u > 9.5
+    // v in [0, 1] and monotone across the 8 columns of every station
+    let s = 0u64
+    while s < nst {
+        let c = 0u64
+        while c < 8u64 {
+            let v = m.uvs[(s * 8u64 + c) * 2u64 + 1u64].to_f64()
+            assert v >= -1.0e-6 && v <= 1.0 + 1.0e-6
+            if c > 0u64 {
+                let vp = m.uvs[(s * 8u64 + c - 1u64) * 2u64 + 1u64].to_f64()
+                assert v >= vp - 1.0e-9
+            }
+            c += 1u64
+        }
+        s += 1u64
+    }
+    // geometry is identical to Legacy (only UVs differ)
+    let l = kerb_profile_mesh(hf, pts, 0.24, p, 0.02, KerbUv.Legacy)
+    assert v9_fnv_f32(m.positions.view_of()) == v9_fnv_f32(l.positions.view_of())
+    assert v9_fnv_f32(m.normals.view_of()) == v9_fnv_f32(l.normals.view_of())
+    assert v9_fnv_f32(m.uvs.view_of()) != v9_fnv_f32(l.uvs.view_of())
+}
+
+test "v0.9.0 road atlas: gutter band in manifest, apron low-contrast, tactile + paint cells" {
+    let n = 96u64
+    let lanes = road_atlas_bake(4242u64, n)
+    assert lanes.len() == ROAD_LANE_COUNT
+    assert lanes[ROAD_LANE_ASPHALT].lane == ROAD_LANE_ASPHALT
+    assert lanes[ROAD_LANE_APRON].lane == ROAD_LANE_APRON
+    assert lanes[ROAD_LANE_GUTTER].lane == ROAD_LANE_GUTTER
+    assert lanes[ROAD_LANE_KERB].lane == ROAD_LANE_KERB
+    assert lanes[ROAD_LANE_TACTILE].lane == ROAD_LANE_TACTILE
+    assert lanes[ROAD_LANE_PAINT].lane == ROAD_LANE_PAINT
+    assert road_lane_name(ROAD_LANE_GUTTER) == "gutter"
+    assert road_lane_name(ROAD_LANE_APRON) == "apron"
+    assert road_lane_stem(ROAD_LANE_KERB) == "road_kerb"
+    assert road_lane_uv_role(ROAD_LANE_APRON) == ROAD_UV_ROLE_APRON
+    assert road_lane_uv_role(ROAD_LANE_GUTTER) == ROAD_UV_ROLE_GUTTER
+    // apron is the clean low-contrast asphalt lane (<= 0.6 x the asphalt contrast)
+    let c_a = road_lane_contrast(lanes[ROAD_LANE_ASPHALT])
+    let c_p = road_lane_contrast(lanes[ROAD_LANE_APRON])
+    assert c_a > 0.01 && c_p > 0.0
+    assert c_p <= 0.6 * c_a
+    assert v9_ok(road_lane_mean_luma(lanes[ROAD_LANE_APRON]), road_lane_mean_luma(lanes[ROAD_LANE_ASPHALT]), 0.06)
+    // gutter + kerb + tactile + paint cells carry structure
+    assert road_lane_contrast(lanes[ROAD_LANE_GUTTER]) > 0.004
+    assert road_lane_contrast(lanes[ROAD_LANE_TACTILE]) > 0.004
+    assert road_lane_contrast(lanes[ROAD_LANE_PAINT]) > 0.02
+    // kerb stone joint: a dark seam at the u wrap on a stone-band row
+    let kt = lanes[ROAD_LANE_KERB]
+    assert kt.w == n && kt.h == n
+    let row = (0.72 * n.to_f64()).to_u64()
+    let seam = kt.albedo[(row * kt.w + 0u64) * 4u64].to_f64() / 255.0
+    let face = kt.albedo[(row * kt.w + kt.w / 2u64) * 4u64].to_f64() / 255.0
+    assert face > seam + 0.03
+    // pan rows (v < GUTTER_LANE[1]) come from the gutter lane
+    let pan_row = (0.10 * n.to_f64()).to_u64()
+    let pan = kt.albedo[(pan_row * kt.w + kt.w / 2u64) * 4u64].to_f64() / 255.0
+    assert pan > 0.0 && pan < 1.0
+    // manifest lists every lane; the gutter band constant matches the kerb profile
+    let mf = road_atlas_manifest(lanes.view_of())
+    assert mf.len() > 0u64
+    assert v9_contains(mf, "road_gutter_albedo.png\tgutter")
+    assert v9_contains(mf, "road_apron_albedo.png\tapron")
+    assert v9_contains(mf, "road_kerb_albedo.png\tkerb")
+    assert v9_contains(mf, "road_tactile_albedo.png\ttactile")
+    assert v9_ok(GUTTER_LANE[1], kerb_profile_v_fractions(KerbProfile.default(), 0.24, 0.0)[2], 1.0e-12)
+    // baked PNGs exist on disk and the manifest carries the gutter row
+    provide { std.sys.Host } {
+        let txt = std.sys.Fs.read_text("tests/fixtures/roads/road_atlas_manifest.tsv".clone())?
+        assert v9_contains(txt, "gutter")
+        assert v9_contains(txt, "apron")
+        let png = std.sys.Fs.read("tests/fixtures/roads/road_gutter_albedo.png".clone())?
+        assert png.len() > 0u64
+    }
+    // deterministic
+    let lanes2 = road_atlas_bake(4242u64, n)
+    assert v9_fnv_u8(lanes[ROAD_LANE_ASPHALT].albedo.view_of()) == v9_fnv_u8(lanes2[ROAD_LANE_ASPHALT].albedo.view_of())
+    assert v9_fnv_u8(lanes[ROAD_LANE_KERB].orm.view_of()) == v9_fnv_u8(lanes2[ROAD_LANE_KERB].orm.view_of())
+}
+
+priv fn v9_contains(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    let hn = hb.len()
+    let nn = nb.len()
+    if nn == 0u64 || nn > hn { return false }
+    let i = 0u64
+    while i + nn <= hn {
+        let j = 0u64
+        let mut_eq = true
+        while j < nn && mut_eq {
+            if hb[i + j] != nb[j] { mut_eq = false }
+            j += 1u64
+        }
+        if mut_eq { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "v0.9.0 dropped kerbs: flush 0.0 m lip, 1.75 m ramp blend, 0.6 m tactile strip" {
+    let hf = v9_nhf()
+    let net = v9_net_x()
+    let js = v9_juncs(net)
+    assert v9_ok(TACTILE_W_M, 0.6, 1.0e-12)
+    assert v9_ok(KERB_DROPPED_HEIGHT_M, 0.0, 1.0e-12)
+    assert DROPPED_RAMP_M >= 1.5 && DROPPED_RAMP_M <= 2.0
+    let opts = KerbSidewalkOpts.default()
+    assert v9_ok(opts.dropped_height_m, 0.0, 1.0e-12)
+    assert v9_ok(opts.dropped_ramp_m, DROPPED_RAMP_M, 1.0e-12)
+    kerb_opts_add_zone(mut opts, 30.0, 3.5, 3.2)
+    let ks = trimmed_kerb_sidewalk(hf, net, js, opts)
+    assert ks.dropped_kerbs == 1u64
+    assert ks.tactile_zones == 1u64
+    assert ks.tactile.tris > 0u64 && ks.tactile.verts > 0u64
+    assert v9_ok(ks.tactile.width_m, TACTILE_W_M, 1.0e-12)
+    // every tactile vertex sits on the sidewalk surface (lift + local kerb height)
+    let n = ks.tactile.verts
+    assert n % 2u64 == 0u64
+    let i = 0u64
+    while i < n {
+        let x = ks.tactile.positions[i * 3u64].to_f64()
+        let y = ks.tactile.positions[i * 3u64 + 1u64].to_f64()
+        let z = ks.tactile.positions[i * 3u64 + 2u64].to_f64()
+        let rel = y - height_at(hf, x, z) - 0.02
+        assert rel >= -1.0e-3 && rel <= 0.15 + 1.0e-3
+        // u is the across-strip coordinate (0 inner, 1 outer)
+        let u = ks.tactile.uvs[i * 2u64].to_f64()
+        assert v9_ok(u, if i % 2u64 == 0u64 { 0.0 } else { 1.0 }, 1.0e-6)
+        i += 1u64
+    }
+    // each station pair is one TACTILE_W_M-wide band
+    let s = 0u64
+    while s + 1u64 < n {
+        let ax = ks.tactile.positions[s * 3u64].to_f64()
+        let az = ks.tactile.positions[s * 3u64 + 2u64].to_f64()
+        let bx = ks.tactile.positions[(s + 1u64) * 3u64].to_f64()
+        let bz = ks.tactile.positions[(s + 1u64) * 3u64 + 2u64].to_f64()
+        let d = std.f64.sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az))
+        assert v9_ok(d, TACTILE_W_M, 0.02)
+        s += 2u64
+    }
+    // tactile v follows its own arc length (>= 0, non-decreasing per station)
+    let last_v = -1.0
+    let q = 0u64
+    while q < n {
+        let v = ks.tactile.uvs[q * 2u64 + 1u64].to_f64()
+        assert v >= 0.0 && v >= last_v - 1.0e-9
+        last_v = v
+        q += 2u64
+    }
+    // no zone -> no tactile geometry
+    let kn = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
+    assert kn.tactile_zones == 0u64 && kn.tactile.tris == 0u64
+}
+
+test "v0.9.0 markings: decal quads lift 0, roles counted, no crossing quad inside a junction" {
+    let hf = v9_nhf()
+    let nx = v9_net_x()
+    let jx = v9_juncs(nx)
+    let mx = road_markings_trimmed(hf, nx, jx, MarkingOpts.default())
+    assert mx.decal == true
+    assert v9_ok(mx.lift_m, 0.0, 1.0e-12)
+    assert v9_ok(MarkingOpts.default().paint_lift_m, 0.0, 1.0e-12)
+    // paint rests on the road strip surface (surface lift 0.02, zero paint lift)
+    assert v9_heights_ok(hf, mx.positions.view_of(), 0.02, 2.0e-4)
+    assert mx.roles.len() == mx.verts / 4u64
+    assert mx.strip_decals + mx.junction_paints == mx.roles.len()
+    assert mx.junction_paints == mx.stop_bars
+    assert mx.strip_decals > 0u64
+    assert marking_role_name(MarkingRole.StripDecal) == "strip-decal"
+    assert marking_role_name(MarkingRole.JunctionPaint) == "junction-paint"
+    // stop bars are junction paint; dashes/edge lines are strip decals
+    let q = 0u64
+    while q < jx.len() {
+        assert v9_mark_tris_inside(mx.positions.view_of(), mx.indices.view_of(), jx[q].ring_xz.view_of()) == 0u64
+        q += 1u64
+    }
+    // zebra crossing request: bars stay outside every junction polygon
+    let mz = MarkingOpts.default()
+    marking_opts_add_zebra(mut mz, 1u64, true)
+    marking_opts_add_zebra(mut mz, 0u64, false)
+    let mzk = road_markings_trimmed(hf, nx, jx, mz)
+    assert mzk.zebra_bars == 8u64 && mzk.junction_paints >= mzk.stop_bars
+    assert mzk.decal == true && v9_ok(mzk.lift_m, 0.0, 1.0e-12)
+    assert v9_heights_ok(hf, mzk.positions.view_of(), 0.02, 2.0e-4)
+    let r = 0u64
+    while r < jx.len() {
+        assert v9_mark_tris_inside(mzk.positions.view_of(), mzk.indices.view_of(), jx[r].ring_xz.view_of()) == 0u64
+        r += 1u64
+    }
+    // roles are exactly the two decal kinds
+    let k = 0u64
+    while k < mx.roles.len() {
+        match mx.roles[k] {
+            .StripDecal => {},
+            .JunctionPaint => {},
+        }
+        k += 1u64
+    }
+    // GUTTER role maps to its own mode
+    assert apron_uv_mode_name(apron_uv_mode(ROAD_UV_ROLE_GUTTER)) == "gutter-band"
+}
+
+test "v0.9.0 wear normal: wheel polish flattens, kerb/gutter roughens, unit length" {
+    let w = road_wear_for(8.0, 32.0, 4242u64)
+    let wheel = road_wear_at(w, 0.20625, 2.0)
+    let kerb = road_wear_at(w, 0.002, 2.0)
+    assert wheel.wheel > 0.4
+    assert kerb.kerb > 0.2
+    let n: [f64; 3] = [0.6, 0.8, 0.0]
+    let nw = road_wear_apply_normal(wheel, n, 1.0)
+    let nk = road_wear_apply_normal(kerb, n, 1.0)
+    let lw = std.f64.sqrt(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2])
+    let lk = std.f64.sqrt(nk[0] * nk[0] + nk[1] * nk[1] + nk[2] * nk[2])
+    assert v9_ok(lw, 1.0, 1.0e-9)
+    assert v9_ok(lk, 1.0, 1.0e-9)
+    // wheel polish pulls the normal toward +Y (smaller tangent deviation)
+    assert std.f64.abs(nw[0]) + std.f64.abs(nw[2]) < std.f64.abs(n[0]) + std.f64.abs(n[2])
+    // kerb/gutter grime increases the tangent deviation
+    assert std.f64.abs(nk[0]) + std.f64.abs(nk[2]) > std.f64.abs(n[0]) + std.f64.abs(n[2])
+    // zero strength is a renormalised identity
+    let n0 = road_wear_apply_normal(kerb, n, 0.0)
+    assert v9_ok(n0[0], n[0], 1.0e-9) && v9_ok(n0[1], n[1], 1.0e-9) && v9_ok(n0[2], n[2], 1.0e-9)
+    // degenerate input falls back to +Y
+    let nd = road_wear_apply_normal(wheel, [0.0, 0.0, 0.0], 1.0)
+    assert v9_ok(nd[1], 1.0, 1.0e-12)
+    // deterministic
+    let nw2 = road_wear_apply_normal(wheel, n, 1.0)
+    assert nw[0] == nw2[0] && nw[1] == nw2[1] && nw[2] == nw2[2]
+}
+
+test "v0.9.0 nested DemPatch: 1 m patch over the 10 m base grid; priority wins" {
+    // base: 11x11 nodes, 10 m cells over 0..100 m, h = 100 + ix + iz
+    let bw = 11u64
+    let bh = 11u64
+    let base_h = Vec.with_capacity<f32>(bw * bh)
+    let bz = 0u64
+    while bz < bh {
+        let bx = 0u64
+        while bx < bw {
+            base_h.push((100u64 + bx + bz).to_f64().to_f32())
+            bx += 1u64
+        }
+        bz += 1u64
+    }
+    let base = DemGrid { w: bw, h: bh, origin_x: 0.0, origin_z: 0.0, cell_m: 10.0, heights: base_h }
+    assert dem_grid_valid(base)
+    assert v9_ok(dem_grid_sample_at(base, 50.0, 50.0), 110.0, 1.0e-6)
+    assert v9_ok(dem_grid_sample_at(base, 10.0, 10.0), 102.0, 1.0e-6)
+    // patch: 21x21 nodes, 1 m cells over 40..60 m, h = 200 + 0.5 ix
+    let pw = 21u64
+    let ph = 21u64
+    let ph_h = Vec.with_capacity<f32>(pw * ph)
+    let pz = 0u64
+    while pz < ph {
+        let px = 0u64
+        while px < pw {
+            ph_h.push((200.0 + 0.5 * px.to_f64()).to_f32())
+            px += 1u64
+        }
+        pz += 1u64
+    }
+    let patch = DemPatch {
+        grid: DemGrid { w: pw, h: ph, origin_x: 40.0, origin_z: 40.0, cell_m: 1.0, heights: ph_h },
+        origin_x: 40.0,
+        origin_z: 40.0,
+        cell_m: 1.0,
+        priority: 1u64,
+    }
+    assert dem_patch_valid(patch)
+    assert dem_patch_covers(patch, 50.0, 50.0)
+    assert !dem_patch_covers(patch, 30.0, 30.0)
+    let patches = Vec.with_capacity<DemPatch>(2u64)
+    patches.push(patch.clone())
+    match dem_patch_sample(patches.view_of(), 50.0, 50.0) {
+        .Some(v) => { assert v9_ok(v, 205.0, 1.0e-6) },
+        .None => { assert false },
+    }
+    match dem_patch_sample(patches.view_of(), 10.0, 10.0) {
+        .Some(_v) => { assert false },
+        .None => {},
+    }
+    assert v9_ok(dem_grid_sample_nested(base, patches.view_of(), 50.0, 50.0), 205.0, 1.0e-6)
+    assert v9_ok(dem_grid_sample_nested(base, patches.view_of(), 10.0, 10.0), 102.0, 1.0e-6)
+    // second, higher-priority patch over 45..55 m (11x11 @ 1 m, h = 300)
+    let hw = 11u64
+    let hh = 11u64
+    let high_h = Vec.with_capacity<f32>(hw * hh)
+    let hz = 0u64
+    while hz < hh {
+        let hx = 0u64
+        while hx < hw {
+            high_h.push(300.0f32)
+            hx += 1u64
+        }
+        hz += 1u64
+    }
+    patches.push(DemPatch {
+        grid: DemGrid { w: hw, h: hh, origin_x: 45.0, origin_z: 45.0, cell_m: 1.0, heights: high_h.clone() },
+        origin_x: 45.0,
+        origin_z: 45.0,
+        cell_m: 1.0,
+        priority: 5u64,
+    })
+    assert v9_ok(dem_grid_sample_nested(base, patches.view_of(), 50.0, 50.0), 300.0, 1.0e-6)
+    // only the base patch covers 42,42
+    assert v9_ok(dem_grid_sample_nested(base, patches.view_of(), 42.0, 42.0), 201.0, 1.0e-6)
+    // equal priority keeps the first (lower index) patch: rebuild with equal priority
+    let tie = Vec.with_capacity<DemPatch>(2u64)
+    tie.push(patch)
+    tie.push(DemPatch {
+        grid: DemGrid { w: hw, h: hh, origin_x: 45.0, origin_z: 45.0, cell_m: 1.0, heights: high_h.clone() },
+        origin_x: 45.0,
+        origin_z: 45.0,
+        cell_m: 1.0,
+        priority: 1u64,
+    })
+    assert v9_ok(dem_patch_sample(tie.view_of(), 50.0, 50.0) ?? -1.0, 205.0, 1.0e-6)
+}
+
+test "v0.9.0 corner-fan paver remap: per-column arc v on fillet arcs, equal on straights" {
+    let hf = v9_nhf()
+    let net = v9_net_x()
+    let js = v9_juncs(net)
+    let o = KerbSidewalkOpts.default()
+    o.clip_over_carriageway = false
+    o.face_road_fix = false
+    let ks = trimmed_kerb_sidewalk(hf, net, js, o)
+    assert ks.sidewalk.verts % 3u64 == 0u64
+    // unclipped sidewalk verts are station triples (inner, crown, outer);
+    // on the four fillet arcs the outer column's arc (and v) is longer.
+    let differing = 0u64
+    let max0 = 0.0
+    let max2 = 0.0
+    let stations = ks.sidewalk.verts / 3u64
+    let s = 0u64
+    while s < stations {
+        let u0 = ks.sidewalk.uvs[s * 6u64].to_f64()
+        let u2 = ks.sidewalk.uvs[s * 6u64 + 4u64].to_f64()
+        let v0 = ks.sidewalk.uvs[s * 6u64 + 1u64].to_f64()
+        let v2 = ks.sidewalk.uvs[s * 6u64 + 5u64].to_f64()
+        assert v9_ok(u0, 0.0, 1.0e-9) && v9_ok(u2, 1.0, 1.0e-9)
+        if v2 - v0 > 1.0e-4 { differing += 1u64 }
+        if v0 > max0 { max0 = v0 }
+        if v2 > max2 { max2 = v2 }
+        s += 1u64
+    }
+    assert differing >= 4u64
+    assert max2 > max0 + 1.0e-3
+    // straight run: both columns advance by the same per-station arc (no warp)
+    let ns = v9_net_straight_100()
+    let kss = trimmed_kerb_sidewalk(hf, ns, v9_juncs(ns), KerbSidewalkOpts.default())
+    let nst = kss.sidewalk.verts / 3u64
+    let compared = 0u64
+    let t = 0u64
+    while t + 1u64 < nst {
+        let z0 = kss.sidewalk.positions[t * 9u64 + 2u64].to_f64()
+        let z1 = kss.sidewalk.positions[(t + 1u64) * 9u64 + 2u64].to_f64()
+        let x0 = kss.sidewalk.positions[t * 9u64].to_f64()
+        let x1 = kss.sidewalk.positions[(t + 1u64) * 9u64].to_f64()
+        // only consecutive stations on the straight run (away from the end caps)
+        if std.f64.abs(z0) > 3.4 && std.f64.abs(z1) > 3.4 && x0 > 20.0 && x0 < 80.0 && x1 > 20.0 && x1 < 80.0 {
+            let a0 = kss.sidewalk.uvs[t * 6u64 + 1u64].to_f64()
+            let a1 = kss.sidewalk.uvs[(t + 1u64) * 6u64 + 1u64].to_f64()
+            let c0 = kss.sidewalk.uvs[t * 6u64 + 5u64].to_f64()
+            let c1 = kss.sidewalk.uvs[(t + 1u64) * 6u64 + 5u64].to_f64()
+            assert v9_ok(a1 - a0, c1 - c0, 1.0e-4)
+            compared += 1u64
+        }
+        t += 1u64
+    }
+    assert compared >= 8u64
+}
+
+test "v0.9.0 junction apron + baked paint UVs: apron lane band, paint cell, deterministic" {
+    let hf = v9_nhf()
+    let nx = v9_net_x()
+    let jx = v9_juncs(nx)
+    let jt = junction_surface_mesh(jx, hf, 0.02, 8.0, false)
+    assert jt.paint == false
+    assert jt.verts > 0u64 && jt.tris == 78u64
+    let i = 0u64
+    while i < jt.verts {
+        let u = jt.uvs[i * 2u64].to_f64()
+        assert u >= APRON_UV_U_MIN - 1.0e-6 && u <= APRON_UV_U_MAX + 1.0e-6
+        i += 1u64
+    }
+    let jp = junction_surface_mesh(jx, hf, 0.02, 8.0, true)
+    assert jp.paint == true
+    assert jp.verts == jt.verts && jp.tris == jt.tris
+    let q = 0u64
+    while q < jp.verts {
+        let u = jp.uvs[q * 2u64].to_f64()
+        let v = jp.uvs[q * 2u64 + 1u64].to_f64()
+        assert u >= 0.0 && u <= 1.0
+        assert v >= 0.0 && v < 1.0
+        q += 1u64
+    }
+    // deterministic + role mapping
+    let jt2 = junction_surface_mesh(v9_juncs(v9_net_x()), hf, 0.02, 8.0, false)
+    assert v9_fnv_f32(jt.uvs.view_of()) == v9_fnv_f32(jt2.uvs.view_of())
+    assert apron_uv_mode_name(apron_uv_mode(ROAD_UV_ROLE_LANE)) == "lane-relative"
+    assert apron_uv_mode_name(apron_uv_mode(ROAD_UV_ROLE_APRON)) == "planar-apron"
+    assert v9_ok(JUNCTION_PAINT_V_TILE_M, 4.4, 1.0e-12)
+    // a plain draped polygon carries paint = false
+    let sq: [f64; 8] = [0.0, 0.0, 0.0, 8.0, 8.0, 8.0, 8.0, 0.0]
+    let p = drape_polygon_mesh(hf, sq, 0.02, 8.0)
+    assert p.paint == false
+}

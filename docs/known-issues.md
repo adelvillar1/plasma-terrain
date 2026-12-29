@@ -1,12 +1,18 @@
-# Known issues — terrain v0.8.0
+# Known issues — terrain v0.9.0
 
 ## Burn-down status (2026-12-29)
 
-45 KI rows (KI-1..KI-45) — 2 fixed (KI-33, KI-34), 0 open, 43 accepted/documented
-(KI-37 kept/accepted with the Phase 2 diagnosis). Version v0.8.0 (Blood 0.0.19,
+49 KI rows (KI-1..KI-49) — 2 fixed (KI-33, KI-34), 0 open, 47 accepted/documented
+(KI-37 kept/accepted with the Phase 2 diagnosis). Version v0.9.0 (Blood 0.0.19,
 macOS arm64); evidence: fresh workspace copy `blood check .` ok,
-`BLOOD_NO_VERDICT_CACHE=1 blood test . --release` **84/84 passed**, probe tables
-and pinned hashes in `tests/fixtures/NOTES.md`. v0.8.0 is Wave 14B A2.1 (spike
+`BLOOD_NO_VERDICT_CACHE=1 blood test . --release` **92/92 passed**, probe tables
+and pinned hashes in `tests/fixtures/NOTES.md`. v0.9.0 is Wave 15 Phase C.2:
+**kerb arc-length UVs** (`KerbUv.ArcLength`, u = arc/1 m, v = profile perimeter
+fraction), **gutter lane + lip AO**, **corner-fan paver remap**, **dropped-kerb
+redesign** (flush 0.0 m lip, 1.75 m ramp, 0.6 m tactile strip), **road-tile
+atlas lanes** (asphalt / apron / gutter / kerb stone-joint / tactile / junction
+paint, PNG + manifest), **decal markings** (lift 0, no quad inside a junction),
+**wear normal** and the **nested `DemPatch`** contract. v0.8.0 is Wave 14B A2.1 (spike
 0T): **8-column kerb profile** (0.30 m gutter pan 5 mm above the asphalt +
 0.15 m kerbstone, dropped kerbs at crossings; res kerb 122,154 → 162,872 tris,
 site +40,718 / +4.9 %), **planar per-apron UVs** (widest approach frame,
@@ -715,3 +721,40 @@ kept as the v0.5.0 geometry-compatible entry; legacy `drape_road` /
   strips, aprons and junction surfaces (a bake-path contract change), so the
   seam discontinuity is documented rather than patched in v0.8.0; it is low
   visibility at capture scale (0T) but visible in a 3 m close-up.
+- **KI-46 — Kerb arc-length UV limits (v0.9.0; accepted).** `KerbUv.ArcLength`
+  maps `u = arc_length / ROAD_KERB_JOINT_M (1.0 m)` and `v` to the profile
+  perimeter fraction (`kerb_profile_v_fractions`). Consequences: one stone
+  joint repeats at every `u` wrap, so a closed kerb loop repeats the joint at
+  its seam rather than aligning a whole number of stones; `v` is recomputed
+  from the local dropped height, so a ramp cross-section compresses the
+  kerbstone band and the pan/face boundary is not at a constant `v` (the
+  `GUTTER_LANE` constant is the raised-profile band; consumers sampling the
+  pan should clamp to `v < GUTTER_LANE[1]`). Geometry (positions/normals) is
+  unchanged from v0.8.0 — only UVs differ, pinned in
+  `tests/roads_v9_tests.blood`.
+- **KI-47 — Dropped-kerb tactile strip follows the 2 m kerb station spacing
+  (v0.9.0; accepted).** `KerbSidewalkMesh.tactile` is emitted per contiguous
+  run where the kerb height is below full (flat lip + both ramps) at the same
+  stations as the kerb profile; a dropped run shorter than ~4 m produces one
+  quad or none, and the ramp is sampled by stations rather than tessellated
+  into its own strip. `DROPPED_RAMP_M 1.75` is a linear blend
+  (`dropped_kerb_height`), not a smooth curve. Tactile `u` is 0..1 across
+  `TACTILE_W_M 0.6 m`; `v = arc / 0.6 m` from the chain start. `net_x` + one
+  3.2 m zone = 8 tris.
+- **KI-48 — Road-tile atlas / junction-paint limits (v0.9.0; accepted).** The
+  baked atlas lanes are procedural in the library (`road_lane_*`); the app
+  re-bakes its scanned asphalt base, so the measured apron/asphalt contrast
+  ratio here (0.004 / 0.032 ≈ 0.13) is a reference, not the shipped number.
+  `junction_paint_uvs` projects onto the widest-approach frame with one 4.4 m
+  `v` period, so a skewed apron shears the zebra bars and the stop-bar band
+  is phase-locked to the trim; paint quads whose centroid falls inside a
+  junction polygon are dropped (`dropped_in_junction`) and replaced by the
+  baked apron paint — they are never re-projected onto the apron.
+- **KI-49 — Nested `DemPatch` contract limits (v0.9.0; accepted).** Patches are
+  sampled by their own placement (`origin_x/origin_z/cell_m`) and the highest
+  `priority` wins (ties: lower index); there is **no feather/blend** at a patch
+  edge, no `heightfield_from_dem_grid` analogue that consumes patches (the
+  Wave 16 3DEP Golden / CHMv1 data path adds it), and a patch whose grid
+  placement disagrees with `grid.origin_*` is legal by construction (the
+  placement fields win). The fixture is a synthetic 1 m patch over a 10 m base
+  grid; real 1 m 3DEP data is Wave 16.

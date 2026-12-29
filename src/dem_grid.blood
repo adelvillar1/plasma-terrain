@@ -55,23 +55,122 @@ pub fn dem_grid_valid(grid: DemGrid) -> bool {
 
 /// Bilinear sample of `grid` at world `(x, z)`, clamped to the grid border.
 priv fn dem_grid_sample(grid: DemGrid, x: f64, z: f64) -> f64 {
-    let w = grid.w
-    let h = grid.h
-    let fx = clamp_f64((x - grid.origin_x) / grid.cell_m, 0.0, (w - 1u64).to_f64())
-    let fz = clamp_f64((z - grid.origin_z) / grid.cell_m, 0.0, (h - 1u64).to_f64())
+    dem_sample_placed(grid.w, grid.h, grid.origin_x, grid.origin_z, grid.cell_m, grid.heights.view_of(), x, z)
+}
+
+/// Bilinear sample of a `w`×`h` height array placed at `(origin_x, origin_z)`
+/// with `cell_m` spacing, clamped to the border. Shared by `DemGrid` and
+/// `DemPatch` sampling.
+priv fn dem_sample_placed(w: u64, h: u64, origin_x: f64, origin_z: f64, cell_m: f64, heights: [f32], x: f64, z: f64) -> f64 {
+    let fx = clamp_f64((x - origin_x) / cell_m, 0.0, (w - 1u64).to_f64())
+    let fz = clamp_f64((z - origin_z) / cell_m, 0.0, (h - 1u64).to_f64())
     let xf = std.f64.floor(fx)
     let zf = std.f64.floor(fz)
     let ix0 = if xf.to_i64() >= (w - 1u64).to_i64() { w - 2u64 } else { xf.to_u64() }
     let iz0 = if zf.to_i64() >= (h - 1u64).to_i64() { h - 2u64 } else { zf.to_u64() }
     let tx = if xf.to_i64() >= (w - 1u64).to_i64() { 1.0 } else { fx - xf }
     let tz = if zf.to_i64() >= (h - 1u64).to_i64() { 1.0 } else { fz - zf }
-    let h00 = grid.heights[iz0 * w + ix0].to_f64()
-    let h10 = grid.heights[iz0 * w + ix0 + 1u64].to_f64()
-    let h01 = grid.heights[(iz0 + 1u64) * w + ix0].to_f64()
-    let h11 = grid.heights[(iz0 + 1u64) * w + ix0 + 1u64].to_f64()
+    let h00 = heights[iz0 * w + ix0].to_f64()
+    let h10 = heights[iz0 * w + ix0 + 1u64].to_f64()
+    let h01 = heights[(iz0 + 1u64) * w + ix0].to_f64()
+    let h11 = heights[(iz0 + 1u64) * w + ix0 + 1u64].to_f64()
     let hx0 = h00 + (h10 - h00) * tx
     let hx1 = h01 + (h11 - h01) * tx
     hx0 + (hx1 - hx0) * tz
+}
+
+/// Public bilinear sample of `grid` at world `(x, z)` (clamped to the grid
+/// border); invalid grids return 0. v0.9.0 exposes the sampler the nested
+/// contract builds on.
+pub fn dem_grid_sample_at(grid: DemGrid, x: f64, z: f64) -> f64 {
+    if !dem_grid_valid(grid) {
+        return 0.0
+    }
+    dem_grid_sample(grid, x, z)
+}
+
+/// **v0.9.0 nested near-patch contract (Wave 15 C.2 item 5).** A high-resolution
+/// DEM patch laid over a region of the base `DemGrid`: `grid` holds the heights
+/// (its own `w`/`h` node counts), while `origin_x`/`origin_z`/`cell_m` place the
+/// patch in world space (they may differ from `grid.origin_*`/`grid.cell_m`).
+/// `priority` breaks ties where patches overlap — the **highest** priority wins
+/// (ties: the lower patch index wins, deterministically). 3DEP Golden 1 m data
+/// is Wave 16 content; the contract and synthetic fixture land here.
+pub struct DemPatch {
+    pub grid: DemGrid,
+    pub origin_x: f64,
+    pub origin_z: f64,
+    pub cell_m: f64,
+    pub priority: u64,
+}
+
+/// True when `p` has a valid height array and a positive finite placement
+/// (`cell_m`, `origin_x`, `origin_z`).
+pub fn dem_patch_valid(p: DemPatch) -> bool {
+    if p.grid.w < 2u64 || p.grid.h < 2u64 || !(p.cell_m > 0.0) {
+        return false
+    }
+    if !std.f64.is_finite(p.cell_m) || !std.f64.is_finite(p.origin_x) || !std.f64.is_finite(p.origin_z) {
+        return false
+    }
+    if p.grid.heights.len() != p.grid.w * p.grid.h {
+        return false
+    }
+    let k = 0u64
+    while k < p.grid.heights.len() {
+        if !std.f32.is_finite(p.grid.heights[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// True when world `(x, z)` lies inside the placed extent of `p` (inclusive
+/// border; half a cell of tolerance so a patch edge node is not lost).
+pub fn dem_patch_covers(p: DemPatch, x: f64, z: f64) -> bool {
+    if !dem_patch_valid(p) {
+        return false
+    }
+    let x0 = p.origin_x
+    let z0 = p.origin_z
+    let x1 = x0 + (p.grid.w - 1u64).to_f64() * p.cell_m
+    let z1 = z0 + (p.grid.h - 1u64).to_f64() * p.cell_m
+    let tol = 0.5 * p.cell_m
+    x >= x0 - tol && x <= x1 + tol && z >= z0 - tol && z <= z1 + tol
+}
+
+/// Samples the highest-priority patch covering `(x, z)`; returns `.None` when
+/// no valid patch covers the point (the caller falls back to the base grid).
+/// Overlap rule: greatest `priority` wins; equal priorities keep the **lower
+/// patch index** (the first in `patches`), so the result is order-deterministic.
+pub fn dem_patch_sample(patches: [DemPatch], x: f64, z: f64) -> Option<f64> {
+    let mut_best: i64 = -1
+    let mut_pri = 0u64
+    let i = 0u64
+    while i < patches.len() {
+        if dem_patch_valid(patches[i]) && dem_patch_covers(patches[i], x, z) {
+            if mut_best < 0i64 || patches[i].priority > mut_pri {
+                mut_best = i.to_i64()
+                mut_pri = patches[i].priority
+            }
+        }
+        i += 1u64
+    }
+    if mut_best < 0i64 {
+        return .None
+    }
+    let bi = mut_best.to_u64()
+    .Some(dem_sample_placed(patches[bi].grid.w, patches[bi].grid.h, patches[bi].origin_x, patches[bi].origin_z, patches[bi].cell_m, patches[bi].grid.heights.view_of(), x, z))
+}
+
+/// Nested sample: the highest-priority covering `DemPatch` if any, else the
+/// base `DemGrid` bilinear sample (see `dem_patch_sample` / `dem_grid_sample_at`).
+pub fn dem_grid_sample_nested(grid: DemGrid, patches: [DemPatch], x: f64, z: f64) -> f64 {
+    match dem_patch_sample(patches, x, z) {
+        .Some(v) => v,
+        .None => dem_grid_sample_at(grid, x, z),
+    }
 }
 
 /// Minimal flat 2×2 heightfield used when a `DemGrid` is invalid.

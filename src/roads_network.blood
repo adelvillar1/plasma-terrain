@@ -2540,6 +2540,7 @@ pub struct DrapedPoly {
     pub bounds: Bounds,
     pub parts: u64,
     pub ring_verts: u64,
+    pub paint: bool,
 }
 
 priv fn rn_cross2(ax: f64, az: f64, bx: f64, bz: f64, cx: f64, cz: f64) -> f64 {
@@ -2721,6 +2722,7 @@ priv fn rn_empty_poly() -> DrapedPoly {
         bounds: Bounds.empty(),
         parts: 0u64,
         ring_verts: 0u64,
+        paint: false,
     }
 }
 
@@ -2826,19 +2828,26 @@ pub fn drape_polygon_mesh(hf: Heightfield, ring_xz: [f64], lift_m: f64, uv_tile_
         bounds: mut_b,
         parts: 1u64,
         ring_verts: mut_n,
+        paint: false,
     }
 }
 
 /// Drapes every junction ring from `junctions` on `hf` (`lift_m` above the
-/// terrain, world-anchored uv tile `uv_tile_m`) and merges them into one mesh
-/// (`parts` = number of junctions, indices offset). The junction surfaces are
-/// asphalt only; kerb returns along the junction boundary are emitted by
-/// `trimmed_kerb_sidewalk`.
+/// terrain) and merges them into one mesh (`parts` = number of junctions,
+/// indices offset). **v0.9.0:** every apron vertex takes the junction's
+/// planar apron UVs (`apron_strip_uvs`, the clean low-contrast apron lane)
+/// instead of a world-XY projection; `paint = true` swaps those for
+/// `junction_paint_uvs` so the road tile's junction-paint cell carries the
+/// zebra/stop-bar paint baked into the apron material (no marking geometry
+/// inside a junction polygon). `paint` is reported on the result. The
+/// junction surfaces are asphalt only; kerb returns along the junction
+/// boundary are emitted by `trimmed_kerb_sidewalk`.
 pub fn junction_surface_mesh(
     junctions: Vec<Junction>,
     hf: Heightfield,
     lift_m: f64,
     uv_tile_m: f64,
+    paint: bool,
 ) -> DrapedPoly {
     let positions = Vec.with_capacity<f32>(0u64)
     let normals = Vec.with_capacity<f32>(0u64)
@@ -2852,6 +2861,14 @@ pub fn junction_surface_mesh(
     let j = 0u64
     while j < junctions.len() {
         let p = drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), lift_m, uv_tile_m)
+        // v0.9.0 apron lane UVs (a clean low-contrast asphalt cell); with
+        // paint = true, junction-paint UVs bake the zebra/stop-bar pattern
+        // into the apron material instead of emitting geometry.
+        let juv = if paint {
+            junction_paint_uvs(junctions[j], p.positions.view_of())
+        } else {
+            apron_strip_uvs(junctions[j], p.positions.view_of())
+        }
         let vbase = positions.len() / 3u64
         let k = 0u64
         while k < p.positions.len() {
@@ -2864,8 +2881,8 @@ pub fn junction_surface_mesh(
             k2 += 1u64
         }
         let k3 = 0u64
-        while k3 < p.uvs.len() {
-            uvs.push(p.uvs[k3])
+        while k3 < juv.len() {
+            uvs.push(juv[k3])
             k3 += 1u64
         }
         let k4 = 0u64
@@ -2900,6 +2917,7 @@ pub fn junction_surface_mesh(
         bounds: mut_b,
         parts: mut_parts,
         ring_verts: mut_ring,
+        paint: paint,
     }
 }
 
@@ -3567,6 +3585,42 @@ pub const KERB_PROFILE_COLUMNS: u64 = 8u64
 /// Profile quad count per station (gutter pan, inner face, kerb top, outer face).
 pub const KERB_PROFILE_QUADS: u64 = 4u64
 
+/// **v0.9.0** stone-joint period (metres) along the kerb face: `KerbUv.ArcLength`
+/// maps `u = arc_length / ROAD_KERB_JOINT_M`, so the road tile's stone-joint
+/// lane repeats one 1.0 m kerbstone per tile with a joint at every `u` wrap.
+pub const ROAD_KERB_JOINT_M: f64 = 1.0
+/// **v0.9.0** dropped-kerb ramp blend length (metres) from the flat dropped lip
+/// back to the full kerb height (1.5–2.0 m band, mid 1.75 m).
+pub const DROPPED_RAMP_M: f64 = 1.75
+/// **v0.9.0** tactile blister strip width (metres) on the sidewalk/ramp at a
+/// dropped kerb (a 0.6 m band inside the kerb edge).
+pub const TACTILE_W_M: f64 = 0.6
+/// **v0.9.0** flush dropped-kerb lip height (metres above the base lift): the
+/// kerbstone drops to 0.0 m at a crossing (was 0.02 m in v0.8.0); the lip
+/// shadow is baked as ORM AO, never extra geometry.
+pub const KERB_DROPPED_HEIGHT_M: f64 = 0.0
+
+/// **v0.9.0** kerb-profile UV mode (`kerb_profile_mesh` /
+/// `trimmed_kerb_sidewalk`). `.Legacy` keeps the v0.8.0 UVs byte-identical
+/// (`u = arc / 8 m`, `v = column / 7`); `.ArcLength` is the shipped v0.9.0
+/// mapping (`u = arc / ROAD_KERB_JOINT_M` 1.0 m, `v = profile perimeter
+/// fraction` 0..1 across the gutter pan → kerb faces → kerb top → buried
+/// outer face). The mesh geometry is identical under both modes; only UVs
+/// differ.
+@derive(Copy, Eq)
+pub enum KerbUv {
+    ArcLength,
+    Legacy,
+}
+
+/// Stable string name of a `KerbUv` mode (`"arc-length"` / `"legacy"`).
+pub fn kerb_uv_name(uv: KerbUv) -> str {
+    match uv {
+        .ArcLength => "arc-length",
+        .Legacy => "legacy",
+    }
+}
+
 /// A dropped-kerb zone (e.g. at a crosswalk): the kerb height is flattened to
 /// `dropped_height_m` within `half_len_m` arc distance of the kerb loop point
 /// nearest `(x, z)`, ramping back to the full kerb height over `dropped_ramp_m`.
@@ -3575,6 +3629,23 @@ pub struct DroppedKerb {
     pub x: f64,
     pub z: f64,
     pub half_len_m: f64,
+}
+
+/// **v0.9.0** dropped-kerb height profile at arc distance `arc_m` from the zone
+/// centre: `full_h` outside `half_len_m + ramp_m`, `drop_h` inside
+/// `half_len_m`, and a linear blend between (`drop_h + (full_h − drop_h)·t`).
+/// `ramp_m <= 0` gives a hard step at `half_len_m`. Pure; used by the kerb
+/// builder and pinned by the dropped-kerb ramp test.
+pub fn dropped_kerb_height(arc_m: f64, half_len_m: f64, drop_h: f64, full_h: f64, ramp_m: f64) -> f64 {
+    let d = std.f64.abs(arc_m)
+    let half = if half_len_m > 0.0 { half_len_m } else { 0.0 }
+    if d <= half {
+        return drop_h
+    }
+    if !(ramp_m > 0.0) || d >= half + ramp_m {
+        return full_h
+    }
+    drop_h + (full_h - drop_h) * ((d - half) / ramp_m)
 }
 
 /// v0.8.0 **8-column kerb profile** (spike 0T): a concrete gutter pan on the
@@ -3651,6 +3722,42 @@ pub fn kerb_profile_columns(profile: KerbProfile, kerb_width_m: f64, dropped_hei
     }
 }
 
+/// **v0.9.0** profile perimeter fractions `v` of the 8 kerb columns: each
+/// column's cumulative cross-section length (lateral + rise deltas between
+/// consecutive columns) divided by the total profile perimeter. This is the
+/// `KerbUv.ArcLength` `v` coordinate: `[0, gutter_frac, gutter_frac,
+/// gutter+face, …]`, so the gutter pan occupies `0..gutter_frac` (the
+/// road tile's `GUTTER_LANE`) and the kerbstone faces/top occupy the rest.
+/// The total is > 0 for the default profile (0.855 m); a degenerate profile
+/// (zero kerb width and no rise) returns all zeros except the last = 1.
+pub fn kerb_profile_v_fractions(profile: KerbProfile, kerb_width_m: f64, dropped_height_m: f64) -> [f64; 8] {
+    let c = kerb_profile_columns(profile, kerb_width_m, dropped_height_m)
+    let lens: [f64; 7] = [0.0; 7]
+    let total = 0.0
+    let i = 0u64
+    while i < 7u64 {
+        let dl = c.lateral_m[i + 1u64] - c.lateral_m[i]
+        let dr = c.rise_m[i + 1u64] - c.rise_m[i]
+        let l = std.f64.sqrt(dl * dl + dr * dr)
+        lens[i] = l
+        total += l
+        i += 1u64
+    }
+    let out: [f64; 8] = [0.0; 8]
+    if !(total > 1.0e-9) {
+        out[7] = 1.0
+        return out
+    }
+    let cum = 0.0
+    let k = 0u64
+    while k < 8u64 {
+        out[k] = cum / total
+        if k < 7u64 { cum += lens[k] }
+        k += 1u64
+    }
+    out
+}
+
 /// Kerb + sidewalk options for `trimmed_kerb_sidewalk`. Defaults (v0.8.0):
 /// kerb **0.24 m** wide × **0.15 m** high (`kerb_width_m` clamps to 0.15–0.30,
 /// `kerb_height_m` to 0.02–0.50 — v0.6.0 widened 0.18 → 0.24 so the kerb face
@@ -3688,8 +3795,8 @@ pub fn KerbSidewalkOpts.default() -> KerbSidewalkOpts {
         sidewalk_width_m: 2.0,
         crown_m: 0.02,
         lift_m: 0.02,
-        dropped_height_m: 0.02,
-        dropped_ramp_m: 1.5,
+        dropped_height_m: KERB_DROPPED_HEIGHT_M,
+        dropped_ramp_m: DROPPED_RAMP_M,
         junction_arcs: true,
         zones: Vec.with_capacity<DroppedKerb>(0u64),
         gutter_w_m: KERB_PROFILE_GUTTER_W_M,
@@ -3719,10 +3826,12 @@ pub fn kerb_opts_add_zone(mut opts: KerbSidewalkOpts, x: f64, z: f64, half_len_m
 pub struct KerbSidewalkMesh {
     pub kerb: RibbonMesh,
     pub sidewalk: RibbonMesh,
+    pub tactile: RibbonMesh,
     pub paths: u64,
     pub closed_loops: u64,
     pub corner_arcs: u64,
     pub dropped_kerbs: u64,
+    pub tactile_zones: u64,
     pub kerb_chamfers: u64,
     pub orient_flips: u64,
     pub ribbon_clip_tris: u64,
@@ -3810,6 +3919,27 @@ priv fn rn_reverse_pairs(pts: [f64]) -> Vec<f64> {
     out
 }
 
+/// Cumulative arc length (metres) per vertex of a flat `[x0, z0, ...]`
+/// polyline; `closed` wraps the last→first segment.
+priv fn rn_arc_lengths(pts: [f64], closed: bool) -> Vec<f64> {
+    let n = pts.len() / 2u64
+    let out = Vec.with_capacity<f64>(n)
+    let a = 0.0
+    let i = 0u64
+    while i < n {
+        out.push(a)
+        let has_next = if closed { true } else { i + 1u64 < n }
+        if has_next {
+            let j = (i + 1u64) % n
+            let dx = pts[j * 2u64] - pts[i * 2u64]
+            let dz = pts[j * 2u64 + 1u64] - pts[i * 2u64 + 1u64]
+            a += std.f64.sqrt(dx * dx + dz * dz)
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Spike 0R kerb detail: 0.6 m chamfer on blunt kerb noses — a vertex whose
 /// incoming/outgoing boundary directions turn more than 120 degrees (hairpin
 /// nose) with both adjacent segments at least 1.3 m long is replaced by two
@@ -3872,6 +4002,11 @@ pub const RIBBON_CLIP_CLEARANCE_M: f64 = 0.05
 /// leaves the 2 m station spacing and ~0.9 m arc chords untouched (949 tris
 /// removed on the `chicago_res` fixture).
 pub const KERB_RIBBON_MAX_EDGE_M: f64 = 5.0
+/// **v0.9.0** sidewalk paver tile (metres) for the corner-fan remap: each
+/// sidewalk column takes its own arc length (`v = column_arc / 2.4 m`) so
+/// pavers stay square around fillet arcs instead of shearing with the
+/// centreline arc (the 2.4 m concrete-paver set).
+pub const SIDEWALK_PAVER_TILE_M: f64 = 2.4
 
 /// Result of a ribbon clip (`clip_sidewalk_over_carriageway` /
 /// `clip_ribbon_long_edges`): the compacted mesh + before/after counts and
@@ -4352,6 +4487,7 @@ pub fn kerb_profile_mesh(
     width_m: f64,
     profile: KerbProfile,
     lift_m: f64,
+    uv: KerbUv,
 ) -> RibbonMesh {
     let kw = clamp_f64(width_m, 0.15, 0.30)
     let gutter = clamp_f64(profile.gutter_w_m, 0.0, 0.60)
@@ -4403,6 +4539,7 @@ pub fn kerb_profile_mesh(
     let ginner = rn_offset_loop(pts, -gutter, false)
     let kout = rn_offset_loop(pts, kw, false)
     let vstep: f64 = 1.0 / 7.0
+    let vfrac = kerb_profile_v_fractions(profile, kw, 0.0)
     let arcs = Vec.with_capacity<f64>(n)
     let mut_a = 0.0
     let q = 0u64
@@ -4438,39 +4575,44 @@ pub fn kerb_profile_mesh(
         let n0 = normal_at(hf, p0x, p0z)
         let n1 = normal_at(hf, p1x, p1z)
         let ng = normal_at(hf, pgx, pgz)
-        let u = arcs[q4] / KERB_UV_TILE_M
+        let u = if uv is .ArcLength { arcs[q4] / ROAD_KERB_JOINT_M } else { arcs[q4] / KERB_UV_TILE_M }
+        let vc: [f64; 8] = if uv is .ArcLength {
+            vfrac
+        } else {
+            [0.0, vstep, 2.0 * vstep, 3.0 * vstep, 4.0 * vstep, 5.0 * vstep, 6.0 * vstep, 1.0]
+        }
         // column 0: gutter inner (on the carriageway)
         kpos.push(pgx.to_f32()); kpos.push((gg + lift_m + cols.rise_m[0]).to_f32()); kpos.push(pgz.to_f32())
         knrm.push(ng[0].to_f32()); knrm.push(ng[1].to_f32()); knrm.push(ng[2].to_f32())
-        kuv.push(u.to_f32()); kuv.push(0.0f32)
+        kuv.push(u.to_f32()); kuv.push(vc[0].to_f32())
         // column 1: gutter outer (at the road-edge polyline)
         kpos.push(p0x.to_f32()); kpos.push((g0 + lift_m + cols.rise_m[1]).to_f32()); kpos.push(p0z.to_f32())
         knrm.push(n0[0].to_f32()); knrm.push(n0[1].to_f32()); knrm.push(n0[2].to_f32())
-        kuv.push(u.to_f32()); kuv.push(vstep.to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[1].to_f32())
         // column 2: kerb inner face bottom
         kpos.push(p0x.to_f32()); kpos.push((g0 + lift_m + cols.rise_m[2]).to_f32()); kpos.push(p0z.to_f32())
         knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
-        kuv.push(u.to_f32()); kuv.push((2.0 * vstep).to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[2].to_f32())
         // column 3: kerb inner face top
         kpos.push(p0x.to_f32()); kpos.push((g0 + lift_m + cols.rise_m[3]).to_f32()); kpos.push(p0z.to_f32())
         knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
-        kuv.push(u.to_f32()); kuv.push((3.0 * vstep).to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[3].to_f32())
         // column 4: kerb top inner
         kpos.push(p0x.to_f32()); kpos.push((g0 + lift_m + cols.rise_m[4]).to_f32()); kpos.push(p0z.to_f32())
         knrm.push(n0[0].to_f32()); knrm.push(n0[1].to_f32()); knrm.push(n0[2].to_f32())
-        kuv.push(u.to_f32()); kuv.push((4.0 * vstep).to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[4].to_f32())
         // column 5: kerb top outer
         kpos.push(p1x.to_f32()); kpos.push((g1 + lift_m + cols.rise_m[5]).to_f32()); kpos.push(p1z.to_f32())
         knrm.push(n1[0].to_f32()); knrm.push(n1[1].to_f32()); knrm.push(n1[2].to_f32())
-        kuv.push(u.to_f32()); kuv.push((5.0 * vstep).to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[5].to_f32())
         // column 6: outer face top
         kpos.push(p1x.to_f32()); kpos.push((g1 + lift_m + cols.rise_m[6]).to_f32()); kpos.push(p1z.to_f32())
         knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
-        kuv.push(u.to_f32()); kuv.push((6.0 * vstep).to_f32())
+        kuv.push(u.to_f32()); kuv.push(vc[6].to_f32())
         // column 7: outer face bottom (buried)
         kpos.push(p1x.to_f32()); kpos.push((g1 + lift_m + cols.rise_m[7]).to_f32()); kpos.push(p1z.to_f32())
         knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
-        kuv.push(u.to_f32()); kuv.push(1.0f32)
+        kuv.push(u.to_f32()); kuv.push(vc[7].to_f32())
         mut_kb = rn_bounds_add(mut_kb, pgx, gg + lift_m + cols.rise_m[0], pgz)
         mut_kb = rn_bounds_add(mut_kb, p0x, g0 + lift_m + cols.rise_m[3], p0z)
         mut_kb = rn_bounds_add(mut_kb, p1x, g1 + lift_m + cols.rise_m[5], p1z)
@@ -4874,11 +5016,17 @@ pub fn trimmed_kerb_sidewalk(
     let snrm = Vec.with_capacity<f32>(0u64)
     let suv = Vec.with_capacity<f32>(0u64)
     let sidx = Vec.with_capacity<u32>(0u64)
+    let tpos = Vec.with_capacity<f32>(0u64)
+    let tnrm = Vec.with_capacity<f32>(0u64)
+    let tuv = Vec.with_capacity<f32>(0u64)
+    let tidx = Vec.with_capacity<u32>(0u64)
     let mut_kb = Bounds.empty()
     let mut_sb = Bounds.empty()
+    let mut_tb = Bounds.empty()
     let mut_paths = 0u64
     let mut_loops = 0u64
     let mut_drop = 0u64
+    let mut_tz = 0u64
     let mut_kerb_len = 0.0
     let mut_sw_len = 0.0
     let mut_chamfers = 0u64
@@ -4909,6 +5057,11 @@ pub fn trimmed_kerb_sidewalk(
             let kout = rn_offset_loop(pts, kw, closed)
             let smid = rn_offset_loop(pts, kw + sw * 0.5, closed)
             let sout = rn_offset_loop(pts, kw + sw, closed)
+            // v0.9.0 corner-fan paver remap: each sidewalk column follows its
+            // own arc length, so pavers stay square around fillet arcs.
+            let arcs_k = rn_arc_lengths(kout.view_of(), closed)
+            let arcs_m = rn_arc_lengths(smid.view_of(), closed)
+            let arcs_s = rn_arc_lengths(sout.view_of(), closed)
             let hs_v = Vec.with_capacity<f64>(n)
             let q1 = 0u64
             while q1 < n {
@@ -4944,12 +5097,7 @@ pub fn trimmed_kerb_sidewalk(
                             let alt = loop_len - mut_d
                             if alt < mut_d { mut_d = alt }
                         }
-                        let mut_h = kh
-                        if mut_d <= half {
-                            mut_h = drop_h
-                        } else if ramp > 0.0 && mut_d < half + ramp {
-                            mut_h = drop_h + (kh - drop_h) * ((mut_d - half) / ramp)
-                        }
+                        let mut_h = dropped_kerb_height(mut_d, half, drop_h, kh, ramp)
                         if mut_h < hs_v[q3] { hs_v[q3] = mut_h }
                         q3 += 1u64
                     }
@@ -4959,7 +5107,6 @@ pub fn trimmed_kerb_sidewalk(
             // kerb stations (v0.8.0: 8-column profile — gutter pan + kerbstone)
             let kbase = kpos.len() / 3u64
             let ginner = rn_offset_loop(pts, -gutter, closed)
-            let vstep: f64 = 1.0 / 7.0
             let q4 = 0u64
             while q4 < n {
                 let p0x = pts[q4 * 2u64]
@@ -4996,39 +5143,40 @@ pub fn trimmed_kerb_sidewalk(
                 let n1 = normal_at(hf, p1x, p1z)
                 let ng = normal_at(hf, pgx, pgz)
                 let y_gut = KERB_PROFILE_GUTTER_LIFT_M
-                let u = arcs[q4] / KERB_UV_TILE_M
+                let u = arcs[q4] / ROAD_KERB_JOINT_M
+                let vf = kerb_profile_v_fractions(KerbProfile { height_m: hi, gutter_w_m: gutter, dropped: false }, kw, 0.0)
                 // col 0: gutter inner (on the outer gutter_w_m of the carriageway)
                 kpos.push(pgx.to_f32()); kpos.push((gg + lift + y_gut).to_f32()); kpos.push(pgz.to_f32())
                 knrm.push(ng[0].to_f32()); knrm.push(ng[1].to_f32()); knrm.push(ng[2].to_f32())
-                kuv.push(u.to_f32()); kuv.push(0.0f32)
+                kuv.push(u.to_f32()); kuv.push(vf[0].to_f32())
                 // col 1: gutter outer (at the road-edge polyline)
                 kpos.push(p0x.to_f32()); kpos.push((g0 + lift + y_gut).to_f32()); kpos.push(p0z.to_f32())
                 knrm.push(n0[0].to_f32()); knrm.push(n0[1].to_f32()); knrm.push(n0[2].to_f32())
-                kuv.push(u.to_f32()); kuv.push(vstep.to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[1].to_f32())
                 // col 2: inner face bottom
                 kpos.push(p0x.to_f32()); kpos.push((g0 + lift + y_gut).to_f32()); kpos.push(p0z.to_f32())
                 knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
-                kuv.push(u.to_f32()); kuv.push((2.0 * vstep).to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[2].to_f32())
                 // col 3: inner face top
                 kpos.push(p0x.to_f32()); kpos.push((g0 + lift + hi).to_f32()); kpos.push(p0z.to_f32())
                 knrm.push((-mut_sx).to_f32()); knrm.push(0.0f32); knrm.push((-mut_sz).to_f32())
-                kuv.push(u.to_f32()); kuv.push((3.0 * vstep).to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[3].to_f32())
                 // col 4: kerb top inner
                 kpos.push(p0x.to_f32()); kpos.push((g0 + lift + hi).to_f32()); kpos.push(p0z.to_f32())
                 knrm.push(n0[0].to_f32()); knrm.push(n0[1].to_f32()); knrm.push(n0[2].to_f32())
-                kuv.push(u.to_f32()); kuv.push((4.0 * vstep).to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[4].to_f32())
                 // col 5: kerb top outer
                 kpos.push(p1x.to_f32()); kpos.push((g1 + lift + hi).to_f32()); kpos.push(p1z.to_f32())
                 knrm.push(n1[0].to_f32()); knrm.push(n1[1].to_f32()); knrm.push(n1[2].to_f32())
-                kuv.push(u.to_f32()); kuv.push((5.0 * vstep).to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[5].to_f32())
                 // col 6: outer face top
                 kpos.push(p1x.to_f32()); kpos.push((g1 + lift + hi).to_f32()); kpos.push(p1z.to_f32())
                 knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
-                kuv.push(u.to_f32()); kuv.push((6.0 * vstep).to_f32())
+                kuv.push(u.to_f32()); kuv.push(vf[6].to_f32())
                 // col 7: outer face bottom (buried)
                 kpos.push(p1x.to_f32()); kpos.push((g1 + lift - KERB_PROFILE_BURY_M).to_f32()); kpos.push(p1z.to_f32())
                 knrm.push(mut_sx.to_f32()); knrm.push(0.0f32); knrm.push(mut_sz.to_f32())
-                kuv.push(u.to_f32()); kuv.push(1.0f32)
+                kuv.push(u.to_f32()); kuv.push(vf[7].to_f32())
                 mut_kb = rn_bounds_add(mut_kb, pgx, gg + lift + y_gut, pgz)
                 mut_kb = rn_bounds_add(mut_kb, p0x, g0 + lift + hi, p0z)
                 mut_kb = rn_bounds_add(mut_kb, p1x, g1 + lift + hi, p1z)
@@ -5040,21 +5188,81 @@ pub fn trimmed_kerb_sidewalk(
             let q5 = 0u64
             while q5 < n {
                 let hi = hs_v[q5]
-                let v = arcs[q5] / KERB_UV_TILE_M
                 let mut_c = 0u64
                 while mut_c < 3u64 {
                     let ox = if mut_c == 0u64 { kout[q5 * 2u64] } else if mut_c == 1u64 { smid[q5 * 2u64] } else { sout[q5 * 2u64] }
                     let oz = if mut_c == 0u64 { kout[q5 * 2u64 + 1u64] } else if mut_c == 1u64 { smid[q5 * 2u64 + 1u64] } else { sout[q5 * 2u64 + 1u64] }
+                    let ca = if mut_c == 0u64 { arcs_k[q5] } else if mut_c == 1u64 { arcs_m[q5] } else { arcs_s[q5] }
                     let extra = if mut_c == 1u64 { crown } else { 0.0 }
                     let oy = height_at(hf, ox, oz) + lift + hi + extra
                     let no = normal_at(hf, ox, oz)
                     spos.push(ox.to_f32()); spos.push(oy.to_f32()); spos.push(oz.to_f32())
                     snrm.push(no[0].to_f32()); snrm.push(no[1].to_f32()); snrm.push(no[2].to_f32())
-                    suv.push((mut_c.to_f64() * 0.5).to_f32()); suv.push(v.to_f32())
+                    suv.push((mut_c.to_f64() * 0.5).to_f32()); suv.push((ca / SIDEWALK_PAVER_TILE_M).to_f32())
                     mut_sb = rn_bounds_add(mut_sb, ox, oy, oz)
                     mut_c += 1u64
                 }
                 q5 += 1u64
+            }
+            // v0.9.0 tactile blister strip: a 0.6 m band inside the kerb edge
+            // across each contiguous dropped-kerb run (flat lip + both ramps).
+            let tq = 0u64
+            let run_start = 0u64
+            let in_run = false
+            while tq <= n {
+                let dropped = tq < n && hs_v[tq] < kh - 1.0e-6
+                if tq < n && dropped && !in_run {
+                    run_start = tq
+                    in_run = true
+                }
+                if (tq == n || !dropped) && in_run {
+                    let r1q = tq
+                    if r1q > run_start + 1u64 {
+                        mut_tz += 1u64
+                        let tbase = tpos.len() / 3u64
+                        let rq = run_start
+                        while rq < r1q {
+                            let ix0 = kout[rq * 2u64]
+                            let iz0 = kout[rq * 2u64 + 1u64]
+                            let ddx = smid[rq * 2u64] - ix0
+                            let ddz = smid[rq * 2u64 + 1u64] - iz0
+                            let dl = std.f64.sqrt(ddx * ddx + ddz * ddz)
+                            let mut_ux = 1.0
+                            let mut_uz = 0.0
+                            if dl > 1.0e-9 {
+                                mut_ux = ddx / dl
+                                mut_uz = ddz / dl
+                            }
+                            let ox = ix0 + mut_ux * TACTILE_W_M
+                            let oz = iz0 + mut_uz * TACTILE_W_M
+                            let hi = hs_v[rq]
+                            let v = arcs_k[rq] / TACTILE_W_M
+                            let n0 = normal_at(hf, ix0, iz0)
+                            let n1 = normal_at(hf, ox, oz)
+                            tpos.push(ix0.to_f32()); tpos.push((height_at(hf, ix0, iz0) + lift + hi).to_f32()); tpos.push(iz0.to_f32())
+                            tnrm.push(n0[0].to_f32()); tnrm.push(n0[1].to_f32()); tnrm.push(n0[2].to_f32())
+                            tuv.push(0.0f32); tuv.push(v.to_f32())
+                            tpos.push(ox.to_f32()); tpos.push((height_at(hf, ox, oz) + lift + hi).to_f32()); tpos.push(oz.to_f32())
+                            tnrm.push(n1[0].to_f32()); tnrm.push(n1[1].to_f32()); tnrm.push(n1[2].to_f32())
+                            tuv.push(1.0f32); tuv.push(v.to_f32())
+                            mut_tb = rn_bounds_add(mut_tb, ix0, height_at(hf, ix0, iz0) + lift + hi, iz0)
+                            mut_tb = rn_bounds_add(mut_tb, ox, height_at(hf, ox, oz) + lift + hi, oz)
+                            rq += 1u64
+                        }
+                        let rq2 = run_start
+                        while rq2 + 1u64 < r1q {
+                            let a0 = (tbase + (rq2 - run_start) * 2u64).to_u32()
+                            let a1 = (tbase + (rq2 - run_start) * 2u64 + 1u64).to_u32()
+                            let b0 = (tbase + (rq2 - run_start + 1u64) * 2u64).to_u32()
+                            let b1 = (tbase + (rq2 - run_start + 1u64) * 2u64 + 1u64).to_u32()
+                            tidx.push(a0); tidx.push(b0); tidx.push(a1)
+                            tidx.push(b0); tidx.push(b1); tidx.push(a1)
+                            rq2 += 1u64
+                        }
+                    }
+                    in_run = false
+                }
+                tq += 1u64
             }
             // indices
             let bands = if closed { n } else { n - 1u64 }
@@ -5121,6 +5329,17 @@ pub fn trimmed_kerb_sidewalk(
         width_m: sw,
         bounds: mut_sb,
     }
+    let tactile = RibbonMesh {
+        positions: tpos,
+        normals: tnrm,
+        uvs: tuv,
+        indices: tidx,
+        tris: tidx.len() / 3u64,
+        verts: tpos.len() / 3u64,
+        length_m: 0.0,
+        width_m: TACTILE_W_M,
+        bounds: mut_tb,
+    }
     // v0.8.0 safety clips (KerbSidewalkOpts.clip_over_carriageway): drop kerb
     // long-edge bridge triangles and sidewalk triangles whose centroid lies
     // inside the carriageway (spike 0T: 7,658 tris / 3,587.6 m² on res) or
@@ -5148,10 +5367,12 @@ pub fn trimmed_kerb_sidewalk(
     KerbSidewalkMesh {
         kerb: kc.mesh,
         sidewalk: sc.mesh,
+        tactile: tactile,
         paths: mut_paths,
         closed_loops: mut_loops,
         corner_arcs: mut_ca,
         dropped_kerbs: mut_drop,
+        tactile_zones: mut_tz,
         kerb_chamfers: mut_chamfers,
         orient_flips: mut_flips,
         ribbon_clip_tris: mut_clip_tris,
@@ -5168,6 +5389,13 @@ pub const ROAD_UV_ROLE_LANE: u64 = 0u64
 /// UV role: junction apron / junction polygon surface (planar per-approach
 /// frame — `ApronUvMode.PlanarApron`, use `apron_strip_uvs`).
 pub const ROAD_UV_ROLE_APRON: u64 = 1u64
+/// **v0.9.0** UV role: concrete gutter band (`ApronUvMode.GutterBand`, the
+/// `GUTTER_LANE` band of the kerb profile tile — dirt-streaked concrete with
+/// a lip line and AO, never the asphalt lane).
+pub const ROAD_UV_ROLE_GUTTER: u64 = 2u64
+/// Junction paint `v` period (metres) along the approach: one cell carries the
+/// stop bar (0.0–0.4 m) and two zebra bars (2.0–2.5 m, 3.1–3.6 m).
+pub const JUNCTION_PAINT_V_TILE_M: f64 = 4.4
 /// Junction-apron u squeeze: plan projection is clamped to **0.15..0.85** so
 /// the baked kerb-edge grime ramp (and the gutter streak) never lands on an
 /// apron and the wheel bands stay straight.
@@ -5179,24 +5407,29 @@ pub const APRON_UV_U_MAX: f64 = 0.85
 pub const APRON_UV_V_TILE_M: f64 = 32.0
 
 /// Apron UV mode (table T2): `ROAD_UV_ROLE_LANE` → `.LaneRelative`,
-/// `ROAD_UV_ROLE_APRON` → `.PlanarApron`; unknown roles fall back to
-/// `.LaneRelative`.
+/// `ROAD_UV_ROLE_APRON` → `.PlanarApron`, `ROAD_UV_ROLE_GUTTER` →
+/// `.GutterBand`; unknown roles fall back to `.LaneRelative`.
 @derive(Copy, Eq)
 pub enum ApronUvMode {
     LaneRelative,
     PlanarApron,
+    GutterBand,
 }
 
 /// Maps a UV role (`ROAD_UV_ROLE_*`) to its `ApronUvMode`.
 pub fn apron_uv_mode(role: u64) -> ApronUvMode {
-    if role == ROAD_UV_ROLE_APRON { ApronUvMode.PlanarApron } else { ApronUvMode.LaneRelative }
+    if role == ROAD_UV_ROLE_APRON { ApronUvMode.PlanarApron }
+    else if role == ROAD_UV_ROLE_GUTTER { ApronUvMode.GutterBand }
+    else { ApronUvMode.LaneRelative }
 }
 
-/// Stable string name of an `ApronUvMode` (`"lane-relative"` / `"planar-apron"`).
+/// Stable string name of an `ApronUvMode` (`"lane-relative"` /
+/// `"planar-apron"` / `"gutter-band"`).
 pub fn apron_uv_mode_name(mode: ApronUvMode) -> str {
     match mode {
         .LaneRelative => "lane-relative",
         .PlanarApron => "planar-apron",
+        .GutterBand => "gutter-band",
     }
 }
 
@@ -5288,7 +5521,37 @@ pub fn apron_strip_uvs(junction: Junction, pos: [f32]) -> Vec<f32> {
     out
 }
 
-// ---------------------------------------------------------------- trimmed markings
+/// **v0.9.0 junction-paint UVs** (rule R-MARK): maps every apron vertex into
+/// the road tile's junction-paint cell so zebra/stop-bar paint is **baked into
+/// the apron material** instead of emitted as geometry inside a junction
+/// polygon. Uses the same planar frame as `apron_strip_uvs`: `u` = lateral
+/// position across the widest approach clamped 0..1, `v = frac(along /
+/// JUNCTION_PAINT_V_TILE_M)` (one 4.4 m period carries a 0.4 m stop bar and
+/// two 0.5 m zebra bars; see `ROAD_LANE_PAINT`). A junction with no
+/// carriageway approach maps `u 0.5`, `v = frac(z / 4.4)` about its centre.
+/// Pure, deterministic.
+pub fn junction_paint_uvs(junction: Junction, pos: [f32]) -> Vec<f32> {
+    let f = apron_frame(junction)
+    let out = Vec.with_capacity<f32>(pos.len() / 3u64 * 2u64)
+    let nv = pos.len() / 3u64
+    let i = 0u64
+    while i < nv {
+        let x = pos[i * 3u64].to_f64()
+        let z = pos[i * 3u64 + 2u64].to_f64()
+        let px = x - f.trim_x
+        let pz = z - f.trim_z
+        let w = if f.width_m > 1.0e-6 { f.width_m } else { 1.0 }
+        let lat = -f.dir_z * px + f.dir_x * pz
+        let u01 = clamp_f64(0.5 + lat / w, 0.0, 1.0)
+        let along = f.dir_x * px + f.dir_z * pz
+        let raw = along / JUNCTION_PAINT_V_TILE_M
+        let v = raw - std.f64.floor(raw)
+        out.push(u01.to_f32())
+        out.push(v.to_f32())
+        i += 1u64
+    }
+    out
+}
 
 /// One approach that gets a zebra crossing (`half_id` at the `at_from` end).
 @derive(Copy)
@@ -5298,9 +5561,10 @@ pub struct ZebraApproach {
 }
 
 /// Trimmed lane-marking options for `road_markings_trimmed`. Defaults:
-/// `surface_lift_m 0.02` (match `RoadStripOpts.lift_m`), `paint_lift_m 0.02`
-/// (total paint lift 0.04 above terrain, 0.02 above the road surface),
-/// `uv_tile_m 8.0`, edge line `edge_width_m 0.12` inset `edge_inset_m 0.12`
+/// `surface_lift_m 0.02` (match `RoadStripOpts.lift_m`), `paint_lift_m 0.0`
+/// (**v0.9.0 decal contract**: paint rests exactly on the road surface — the
+/// renderer's decal depth-equal draw with ε 0.02 m), `uv_tile_m 8.0`, edge
+/// line `edge_width_m 0.12` inset `edge_inset_m 0.12`
 /// from the carriageway edge sampled every `edge_step_m 4.0`, centre line
 /// `center_width_m 0.12` with `dash_m 3.0` / `gap_m 6.0`, `clip_m 2.0` before
 /// the junction boundary, `stop_bars true` (`stop_bar_inset_m 1.0`,
@@ -5334,7 +5598,7 @@ pub struct MarkingOpts {
 pub fn MarkingOpts.default() -> MarkingOpts {
     MarkingOpts {
         surface_lift_m: 0.02,
-        paint_lift_m: ROAD_PAINT_LIFT_M,
+        paint_lift_m: 0.0,
         uv_tile_m: 8.0,
         edge_inset_m: 0.12,
         edge_width_m: 0.12,
@@ -5361,9 +5625,33 @@ pub fn marking_opts_add_zebra(mut opts: MarkingOpts, half_id: u64, at_from: bool
     opts.zebra_approaches.push(ZebraApproach { half_id: half_id, at_from: at_from })
 }
 
+/// **v0.9.0** marking role (rule R-MARK): `StripDecal` = centre dashes / edge
+/// lines / zebra bars on a road strip (depth-equal decal quad); `JunctionPaint`
+/// = stop-bar / crossing paint at a junction mouth (a decal here; paint
+/// *inside* a junction polygon is baked into the apron material and never
+/// emitted as geometry).
+@derive(Copy, Eq)
+pub enum MarkingRole {
+    StripDecal,
+    JunctionPaint,
+}
+
+/// Stable string name of a `MarkingRole` (`"strip-decal"` / `"junction-paint"`).
+pub fn marking_role_name(role: MarkingRole) -> str {
+    match role {
+        .StripDecal => "strip-decal",
+        .JunctionPaint => "junction-paint",
+    }
+}
+
 /// Trimmed lane-marking mesh: interleaved xyz positions/normals, world uv
 /// pairs, u32 indices (front faces +Y), counts and bounds, plus per-kind
 /// element counts (`center_dashes`, `edge_lines`, `stop_bars`, `zebra_bars`).
+/// **v0.9.0 decal contract:** `lift_m` is 0 (paint rests on the road strip),
+/// `decal = true` (the renderer draws these with a depth-equal decal pass),
+/// `roles` carries one `MarkingRole` per emitted quad, and
+/// `strip_decals` / `junction_paints` count them; quads whose centroid falls
+/// inside a junction polygon are dropped (`dropped_in_junction`).
 pub struct MarkingMesh {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
@@ -5376,6 +5664,12 @@ pub struct MarkingMesh {
     pub edge_lines: u64,
     pub stop_bars: u64,
     pub zebra_bars: u64,
+    pub lift_m: f64,
+    pub decal: bool,
+    pub roles: Vec<MarkingRole>,
+    pub strip_decals: u64,
+    pub junction_paints: u64,
+    pub dropped_in_junction: u64,
 }
 
 /// Pushes one upward-facing paint quad from four perimeter corners
@@ -5451,6 +5745,70 @@ priv fn rn_mark_bar(
     rn_mark_quad(mut pos, mut nrm, mut uv, mut idx, b, hf, q, y_off, tile)
 }
 
+/// Result of `rn_mark_filter_inside`: the surviving quad soup plus the number
+/// of quads dropped because their centroid fell inside a junction polygon.
+priv struct MarkFiltered {
+    pos: Vec<f32>,
+    nrm: Vec<f32>,
+    uv: Vec<f32>,
+    idx: Vec<u32>,
+    roles: Vec<MarkingRole>,
+    dropped: u64,
+}
+
+/// Drops marking quads (4 vertices / 6 indices each, `roles` parallel) whose
+/// centroid lies inside any junction ring. Surviving quads keep their exact
+/// vertices/indices (remapped) so the decal geometry is unchanged elsewhere.
+priv fn rn_mark_filter_inside(
+    junctions: Vec<Junction>,
+    pos: [f32],
+    nrm: [f32],
+    uv: [f32],
+    idx: [u32],
+    roles: [MarkingRole],
+) -> MarkFiltered {
+    let out_p = Vec.with_capacity<f32>(pos.len())
+    let out_n = Vec.with_capacity<f32>(nrm.len())
+    let out_uv = Vec.with_capacity<f32>(uv.len())
+    let out_i = Vec.with_capacity<u32>(idx.len())
+    let out_r = Vec.with_capacity<MarkingRole>(roles.len())
+    let dropped = 0u64
+    let qn = roles.len()
+    let q = 0u64
+    while q < qn {
+        let cx = (pos[q * 12u64] + pos[q * 12u64 + 3u64] + pos[q * 12u64 + 6u64] + pos[q * 12u64 + 9u64]).to_f64() / 4.0
+        let cz = (pos[q * 12u64 + 2u64] + pos[q * 12u64 + 5u64] + pos[q * 12u64 + 8u64] + pos[q * 12u64 + 11u64]).to_f64() / 4.0
+        let mut_bad = false
+        let j = 0u64
+        while j < junctions.len() && !mut_bad {
+            if ring_contains_xz(junctions[j].ring_xz.view_of(), cx, cz) { mut_bad = true }
+            j += 1u64
+        }
+        if mut_bad {
+            dropped += 1u64
+        } else {
+            let base = out_p.len() / 3u64
+            let k = 0u64
+            while k < 4u64 {
+                let v = q * 4u64 + k
+                out_p.push(pos[v * 3u64]); out_p.push(pos[v * 3u64 + 1u64]); out_p.push(pos[v * 3u64 + 2u64])
+                out_n.push(nrm[v * 3u64]); out_n.push(nrm[v * 3u64 + 1u64]); out_n.push(nrm[v * 3u64 + 2u64])
+                out_uv.push(uv[v * 2u64]); out_uv.push(uv[v * 2u64 + 1u64])
+                k += 1u64
+            }
+            let t = 0u64
+            while t < 6u64 {
+                let vid = idx[q * 6u64 + t].to_u64() - q * 4u64
+                out_i.push((base + vid).to_u32())
+                t += 1u64
+            }
+            out_r.push(roles[q])
+        }
+        q += 1u64
+    }
+    MarkFiltered { pos: out_p, nrm: out_n, uv: out_uv, idx: out_i, roles: out_r, dropped: dropped }
+}
+
 /// Hull-free helper: true when half-way `hs` has a usable junction approach at
 /// its `at_from`/other end (fills `trim` when found).
 priv fn rn_end_trim(
@@ -5502,6 +5860,7 @@ pub fn road_markings_trimmed(
     let tile = if opts.uv_tile_m > 0.01 { opts.uv_tile_m } else { 1.0 }
     let clip = if opts.clip_m > 0.0 { opts.clip_m } else { 0.0 }
     let step = 2.0
+    let roles = Vec.with_capacity<MarkingRole>(0u64)
     let mut_dashes = 0u64
     let mut_edges = 0u64
     let mut_stops = 0u64
@@ -5531,9 +5890,13 @@ pub fn road_markings_trimmed(
                     let cw = clamp_f64(opts.center_width_m, 0.05, 0.4)
                     let mut_s = s0
                     while mut_s + dash <= s1 + 1.0e-6 {
+                        let before = positions.len()
                         let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), mut_s, mut_s + dash, cw * 0.5, y_off, tile)
                         mut_b = nb
-                        mut_dashes += 1u64
+                        if positions.len() > before {
+                            roles.push(MarkingRole.StripDecal)
+                            mut_dashes += 1u64
+                        }
                         mut_s += dash + gap
                     }
                 }
@@ -5567,8 +5930,10 @@ pub fn road_markings_trimmed(
                                 inner[(rq + 1u64) * 2u64], inner[(rq + 1u64) * 2u64 + 1u64],
                                 outer[(rq + 1u64) * 2u64], outer[(rq + 1u64) * 2u64 + 1u64],
                             ]
+                            let before = positions.len()
                             let nb = rn_mark_quad(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, m, y_off, tile)
                             mut_b = nb
+                            if positions.len() > before { roles.push(MarkingRole.StripDecal) }
                             rq += 1u64
                         }
                         mut_edges += 1u64
@@ -5582,9 +5947,13 @@ pub fn road_markings_trimmed(
                     if ok_a && junctions[ja].degree >= 3u64 {
                         let sa = trim_a + opts.stop_bar_inset_m
                         if sa + bw <= total - trim_b - 0.05 {
+                            let before = positions.len()
                             let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), sa, sa + bw, lat, y_off, tile)
                             mut_b = nb
-                            mut_stops += 1u64
+                            if positions.len() > before {
+                                roles.push(MarkingRole.JunctionPaint)
+                                mut_stops += 1u64
+                            }
                         }
                     }
                     if ok_b && junctions[jb].degree >= 3u64 {
@@ -5592,9 +5961,13 @@ pub fn road_markings_trimmed(
                         if sb + bw <= total - trim_a - 0.05 {
                             let lo = total - (sb + bw)
                             let hi = total - sb
+                            let before = positions.len()
                             let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), lo, hi, lat, y_off, tile)
                             mut_b = nb
-                            mut_stops += 1u64
+                            if positions.len() > before {
+                                roles.push(MarkingRole.JunctionPaint)
+                                mut_stops += 1u64
+                            }
                         }
                     }
                 }
@@ -5632,9 +6005,13 @@ pub fn road_markings_trimmed(
                         else {
                             let sa = if zat { d0 } else { total - d1 }
                             let sb = if zat { d1 } else { total - d0 }
+                            let before = positions.len()
                             let nb = rn_mark_bar(mut positions, mut normals, mut uvs, mut indices, mut_b, hf, dense.view_of(), sa, sb, lat, y_off, tile)
                             mut_b = nb
-                            mut_zebra += 1u64
+                            if positions.len() > before {
+                                roles.push(MarkingRole.JunctionPaint)
+                                mut_zebra += 1u64
+                            }
                             zb += 1u64
                         }
                     }
@@ -5643,17 +6020,34 @@ pub fn road_markings_trimmed(
         }
         zi += 1u64
     }
+    let fil = rn_mark_filter_inside(junctions, positions.view_of(), normals.view_of(), uvs.view_of(), indices.view_of(), roles.view_of())
+    let mut_sd = 0u64
+    let mut_jp = 0u64
+    let ri = 0u64
+    while ri < fil.roles.len() {
+        match fil.roles[ri] {
+            .StripDecal => mut_sd += 1u64,
+            .JunctionPaint => mut_jp += 1u64,
+        }
+        ri += 1u64
+    }
     MarkingMesh {
-        positions: positions,
-        normals: normals,
-        uvs: uvs,
-        indices: indices,
-        tris: indices.len() / 3u64,
-        verts: positions.len() / 3u64,
+        positions: fil.pos,
+        normals: fil.nrm,
+        uvs: fil.uv,
+        indices: fil.idx,
+        tris: fil.idx.len() / 3u64,
+        verts: fil.pos.len() / 3u64,
         bounds: mut_b,
         center_dashes: mut_dashes,
         edge_lines: mut_edges,
         stop_bars: mut_stops,
         zebra_bars: mut_zebra,
+        lift_m: opts.paint_lift_m,
+        decal: true,
+        roles: fil.roles,
+        strip_decals: mut_sd,
+        junction_paints: mut_jp,
+        dropped_in_junction: fil.dropped,
     }
 }

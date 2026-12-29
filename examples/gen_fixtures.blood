@@ -576,6 +576,24 @@ fn main() -> u8 {
         out.push_str("}\n")
         let saved = save_bytes("tests/fixtures/terrain_measured.json", std.bytes.of_str(out.to_str() ?? ""))
         say("saved measured json: ${saved}\n")
+        // v0.9.0 road-tile atlas lanes: asphalt / apron / gutter / kerb
+        // stone-joint / tactile / junction paint (PNG twins + manifest).
+        let t_rl0 = std.perf.now_ns()
+        let rl = road_atlas_bake(4242u64, 512u64)
+        let rdir = "tests/fixtures/roads"
+        try { std.sys.Fs.make_dir_all(rdir.clone())?; () } catch { _ => () }
+        let rk = 0u64
+        while rk < rl.len() {
+            let rstem = road_lane_stem(rl[rk].lane)
+            let rab = png.encode(road_lane_albedo_png(rl[rk]))
+            let rob = png.encode(road_lane_orm_png(rl[rk]))
+            if !save_bytes("${rdir}/${rstem}_albedo.png", rab) { return 1u8 }
+            if !save_bytes("${rdir}/${rstem}_orm.png", rob) { return 1u8 }
+            rk += 1u64
+        }
+        let rmf = road_atlas_manifest(rl.view_of())
+        if !save_bytes("${rdir}/road_atlas_manifest.tsv", std.bytes.of_str(rmf)) { return 1u8 }
+        say("road atlas: ${rl.len()} lanes, 512² PNG twins + manifest in ${rdir} (${rnd((std.perf.now_ns() - t_rl0).to_f64() / 1000000.0, 10.0)} ms)\n")
         say("default hf range=${rnd(hf.min_h, 100.0)}..${rnd(hf.max_h, 100.0)} build_ms=${rnd(build_ms, 10.0)} mesh_tris=${chunks_tris(chunks)} bake_total_ms=${rnd(bake_total, 10.0)}\n")
         0u8
     }
