@@ -1,4 +1,4 @@
-/// Fixture generator + release measurement driver for `terrain` v0.6.0.
+/// Fixture generator + release measurement driver for `terrain` v0.7.0.
 /// Run from the repo root: `blood run --release terrain.main`.
 /// Writes `tests/fixtures/terrain_measured.json` plus small baked-texture PNG
 /// fixtures (`chunk_albedo.png`, `chunk_normal.png`, `chunk_rough.png`,
@@ -10,7 +10,7 @@
 /// come from `scripts/gen_dem_fixtures.py`.
 namespace terrain
 
-priv const MAT_KINDS: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
+priv const MAT_KINDS: [str; 10] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow", "asphalt", "concrete", "dry_ground"]
 
 priv fn say(s: str) needs { std.sys.Stdio } {
     let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
@@ -43,7 +43,7 @@ priv fn fnv_heights(hf: Heightfield) -> u64 {
 
 /// Loads the 7 CC0 material tile sets from `tests/fixtures/materials`.
 priv fn load_material_tiles() -> Option<Vec<MatTile>> needs { std.sys.Host } {
-    let tiles = Vec.with_capacity<MatTile>(7u64)
+    let tiles = Vec.with_capacity<MatTile>(MAT_COUNT)
     let k = 0u64
     while k < MAT_COUNT {
         let name = MAT_KINDS[k]
@@ -277,7 +277,7 @@ fn main() -> u8 {
         // material v4: CC0 tile set from tests/fixtures/materials + surface maps
         let tiles = match load_material_tiles() { .Some(v) => v, .None => return 1u8 }
         let mset = mat_set_from_tiles(tiles)
-        say("material set: base bytes=${mat_set_bytes(mset)} tiles=7x512²\n")
+        say("material set: base bytes=${mat_set_bytes(mset)} tiles=10 (asphalt 1024², rest 512²)\n")
         let t_sm0 = std.perf.now_ns()
         let dsm = surface_maps(demo)
         let dsm_ms = (std.perf.now_ns() - t_sm0).to_f64() / 1000000.0
@@ -489,6 +489,89 @@ fn main() -> u8 {
         let nrules = rules
         out.push_str("  \"placement\": {\"tree_density_mean_1024_samples\": ${rnd(dn_sum / dn_n.to_f64(), 10000.0)}, \"tree_density_max\": ${rnd(dn_max, 10000.0)}, \"default_max_slope\": ${nrules.max_slope}, \"road_buffer_m\": ${nrules.road_buffer_m}},\n")
 
+        // v0.7.0: scanned tile tone + road wear probes (Wave 13 0M calibration)
+        out.push_str("  \"v07_tiles\": {")
+        let tk = 0u64
+        let tnames: [str; 4] = ["asphalt", "concrete", "dry_ground", "grass"]
+        while tk < 4u64 {
+            let kn: u64 = if tk == 0u64 { MAT_ASPHALT } else if tk == 1u64 { MAT_CONCRETE } else if tk == 2u64 { MAT_DRY_GROUND } else { MAT_GRASS }
+            let lv = mset.mips[kn].levels[0u64]
+            let tn = (lv.n * lv.n).to_f64()
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let ss = 0.0
+            let pi = 0u64
+            let pn = lv.n * lv.n
+            while pi < pn {
+                let at = pi * 4u64
+                let r = lv.albedo[at].to_f64()
+                let g = lv.albedo[at + 1u64].to_f64()
+                let b = lv.albedo[at + 2u64].to_f64()
+                sr += r
+                sg += g
+                sb += b
+                let mx = std.f64.max(r, std.f64.max(g, b))
+                let mn = std.f64.min(r, std.f64.min(g, b))
+                if mx > 1.0 { ss += (mx - mn) / mx }
+                pi += 1u64
+            }
+            let mr = sr / tn
+            let mg = sg / tn
+            let mb = sb / tn
+            let lum = (0.299 * mr + 0.587 * mg + 0.114 * mb) / 255.0
+            let cg_g = mg * TERRAIN_CAPTURE_TONE_G
+            let cg_r = mr * TERRAIN_CAPTURE_TONE_R
+            let cg_b = mb * TERRAIN_CAPTURE_TONE_B
+            let cmx = std.f64.max(cg_r, std.f64.max(cg_g, cg_b))
+            let cmn = std.f64.min(cg_r, std.f64.min(cg_g, cg_b))
+            let csat = if cmx > 1.0 { (cmx - cmn) / cmx } else { 0.0 }
+            out.push_str("\"${tnames[tk]}\": {\"n\": ${lv.n}, \"luma\": ${rnd(lum, 10000.0)}, \"r\": ${rnd(mr, 100.0)}, \"g\": ${rnd(mg, 100.0)}, \"b\": ${rnd(mb, 100.0)}, \"sat\": ${rnd(ss / tn, 10000.0)}, \"r_minus_g_dn\": ${rnd(mr - mg, 100.0)}, \"capture_g_minus_r_dn\": ${rnd(cg_g - cg_r, 100.0)}, \"capture_sat\": ${rnd(csat, 10000.0)}}")
+            if tk + 1u64 < 4u64 { out.push_str(", ") }
+            tk += 1u64
+        }
+        out.push_str("},\n")
+
+        let ww = road_wear_for(4.0, 8.0, 4242u64)
+        let wm = road_wear_masks(ww, 256u64, 512u64)
+        let wn = (wm.w * wm.h).to_f64()
+        let wr = 0.0
+        let wg = 0.0
+        let wb = 0.0
+        let wrc = 0u64
+        let wgc = 0u64
+        let wbc = 0u64
+        let wi = 0u64
+        let wpx = wm.w * wm.h
+        while wi < wpx {
+            let at = wi * 4u64
+            let r = wm.rgba[at]
+            let g = wm.rgba[at + 1u64]
+            let b = wm.rgba[at + 2u64]
+            wr += r.to_f64() / 255.0
+            wg += g.to_f64() / 255.0
+            wb += b.to_f64() / 255.0
+            if r >= 13u8 { wrc += 1u64 }
+            if g >= 13u8 { wgc += 1u64 }
+            if b >= 13u8 { wbc += 1u64 }
+            wi += 1u64
+        }
+        let wmax = 0.0
+        let sw = 0.0
+        let sw2 = 0.0
+        let wq = 0u64
+        let wn2 = 1600u64
+        while wq < wn2 {
+            let sv = road_wear_at(ww, (1.0 + ROAD_WEAR_WHEEL_OFFSET_M) / 4.0, wq.to_f64() * 0.05)
+            sw += sv.wheel
+            sw2 += sv.wheel * sv.wheel
+            if sv.wheel > wmax { wmax = sv.wheel }
+            wq += 1u64
+        }
+        let wmean = sw / wn2.to_f64()
+        let wsd = std.f64.sqrt(std.f64.max(sw2 / wn2.to_f64() - wmean * wmean, 0.0))
+        let wk = road_wear_at(ww, 0.002, 2.0)
+        out.push_str("  \"v07_wear\": {\"width_m\": 4.0, \"length_m\": 8.0, \"seed\": 4242, \"mask_w\": 256, \"mask_h\": 512, \"wheel_mean\": ${rnd(wr / wn, 10000.0)}, \"kerb_mean\": ${rnd(wg / wn, 10000.0)}, \"gutter_mean\": ${rnd(wb / wn, 10000.0)}, \"wheel_cov\": ${rnd(wrc.to_f64() / wn, 10000.0)}, \"kerb_cov\": ${rnd(wgc.to_f64() / wn, 10000.0)}, \"gutter_cov\": ${rnd(wbc.to_f64() / wn, 10000.0)}, \"wheel_track_mean\": ${rnd(wmean, 10000.0)}, \"wheel_track_cv\": ${rnd(wsd / wmean, 10000.0)}, \"wheel_max\": ${rnd(wmax, 10000.0)}, \"roughness_at_wheel\": ${rnd(0.86 - ROAD_WEAR_WHEEL_ROUGH_DELTA * wmax, 10000.0)}, \"kerb_edge\": ${rnd(wk.kerb, 10000.0)}, \"kerb_edge_albedo_gain\": ${rnd(wk.albedo_gain, 10000.0)}},\n")
         out.push_str("  \"render_sheet\": {\"dir\": \"~/.hermes/cache/scratch/wave9-terrain-render/out\", \"files\": [\"terrain_v1_day.png\", \"terrain_v1_closeup.png\", \"terrain_v1_seams.png\", \"terrain_v1_map.png\"], \"gpu_ms_day\": 1.04, \"gpu_ms_closeup\": 1.63, \"gpu_ms_seams\": 0.96, \"gpu_ms_map\": 1.46, \"shadow_gpu_ms_day\": 0.25, \"shadow_gpu_ms_closeup\": 0.22, \"shadow_gpu_ms_seams\": 0.21, \"shadow_gpu_ms_map\": 3.39}\n")
         out.push_str("}\n")
         let saved = save_bytes("tests/fixtures/terrain_measured.json", std.bytes.of_str(out.to_str() ?? ""))

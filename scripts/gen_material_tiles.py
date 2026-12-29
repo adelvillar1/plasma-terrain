@@ -72,16 +72,44 @@ DETAIL_N = 1024
 GROUND_REPEATS = 8
 ROCK_REPEATS = 4
 
+KINDS = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow",
+         "asphalt", "concrete", "dry_ground"]
+
 # kind -> (target luma, target mean saturation, normal XY scale)
+# v0.7.0: rock refreshed from rock_face_03 with the 0M calibration; new
+# asphalt / concrete / dry_ground scanned sets (dry_ground's albedo is the
+# 70/30 mix below, so its tuple is the base rocky_trail_02 calibration).
 CALIB = {
     "grass":  (0.400, 0.420, 2.20),
     "dry":    (0.560, 0.330, 2.00),
     "soil":   (0.385, 0.280, 1.70),
     "scree":  (0.430, 0.210, 1.50),
-    "rock":   (0.400, 0.200, 0.80),
+    "rock":   (0.380, 0.160, 1.10),
     "gravel": (0.415, 0.170, 1.20),
     "snow":   (0.880, 0.040, 1.60),
+    "asphalt":     (0.190, 0.100, 1.30),
+    "concrete":    (0.560, 0.100, 1.40),
+    "dry_ground":  (0.500, 0.200, 1.60),
 }
+
+# Tile edge length per kind (v0.7.0: asphalt 1024^2 = 1.28 px/cm at 8 m; every
+# other kind stays 512^2).
+TILE_N_BY_KIND = {"asphalt": 1024}
+
+# Albedo high-pass micro-contrast gain applied after initial tone calibration
+# (then re-calibrated): scanned aggregate needs the boost to survive mips.
+HP_GAIN = {"rock": 0.40, "asphalt": 1.80, "concrete": 0.60}
+
+# dry_ground mix: 70 % rocky_trail_02 (calibrated warm) + 30 % brown_mud_dry
+# high-pass, then the warm push (R x1.10, B x0.92) to tile R-G ~ +20.4 DN.
+DRY_GROUND_MIX = {"base_share": 0.70, "grain_share": 0.30, "grain_hp": 1.2,
+                  "warm_r": 1.10, "warm_b": 0.92}
+
+# Lawn tone v7 (0M calibration): tile mean R/G 1.00, B/G 0.62 before chroma,
+# chroma scale x0.22 about luma, luma re-normalised to the input tile mean.
+LAWN_V7_R_RATIO = 1.00
+LAWN_V7_B_RATIO = 0.62
+LAWN_V7_CHROMA = 0.22
 
 # Lawn art constants (v0.6.0, Wave 12 spike 0T — ambientCG Grass004).
 GRASS_TARGET_LUMA = 0.400
@@ -141,12 +169,21 @@ def prepare_source(entry, cache_root):
         for short, f in entry["files"].items():
             dest = os.path.join(src_dir, f["url"].split("/")[-1])
             fetch(f["url"], dest, f["sha256"])
+    # composite entries (dry_ground) carry a second source under "grain"
+    grain = entry.get("grain")
+    if grain is not None:
+        prepare_source(grain, cache_root)
     return src_dir
 
 
 def source_file(entry, short):
     f = entry["files"][short]
     return f["member"] if "member" in f else f["url"].split("/")[-1]
+
+
+def grain_dir(entry, cache_root):
+    g = entry["grain"]
+    return os.path.join(cache_root, g["asset"])
 
 
 def _load_wrapped(img, n):
@@ -287,17 +324,86 @@ def add_specks(alb, h, nx, ny, seed):
     return alb, h, nx, ny, int(GRASS_CLOVER_SPECKS), int(GRASS_WEED_SPECKS)
 
 
-def derive_maps(src_dir, entry, kind):
+def high_pass(rgb, gain):
+    """Unsharp high-pass around a 2 px Gaussian luma blur (spike 0M)."""
+    from PIL import ImageFilter
+    luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    blur = np.asarray(
+        Image.fromarray(np.clip(luma * 255.0, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2)),
+        dtype=np.float32) / 255.0
+    return np.clip(rgb + (rgb - blur[..., None]) * gain, 0.0, 1.0).astype(np.float32)
+
+
+def calibrate_warm(rgb, target_luma, target_sat):
+    """Chroma/saturation calibration + dry-biome warm balance R > G > B."""
+    luma, sat = luma_sat(rgb)
+    k = float(np.clip(target_sat / max(float(sat.mean()), 1e-4), 0.15, 3.0))
+    rgb = np.clip(luma[..., None] + (rgb - luma[..., None]) * k, 0.0, 1.0)
+    m = rgb.mean((0, 1))
+    gain = np.array([1.0, m[0] / max(float(m[1]), 1e-4) * 0.98, m[0] / max(float(m[2]), 1e-4) * 0.86], dtype=np.float32)
+    rgb = np.clip(rgb * gain, 0.0, 1.0)
+    lum, _ = luma_sat(rgb)
+    rgb = np.clip(rgb * (target_luma / max(float(lum.mean()), 1e-4)), 0.0, 1.0)
+    return rgb.astype(np.float32)
+
+
+def lawn_tone_v7_tile(albedo_u8):
+    """Apply the v0.7.0 lawn tone to a quantised 512² RGB tile (spike 0M).
+
+    Green balance mean R = 1.00·G and B = 0.62·G, then chroma x0.22 about
+    luma, luma re-normalised to the input tile's mean luma. Mirrors the
+    library's pure `lawn_tone_v7` constants; matches the 0M sweep byte-exactly.
+    """
+    rgb = albedo_u8.astype(np.float32)
+    m = rgb.mean((0, 1))
+    luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    out = rgb.copy()
+    g = max(float(m[1]), 1e-4)
+    out[..., 0] *= (g * LAWN_V7_R_RATIO) / max(float(m[0]), 1e-4)
+    out[..., 2] *= (g * LAWN_V7_B_RATIO) / max(float(m[2]), 1e-4)
+    l2 = 0.299 * out[..., 0] + 0.587 * out[..., 1] + 0.114 * out[..., 2]
+    out = l2[..., None] + (out - l2[..., None]) * LAWN_V7_CHROMA
+    l3 = 0.299 * out[..., 0] + 0.587 * out[..., 1] + 0.114 * out[..., 2]
+    out *= float(luma.mean()) / max(float(l3.mean()), 1e-4)
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def derive_maps(src_dir, entry, kind, cache_root=None):
     files = entry["files"]
-    diff = load_rgb(os.path.join(src_dir, source_file(entry, "diff")))
-    nor = load_rgb(os.path.join(src_dir, source_file(entry, "nor_gl")))
-    rough = load_gray(os.path.join(src_dir, source_file(entry, "rough")))
-    disp = load_gray(os.path.join(src_dir, source_file(entry, "disp")))
+    n = TILE_N_BY_KIND.get(kind, TILE_N)
     target_luma, target_sat, nscale = CALIB[kind]
-    alb = calibrate_albedo(diff, target_luma, target_sat)
-    if kind == "grass":
-        alb = green_balance(alb)
-    h = normalise_height(disp)
+    if kind == "dry_ground":
+        base = load_rgb(os.path.join(src_dir, source_file(entry, "diff")), n)
+        grain_entry = entry["grain"]
+        gdir = os.path.join(cache_root, grain_entry["asset"]) if cache_root is not None else src_dir
+        grain = load_rgb(os.path.join(gdir, source_file(grain_entry, "diff")), n)
+        share = DRY_GROUND_MIX
+        alb = calibrate_warm(base, target_luma, target_sat)
+        grain = high_pass(grain, share["grain_hp"])
+        alb = np.clip(share["base_share"] * alb + share["grain_share"] * grain, 0.0, 1.0)
+        m = alb.mean((0, 1))
+        alb[..., 0] *= (m[1] + 8.0 / 255.0) / max(float(m[0]), 1e-4)
+        alb[..., 2] *= 0.94
+        alb = np.clip(alb, 0.0, 1.0)
+        alb[..., 0] *= share["warm_r"]
+        alb[..., 2] *= share["warm_b"]
+        alb = np.clip(alb, 0.0, 1.0).astype(np.float32)
+        nor = load_rgb(os.path.join(src_dir, source_file(entry, "nor_gl")), n)
+        rough = load_gray(os.path.join(src_dir, source_file(entry, "rough")), n)
+        disp = load_gray(os.path.join(src_dir, source_file(entry, "disp")), n)
+        h = normalise_height(disp)
+    else:
+        diff = load_rgb(os.path.join(src_dir, source_file(entry, "diff")), n)
+        nor = load_rgb(os.path.join(src_dir, source_file(entry, "nor_gl")), n)
+        rough = load_gray(os.path.join(src_dir, source_file(entry, "rough")), n)
+        disp = load_gray(os.path.join(src_dir, source_file(entry, "disp")), n)
+        alb = calibrate_albedo(diff, target_luma, target_sat)
+        if kind == "grass":
+            alb = green_balance(alb)
+        hp_gain = HP_GAIN.get(kind, 0.0)
+        if hp_gain > 0.0:
+            alb = calibrate_albedo(high_pass(alb, hp_gain), target_luma, target_sat)
+        h = normalise_height(disp)
 
     # normal: decode, scale XY, renormalise, GL +Y -> library v-down (negate y)
     nx = nor[..., 0] * 2.0 - 1.0
@@ -325,22 +431,28 @@ def derive_maps(src_dir, entry, kind):
         rough_g = np.clip(GRASS_ROUGH_FLOOR + (1.0 - GRASS_ROUGH_FLOOR) * rough, 0.0, 1.0)
         speck_stats = (nc, nw)
 
-    albedo = np.zeros((TILE_N, TILE_N, 4), dtype=np.uint8)
-    albedo[..., :3] = np.clip(alb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    albedo = np.zeros((n, n, 4), dtype=np.uint8)
+    if kind == "grass":
+        # v0.6.0 quantisation first, then lawn tone v7 on the quantised tile
+        # (the 0M sweep acted on the shipped 8-bit tile).
+        pre = np.clip(alb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        albedo[..., :3] = lawn_tone_v7_tile(pre)
+    else:
+        albedo[..., :3] = np.clip(alb * 255.0 + 0.5, 0, 255).astype(np.uint8)
     albedo[..., 3] = 255
-    normal = np.zeros((TILE_N, TILE_N, 4), dtype=np.uint8)
+    normal = np.zeros((n, n, 4), dtype=np.uint8)
     normal[..., 0] = np.clip((nx * 0.5 + 0.5) * 255.0 + 0.5, 0, 255).astype(np.uint8)
     normal[..., 1] = np.clip((ny * 0.5 + 0.5) * 255.0 + 0.5, 0, 255).astype(np.uint8)
     normal[..., 2] = np.clip((nz * 0.5 + 0.5) * 255.0 + 0.5, 0, 255).astype(np.uint8)
     normal[..., 3] = np.clip(h * 255.0 + 0.5, 0, 255).astype(np.uint8)
     ao = cavity_ao(h)
-    orm = np.zeros((TILE_N, TILE_N, 4), dtype=np.uint8)
+    orm = np.zeros((n, n, 4), dtype=np.uint8)
     orm[..., 0] = np.clip(ao * 255.0 + 0.5, 0, 255).astype(np.uint8)
     orm[..., 1] = np.clip(rough_g * 255.0 + 0.5, 0, 255).astype(np.uint8)
     orm[..., 2] = 0
     orm[..., 3] = 255
     return {"albedo": albedo, "normal": normal, "orm": orm, "h": h, "rough": rough_g,
-            "ao": ao, "repaired": repaired, "specks": speck_stats}
+            "ao": ao, "repaired": repaired, "specks": speck_stats, "n": n}
 
 
 def periodic_value_noise(seed, n, cells, octaves):
@@ -480,23 +592,23 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     derived = {}
     lines = []
-    lines.append("# Material tile sources — terrain v0.6.0 — CC0\n")
-    lines.append("All seven 512² material tiles and both 1024² detail tiles under this directory are")
-    lines.append("derived from CC0 sources: six Poly Haven scanned PBR sets and ambientCG `Grass004`")
+    lines.append("# Material tile sources — terrain v0.7.0 — CC0\n")
+    lines.append("All ten material tiles (asphalt 1024²; the other nine 512²) and both 1024² detail tiles under this")
+    lines.append("directory are derived from CC0 sources: Poly Haven scanned PBR sets + ambientCG `Grass004`")
     lines.append("(procedural PBR lawn tile) — **CC0 1.0 Universal** (public domain).")
     lines.append("No attribution is required; credit is given here for provenance.\n")
     lines.append("Generated by `scripts/gen_material_tiles.py` from `scripts/material_sources.json`")
     lines.append("(URL + pinned sha256 per map). Downloads are cached; tests never use the network.\n")
-    for kind in ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]:
+    for kind in KINDS:
         entry = kinds[kind]
         src_dir = prepare_source(entry, args.cache)
-        d = derive_maps(src_dir, entry, kind)
+        d = derive_maps(src_dir, entry, kind, args.cache)
         derived[kind] = d
         # Grass tiles are written with Pillow's default encoder so the
         # committed bytes match the pinned Wave 12 spike 0T tile sha256
         # (`1d3a39075e16f26a…` albedo, `51a09d4c8660c1c7…` normal); pixels are
         # identical to an optimize=True save.
-        opt = kind != "grass"
+        opt = not (kind == "grass" or kind == "asphalt")
         b_a = save_png(d["albedo"], os.path.join(args.out, f"mat_{kind}_albedo.png"), opt)
         b_n = save_png(d["normal"], os.path.join(args.out, f"mat_{kind}_normal.png"), opt)
         b_o = save_png(d["orm"], os.path.join(args.out, f"mat_{kind}_orm.png"), opt)
@@ -512,18 +624,28 @@ def main():
             lines.append(f"- Source page: {entry['page']}  Licence: CC0 1.0")
             for short, f in entry["files"].items():
                 lines.append(f"- `{short}`: {f['url']}  sha256 `{f['sha256']}` ({f['bytes']} B)")
+            grain = entry.get("grain")
+            if grain is not None:
+                lines.append(f"- Grain source: `{grain['asset']}` ({grain['source']}, {grain['licence']}) — {grain['page']}")
+                for short, f in grain["files"].items():
+                    lines.append(f"  - `{short}`: {f['url']}  sha256 `{f['sha256']}` ({f['bytes']} B)")
+                lines.append(f"- Mix: {DRY_GROUND_MIX['base_share']:.2f} base + {DRY_GROUND_MIX['grain_share']:.2f} grain high-pass x{DRY_GROUND_MIX['grain_hp']},"
+                             f" warm R x{DRY_GROUND_MIX['warm_r']:.2f} / B x{DRY_GROUND_MIX['warm_b']:.2f}; tile R-G target +20.4 DN")
         cal = CALIB[kind]
-        lines.append(f"- Calibration: target luma {cal[0]:.3f}, target saturation {cal[1]:.3f}, normal XY scale {cal[2]:.2f}")
+        lines.append(f"- Calibration: target luma {cal[0]:.3f}, target saturation {cal[1]:.3f}, normal XY scale {cal[2]:.2f},"
+                     f" albedo high-pass gain {HP_GAIN.get(kind, 0.0):.2f}, tile {d['n']}²")
         if kind == "grass":
             lines.append(f"- Lawn calibration: green balance mean R = {GRASS_R_RATIO:.2f}·G, B = {GRASS_B_RATIO:.2f}·G"
                          f" (luma re-normalised {GRASS_TARGET_LUMA:.2f}), {GRASS_CLOVER_SPECKS} clover + {GRASS_WEED_SPECKS} weed"
                          f" periodic specks (seed {GRASS_SPECKS_SEED}), roughness remapped >= {GRASS_ROUGH_FLOOR:.2f}"
                          f" ({GRASS_ROUGH_FLOOR:.2f} + {1.0 - GRASS_ROUGH_FLOOR:.2f}·rough).")
+            lines.append(f"- Lawn tone v7: mean R/G {LAWN_V7_R_RATIO:.2f}, B/G {LAWN_V7_B_RATIO:.2f} before chroma,"
+                         f" chroma x{LAWN_V7_CHROMA:.2f} about luma, luma re-normalised (0M calibration).")
         lines.append(f"- Normal sanitisation: {d['repaired']} degenerate source-normal pixels replaced by neutral (0,0,1).")
         lines.append(f"- Outputs: `mat_{kind}_albedo.png` ({b_a} B), `mat_{kind}_normal.png` ({b_n} B), "
                      f"`mat_{kind}_orm.png` ({b_o} B); luma mean {st['luma_mean']:.3f}, std {st['luma_std']:.3f}, "
                      f"sat mean {st['sat_mean']:.3f}, seam ratio {st['seam']:.2f}")
-        print(kind, entry["asset"], f"albedo={b_a} normal={b_n} orm={b_o}",
+        print(kind, entry["asset"], f"n={d['n']}", f"albedo={b_a} normal={b_n} orm={b_o}",
               f"luma={st['luma_mean']:.3f} std={st['luma_std']:.3f} sat={st['sat_mean']:.3f} seam={st['seam']:.2f}")
 
     detail = build_detail_tiles(derived)

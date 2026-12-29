@@ -1,11 +1,20 @@
-# Known issues — terrain v0.6.0
+# Known issues — terrain v0.7.0
 
 ## Burn-down status (2026-12-28)
 
-36 KI rows (KI-1..KI-36) — 2 fixed (KI-33, KI-34), 0 open, 34 accepted/documented.
-Version v0.6.0 (Blood 0.0.19, macOS arm64); evidence: fresh workspace copy
-`blood check .` ok, `blood test . --release` **72/72 passed**, probe tables and
-pinned hashes in `tests/fixtures/NOTES.md`. v0.6.0 is Wave 12 Phase 3b: **roads**
+40 KI rows (KI-1..KI-40) — 2 fixed (KI-33, KI-34), 0 open, 38 accepted/documented
+(KI-37 kept/accepted with the Phase 2 diagnosis). Version v0.7.0 (Blood 0.0.19,
+macOS arm64); evidence: fresh workspace copy `blood check .` ok,
+`blood test . --release` **78/78 passed**, probe tables and pinned hashes in
+`tests/fixtures/NOTES.md`. v0.7.0 is Wave 13 Phase 2: **scanned CC0 material
+sets** (asphalt_05 1024² 8 m high-pass 10.5 DN; concrete_pavers_02 512² 2.4 m;
+rocky_trail_02 70 % + brown_mud_dry 30 % dry_ground tile R−G +20.41 DN;
+rock_face_03 refresh; Grass004 lawn tone v7 capture G−R +14.34 DN / sat 0.159),
+**biome palette** (`biome_ground_for`, `GroundPalette`, palette bake),
+**road wear** (`road_wear_for`/`road_wear_at`/`road_wear_masks`: wheel polish
+roughness −0.128, kerb grime, gutter streaks, RGBA mask contract), and the
+KI-37 seam diagnosis (sun specular glint, not geometry) + KI-38..KI-40 limits.
+v0.6.0 was Wave 12 Phase 3b: **roads**
 — `Junction.node_ids`, `junction_polygons_clustered` (trim clamp
 `min(trim, 0.5·L)`, 60° narrow-fork cap at the mouth intersection, closed-loop
 ways with no loop-node junction + untrimmed strip, overlapping/trim-linked
@@ -571,4 +580,79 @@ kept as the v0.5.0 geometry-compatible entry; legacy `drape_road` /
   (chunk meshes are unchanged; skirt depths/seam chord gaps pinned). Recorded
   as an app Phase 5 prerequisite: fix the seam (or mask it) before enabling
   `ring_specs_far_hires()` + the haze table; the library default stays
-  1024×256 and the far-hires preset is opt-in.
+  1024×256 and the far-hires preset is opt-in. **v0.7.0 Phase 2 update
+  (KI-37):** the `golden_day` seam was localized to **ring 4 interior**
+  (r 1,591–2,244 m, θ 230–235°, NOT the 900 m ring 3/4 boundary) and proven
+  to be a sun-angle specular glint, not geometry; see KI-37. The two entries
+  describe the same `golden_day` pale line family (KI-36 from the 0T haze
+  experiment, KI-37 from the shipped `golden_day` capture).
+- **KI-37 — Far-ridge pale seam in `golden_day` is a sun-angle specular glint, NOT terrain geometry (kept/accepted; not library-side).**
+  **Symptom:** 1–2 px pale blue-white diagonal seam (luma 183–186, RGB
+  ≈ [173,188,202]) on the upper-right ridge of `golden_day.png`, running
+  (1184,261) → (1206,301) then kinking right (~x 1278); 144 high-pass pixels
+  (window x 1040–1280, y 200–360; the earlier 186 px mask counted the fainter
+  second leg). Colour equals the local sky-dome pixel within ~1 DN (median),
+  and it is invariant under AO/bloom/env/shadows/SSR/far-hires/veg/material
+  path (`SKY_TERRAIN_TILES=off` procedural tiles show the identical seam;
+  `SKY_TERRAIN_DEM=off` procedural terrain has none).
+  **Terrain-library diagnosis (v0.7.0):** (1) The app DEM was rebuilt exactly
+  in a scratch probe (16 Mapzen z14 terrarium tiles → `dem_grid_from_tiles`
+  1024² → `terrain_heightfield_shifted`, h0 1729.5095 m; H range −34.256…512.453 m;
+  relief 546.709 m matches the source). (2) CPU ray-cast against the library's
+  own ring ladder (`chunk_mesh_ring` geometry, ring 4 26,163 verts / 51,200
+  tris): **0/144 seam rays miss**; all hit ring-4 triangles, r
+  **1,591–2,244 m**, slope 13–42° (median ~30°), grazing angle 0.6–39°
+  (median 16°, i.e. not a silhouette tangent), barycentric interior
+  (min edge 0.001, median 0.079) — the ring 3/4 mesh is watertight there.
+  (3) Coverage compare of the model vs the capture over the ridge
+  (1,012 samples, 3×4 px): 7 mismatches, all on the seam line — geometry
+  matches the capture everywhere else. (4) **Sun sweep**: at
+  `SKY_CAPTURE_JD 2461213.30` the seam is absent (1 matching px), at .32/.34/.35
+  it is present with the centroid moving (1206→1214→1224), at .37 it moves on;
+  golden hour (.6) and sunset (.72) show none. (5) At night
+  (JD 2461395.75) the same pixels are normal dark terrain (night sky at that
+  azimuth is B≈25, seam B=13). (6) `SKY_DETAIL=off` / `SKY_NORMAL=off` do not
+  change it → not normal-map/data art. **Conclusion:** the seam is a direct
+  **sun specular highlight** (GGX grazing-angle glint contour) on the far
+  ridge, a gpu3d shader/lighting matter; the terrain library cannot remove it
+  (unless a roughness floor/normal bake change were requested — it is already
+  roughness ~0.86 there and `terrain_roughness 1.0`). Kept as accepted;
+  app/gpu3d fix: clamp grazing-angle sun specular / raise roughness floor for
+  far rings / cut `TERRAIN_SPECULAR` at distance, then `ring_specs_far_hires`
+  + reduced haze can be enabled. The 1–2 px pale line in `golden_day` is
+  expected to remain until that shader change.
+- **KI-38 — Road wear field is a 2-lane 25 %/75 % strip model; coverage and contrast are heuristic.**
+  `road_wear_for` models two lanes only (lane centres at 0.25·W / 0.75·W,
+  tracks ±0.35 m, 0.50 m band, lateral wander ±0.20 m, intensity floor 0.40,
+  ~22 m + ~6 m longitudinal noise). Multi-lane carriageways, turning lanes,
+  parking bays, junction aprons, drains/inlets, tire marks and traffic-load
+  variation are not modelled. On a 4 m × 8 m strip, seed 4242 (256×512 mask):
+  wheel mean/coverage 0.328 / 0.484, kerb 0.068 / 0.111 (0M's blurred mask
+  measured 0.149; our 0.25 m band × noise breakup is sharper), gutter
+  0.024 / 0.068; wheel-track mean 0.749 with longitudinal CV 0.141 (the 0M
+  complaint was that bands read as constant stripes); roughness at a fixed
+  track sample 0.86 → 0.744 (Δ −0.116; −0.128 at exact track centre where
+  polish = 1); kerb edge mask 0.890 with combined edge albedo gain −0.269.
+  The mask only covers the carriageway strip (caller applies it to road UVs);
+  the library does not bake the road texture.
+- **KI-39 — Scanned asphalt 1024² aggregate can pore-slip/alias at very close or grazing views; mip chain is box-filtered.**
+  The 8 m asphalt tile is 1024² (1.28 px/cm) with albedo high-pass gain 1.80
+  about a 2 px Gaussian (10 m footprint = 2×2 block-average → 512²: high-pass
+  std **10.5 DN** ≥ 8 gate, v0.6.0 procedural was 2.3 DN; luma 0.190, sat
+  0.112, normal XY 1.30). At < ~2 m distance or on near-grazing slopes the
+  aggregate stones sit below the 10 m gate and will pore-slip (sub-texel
+  shimmer) under the renderer's sampler until mip 1–2; `mat_tile_mips` uses
+  a plain 2×2 box filter, which softens normal/albedo aggregate over the
+  chain (no variance-preserving normal mip, no parallax). Mitigation is the
+  renderer's anisotropy/mip bias; the gate in the tests is the 10 m 512²
+  high-pass ≥ 8 DN.
+- **KI-40 — Dry-ground tile is tuned for Golden's capture; the palette only swaps ground slots.**
+  `MAT_DRY_GROUND` tile R−G is **+20.41 DN** (target +20.4; capture projection
+  in 0M measured R−G ≈ +8.9 after the app's capture tone — the library's
+  gain-only probe over the tile gives capture G−R −1.71 / sat 0.407 because
+  the capture additionally adds light/haze; the library test asserts only the
+  tile R−G and the dry-palette chunk bake ≥ +8 DN R−G). `biome_ground_for`
+  remaps only the `grassy`/`dry` splat slots (soil/scree/rock/gravel/snow
+  pass through) and keys on the WorldCover dominant class alone (no
+  fractional mix, no elevation/slope biome switching, no per-site bespoke
+  palette).

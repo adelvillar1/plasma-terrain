@@ -25,8 +25,14 @@ pub const MAT_ROCK: u64 = 4u64
 pub const MAT_GRAVEL: u64 = 5u64
 /// Material kind index: snow.
 pub const MAT_SNOW: u64 = 6u64
-/// Number of material kinds (7).
-pub const MAT_COUNT: u64 = 7u64
+/// Material kind index: scanned asphalt aggregate (roads, v0.7.0).
+pub const MAT_ASPHALT: u64 = 7u64
+/// Material kind index: scanned concrete pavers (sidewalks / kerbs, v0.7.0).
+pub const MAT_CONCRETE: u64 = 8u64
+/// Material kind index: scanned dry-biome ground mix (Golden scrub, v0.7.0).
+pub const MAT_DRY_GROUND: u64 = 9u64
+/// Number of material kinds (10).
+pub const MAT_COUNT: u64 = 10u64
 
 /// World size (metres) covered by one repeat of each material tile.
 pub fn mat_tile_m(kind: u64) -> f64 {
@@ -36,6 +42,9 @@ pub fn mat_tile_m(kind: u64) -> f64 {
     else if kind == MAT_SCREE { 5.0 }
     else if kind == MAT_ROCK { 8.0 }
     else if kind == MAT_GRAVEL { 2.5 }
+    else if kind == MAT_ASPHALT { 8.0 }
+    else if kind == MAT_CONCRETE { 2.4 }
+    else if kind == MAT_DRY_GROUND { 4.0 }
     else { 6.0 }
 }
 
@@ -47,6 +56,9 @@ pub fn mat_height_amp_m(kind: u64) -> f64 {
     else if kind == MAT_SCREE { 0.075 }
     else if kind == MAT_ROCK { 0.130 }
     else if kind == MAT_GRAVEL { 0.022 }
+    else if kind == MAT_ASPHALT { 0.012 }
+    else if kind == MAT_CONCRETE { 0.030 }
+    else if kind == MAT_DRY_GROUND { 0.055 }
     else { 0.070 }
 }
 
@@ -58,11 +70,15 @@ pub fn mat_normal_scale(kind: u64) -> f64 {
     else if kind == MAT_SCREE { 0.75 }
     else if kind == MAT_ROCK { 0.80 }
     else if kind == MAT_GRAVEL { 0.80 }
+    else if kind == MAT_ASPHALT { 0.85 }
+    else if kind == MAT_CONCRETE { 0.85 }
+    else if kind == MAT_DRY_GROUND { 0.60 }
     else { 0.60 }
 }
 
 /// Material display name (`"grass"`, `"dry"`, `"soil"`, `"scree"`, `"rock"`,
-/// `"gravel"`, `"snow"`); unknown kinds return `"snow"`.
+/// `"gravel"`, `"snow"`, `"asphalt"`, `"concrete"`, `"dry_ground"`); unknown
+/// kinds return `"snow"`.
 pub fn mat_name(kind: u64) -> str {
     if kind == MAT_GRASS { "grass" }
     else if kind == MAT_DRY { "dry" }
@@ -70,6 +86,9 @@ pub fn mat_name(kind: u64) -> str {
     else if kind == MAT_SCREE { "scree" }
     else if kind == MAT_ROCK { "rock" }
     else if kind == MAT_GRAVEL { "gravel" }
+    else if kind == MAT_ASPHALT { "asphalt" }
+    else if kind == MAT_CONCRETE { "concrete" }
+    else if kind == MAT_DRY_GROUND { "dry_ground" }
     else { "snow" }
 }
 
@@ -448,6 +467,38 @@ priv fn canvas_base(mut c: TileCanvas, kind: u64, seed: u64) {
             c.cb[k] = (col[2] * f).to_f32()
             c.hr[k] = (0.0008 * grain).to_f32()
             c.rough[k] = 0.93f32
+        } else if kind == MAT_ASPHALT {
+            // v0.7.0 procedural fallback: dark aggregate mottle + fine speckle
+            let t = pfbm(s1, u, v, 24i64, 3u64)
+            let g2 = pnoise(s2, u, v, 190i64, 190i64) - 0.5
+            let base_v = 0.150 + 0.040 * t + 0.030 * g2
+            let tint = 0.94 + 0.08 * pnoise(s3, u, v, 9i64, 9i64)
+            c.cr[k] = (base_v * tint).to_f32()
+            c.cg[k] = (base_v * 0.955 * tint).to_f32()
+            c.cb[k] = (base_v * 0.925 * tint).to_f32()
+            c.hr[k] = (0.0025 * (t - 0.5) + 0.0015 * grain).to_f32()
+            c.rough[k] = (0.86 + 0.05 * (t - 0.5)).to_f32()
+        } else if kind == MAT_CONCRETE {
+            // v0.7.0 procedural fallback: light grey pavers with mottle
+            let t = pfbm(s1, u, v, 6i64, 3u64)
+            let g2 = pnoise(s2, u, v, 170i64, 170i64) - 0.5
+            let base_v = 0.545 + 0.045 * t + 0.020 * g2
+            c.cr[k] = (base_v * 1.010).to_f32()
+            c.cg[k] = (base_v * 0.955).to_f32()
+            c.cb[k] = (base_v * 0.915).to_f32()
+            c.hr[k] = (0.006 * (t - 0.5) + 0.002 * grain).to_f32()
+            c.rough[k] = (0.88 + 0.05 * (t - 0.5)).to_f32()
+        } else if kind == MAT_DRY_GROUND {
+            // v0.7.0 procedural fallback: warm straw / ochre dry ground
+            let t = pfbm(s1, u, v, 7i64, 3u64)
+            let t2 = pfbm(s2, u, v, 23i64, 2u64)
+            let col = m4_mix3(c_dry_brown(), m4_mix3(c_dry(), c_straw(), 0.45), smoothstep(0.22, 0.80, 0.68 * t + 0.32 * t2))
+            let f = 0.90 + 0.20 * pnoise(s3, u, v, 170i64, 170i64)
+            c.cr[k] = (col[0] * 1.16 * f).to_f32()
+            c.cg[k] = (col[1] * 0.96 * f).to_f32()
+            c.cb[k] = (col[2] * 0.84 * f).to_f32()
+            c.hr[k] = (-0.012 + 0.014 * (t - 0.5)).to_f32()
+            c.rough[k] = 0.95f32
         } else {
             let t = pfbm(s1, u, v, 4i64, 4u64)
             let rp = pfbm_aniso(s2, u, v, 9i64, 30i64, 2u64)
@@ -678,6 +729,51 @@ priv fn canvas_scatter(mut c: TileCanvas, kind: u64, seed: u64) {
             let col = gravel_col(s, m + 40000u64)
             stamp(mut c, cx, cy, r, r, 0.0, col[0] * 0.8, col[1] * 0.8, col[2] * 0.8, 0.9, 0.0016, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.65)
             m += 1u64
+        }
+    } else if kind == MAT_ASPHALT {
+        // v0.7.0 procedural fallback: fine aggregate chips (light stone + dark pores)
+        let m = 0u64
+        while m < 5200u64 {
+            let cx = m4_rnd(s, m, 11u64) * nf
+            let cy = m4_rnd(s, m, 12u64) * nf
+            let r = (0.6 + m4_rnd(s, m, 13u64) * 1.5) * px_scale
+            let kk = 0.62 + 0.85 * m4_rnd(s, m, 14u64)
+            stamp(mut c, cx, cy, r, r * (0.6 + 0.6 * m4_rnd(s, m, 15u64)), m4_rnd(s, m, 16u64) * 3.14159, 0.200 * kk, 0.190 * kk, 0.178 * kk, 0.86, 0.0010, 0.0, 0.0, 0.0, 0u64, 0.25, 0.0, 0.55)
+            m += 1u64
+        }
+    } else if kind == MAT_CONCRETE {
+        // v0.7.0 procedural fallback: subtle pores and stone flecks
+        let m = 0u64
+        while m < 3000u64 {
+            let cx = m4_rnd(s, m, 21u64) * nf
+            let cy = m4_rnd(s, m, 22u64) * nf
+            let r = (0.7 + m4_rnd(s, m, 23u64) * 1.8) * px_scale
+            let kk = 0.78 + 0.34 * m4_rnd(s, m, 24u64)
+            let g2 = 0.62 * kk
+            stamp(mut c, cx, cy, r, r, 0.0, g2, g2 * 0.955, g2 * 0.915, 0.88, 0.0012, 0.0, 0.0, 0.0, 0u64, 0.2, 0.0, 0.45)
+            m += 1u64
+        }
+    } else if kind == MAT_DRY_GROUND {
+        // v0.7.0 procedural fallback: dry tufts + scattered pebbles
+        let t = 0u64
+        while t < 560u64 {
+            let cx = m4_rnd(s, t, 201u64) * nf
+            let cy = m4_rnd(s, t, 202u64) * nf
+            let col = dry_col(s, t + 14000u64)
+            let len = (8.0 + m4_rnd(s, t, 203u64) * 24.0) * px_scale
+            let wid = (0.6 + m4_rnd(s, t, 204u64) * 0.9) * px_scale
+            let ang = m4_rnd(s, t, 205u64) * 3.14159
+            stamp(mut c, cx, cy, len, wid, ang, col[0] * 1.08, col[1] * 0.94, col[2] * 0.80, 0.94, 0.007, 0.0, 0.0, 0.0, 0u64, 0.0, 0.0, 0.85)
+            t += 1u64
+        }
+        let p = 0u64
+        while p < 260u64 {
+            let cx = m4_rnd(s, p, 31u64) * nf
+            let cy = m4_rnd(s, p, 32u64) * nf
+            let r = (1.4 + m4_rnd(s, p, 33u64) * 3.2) * px_scale
+            let col = gravel_col(s, p + 700u64)
+            stamp(mut c, cx, cy, r, r * (0.7 + 0.5 * m4_rnd(s, p, 34u64)), m4_rnd(s, p, 35u64) * 3.14159, col[0] * 1.10, col[1] * 0.96, col[2] * 0.82, 0.90, 0.004 + 0.004 * m4_rnd(s, p, 36u64), 0.2, m4_rnd(s, p, 37u64) * 2.0 - 1.0, m4_rnd(s, p, 38u64) * 2.0 - 1.0, 1u64, 0.5, 0.86, 1.0)
+            p += 1u64
         }
     } else if kind == MAT_ROCK {
         // mineral stains: soft dark vertical streaks
@@ -1281,6 +1377,136 @@ pub fn MaterialParamsV4.chicago() -> MaterialParamsV4 {
     }
 }
 
+// ---- lawn tone v7 + biome ground palette (v0.7.0, Wave 13 0M) ----
+
+/// v0.7.0 lawn tile tone: mean R/G ratio (green balance) applied before the
+/// chroma scale (tile mean R = 1.00·G).
+pub const LAWN_TONE_V7_R_RATIO: f64 = 1.00
+/// v0.7.0 lawn tile tone: mean B/G ratio before the chroma scale.
+pub const LAWN_TONE_V7_B_RATIO: f64 = 0.62
+/// v0.7.0 lawn tile tone: chroma scale about luma (×0.22) so the near-neutral
+/// tile survives the capture lighting + ACES (which roughly triples apparent
+/// saturation). The shipped 512² tile mean is (102.4, 102.4, 93.5), tile
+/// saturation ~0.096.
+pub const LAWN_TONE_V7_CHROMA: f64 = 0.22
+/// v0.7.0 lawn tile target mean sRGB luma (0.400).
+pub const LAWN_TONE_V7_TARGET_LUMA: f64 = 0.400
+/// App terrain capture-tone gains (R/G/B multipliers applied at capture; the
+/// 0M calibration target is measured through these): R ×0.88, G ×1.02, B ×0.94.
+pub const TERRAIN_CAPTURE_TONE_R: f64 = 0.88
+pub const TERRAIN_CAPTURE_TONE_G: f64 = 1.02
+pub const TERRAIN_CAPTURE_TONE_B: f64 = 0.94
+/// Gate (0M AC7): capture-tone G−R window for the v7 lawn (DN).
+pub const LAWN_TONE_V7_CAPTURE_G_MINUS_R_MIN: f64 = 12.0
+pub const LAWN_TONE_V7_CAPTURE_G_MINUS_R_MAX: f64 = 20.0
+/// Gate (0M AC7): capture-tone saturation ceiling for the v7 lawn.
+pub const LAWN_TONE_V7_CAPTURE_SAT_MAX: f64 = 0.35
+
+/// Pure lawn tone v7 per-pixel transform (v0.7.0, spike 0M): given a pixel
+/// `rgb` and the input tile's mean `tile_mean_rgb` (both in the same units,
+/// e.g. 0..1 sRGB), returns the transformed pixel. Balance mean R and B to
+/// `LAWN_TONE_V7_R_RATIO`/`LAWN_TONE_V7_B_RATIO` × mean G, scale chroma about
+/// luma by `LAWN_TONE_V7_CHROMA`, then re-normalise mean luma to the input
+/// tile mean luma. `scripts/gen_material_tiles.py` applies the identical
+/// transform to the quantised Grass004 tile; the capture-tone projection
+/// (`lawn_v7_capture_probe`) gates G−R +12..+20 DN, sat ≤ 0.35.
+pub fn lawn_tone_v7(rgb: [f64; 3], tile_mean_rgb: [f64; 3]) -> [f64; 3] {
+    let mr = tile_mean_rgb[0]
+    let mg = tile_mean_rgb[1]
+    let mb = tile_mean_rgb[2]
+    let g0 = if mg > 1.0e-6 { mg } else { 1.0e-6 }
+    let kr = LAWN_TONE_V7_R_RATIO * g0 / if mr > 1.0e-6 { mr } else { 1.0e-6 }
+    let kb = LAWN_TONE_V7_B_RATIO * g0 / if mb > 1.0e-6 { mb } else { 1.0e-6 }
+    let r1 = rgb[0] * kr
+    let g1 = rgb[1]
+    let b1 = rgb[2] * kb
+    let l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1
+    let r2 = l1 + (r1 - l1) * LAWN_TONE_V7_CHROMA
+    let g2 = l1 + (g1 - l1) * LAWN_TONE_V7_CHROMA
+    let b2 = l1 + (b1 - l1) * LAWN_TONE_V7_CHROMA
+    let l_in = 0.299 * mr + 0.587 * mg + 0.114 * mb
+    let l_bal = 0.299 * (mr * kr) + 0.587 * mg + 0.114 * (mb * kb)
+    let gain = if l_bal > 1.0e-6 { l_in / l_bal } else { 1.0 }
+    [r2 * gain, g2 * gain, b2 * gain]
+}
+
+/// Applies the documented terrain capture-tone gains to a linear/sRGB triple
+/// (the calibration probe used by the v7 lawn tests: 0M measured Golden lawn
+/// G−R +14.11 / sat 0.325 and Chicago lawn +14.87 / 0.280 through the full
+/// pipeline; this gain-only probe gives G−R +14.34 / sat 0.161 on the tile).
+pub fn lawn_v7_capture_probe(rgb: [f64; 3]) -> [f64; 3] {
+    [
+        rgb[0] * TERRAIN_CAPTURE_TONE_R,
+        rgb[1] * TERRAIN_CAPTURE_TONE_G,
+        rgb[2] * TERRAIN_CAPTURE_TONE_B,
+    ]
+}
+
+/// Ground palette (v0.7.0): which material kinds the splat's grass and dry
+/// slots sample. `.lush()` = green lawn (MAT_GRASS + MAT_DRY); `.dry_biome()` =
+/// Golden scrub (both slots MAT_DRY_GROUND, tile R−G +20.4 DN).
+@derive(Copy, Eq)
+pub struct GroundPalette {
+    pub dry: bool,
+    pub grass_kind: u64,
+    pub dry_kind: u64,
+}
+
+/// Lush palette (Chicago-style lawn): grass slot → MAT_GRASS (tone v7, capture
+/// G−R +12..+20, sat ≤ 0.35); dry slot → MAT_DRY.
+pub fn GroundPalette.lush() -> GroundPalette {
+    GroundPalette { dry: false, grass_kind: MAT_GRASS, dry_kind: MAT_DRY }
+}
+
+/// Dry-biome palette (Golden scrub): both grass and dry splat slots render the
+/// scanned dry-ground mix (rocky_trail_02 + 30 % brown_mud_dry, tile R−G
+/// +20.4 DN → capture R−G ≈ +8.9 in 0M).
+pub fn GroundPalette.dry_biome() -> GroundPalette {
+    GroundPalette { dry: true, grass_kind: MAT_DRY_GROUND, dry_kind: MAT_DRY_GROUND }
+}
+
+/// WorldCover dominant class → ground palette (v0.7.0). Scrub-dominant
+/// (`CLASS_SCRUB`) or no-cover (`CLASS_NONE`) → dry-biome palette; grass, tree,
+/// built, water and unknown classes → lush palette.
+pub fn biome_ground_for(dominant_class: u8) -> GroundPalette {
+    if dominant_class == 2u8 || dominant_class == 0u8 {
+        GroundPalette.dry_biome()
+    } else {
+        GroundPalette.lush()
+    }
+}
+
+/// Dominant WorldCover class from 6 class fractions (`CLASS_NONE`..`CLASS_WATER`
+/// as in `placement.blood`): argmax, ties keep the lower class index; all
+/// non-positive → `CLASS_NONE`.
+pub fn dominant_class_from_fracs(fracs: [f64; 6]) -> u8 {
+    let best = 0u8
+    let best_v = -1.0
+    let i = 0u64
+    while i < 6u64 {
+        let v = fracs[i]
+        if v > best_v {
+            best_v = v
+            best = i.to_u8()
+        }
+        i += 1u64
+    }
+    if best_v <= 0.0 { 0u8 } else { best }
+}
+
+/// Convenience: dominant class from class fractions → `biome_ground_for`.
+pub fn biome_ground_for_fracs(fracs: [f64; 6]) -> GroundPalette {
+    biome_ground_for(dominant_class_from_fracs(fracs))
+}
+
+/// Maps a splat slot's material kind through the palette (grass/dry slots only;
+/// soil/scree/rock/gravel/snow pass through unchanged).
+pub fn ground_palette_kind(pal: GroundPalette, kind: u64) -> u64 {
+    if kind == MAT_GRASS { pal.grass_kind }
+    else if kind == MAT_DRY { pal.dry_kind }
+    else { kind }
+}
+
 /// v4 splat weights (7 materials, sum = 1).
 @derive(Copy)
 pub struct SplatW {
@@ -1396,9 +1622,9 @@ pub fn mat_set_from_tiles(tiles: Vec<MatTile>) -> MatSet {
     MatSet { mips: mips }
 }
 
-/// Builds the full material set (7 tiles + mip chains), `n` x `n` texels.
+/// Builds the full material set (all 10 tiles + mip chains), `n` x `n` texels.
 pub fn mat_set_new(seed: u64, n: u64) -> MatSet {
-    let mips = Vec.with_capacity<MatTileMips>(7u64)
+    let mips = Vec.with_capacity<MatTileMips>(MAT_COUNT)
     let k = 0u64
     while k < MAT_COUNT {
         mips.push(mat_tile_mips(mat_tile_new(k, seed, n)))
@@ -1408,10 +1634,18 @@ pub fn mat_set_new(seed: u64, n: u64) -> MatSet {
 }
 
 /// Raw bytes of the 3 shipped maps of a set (albedo + normal_height + orm,
-/// base level): `7 * 3 * n * n * 4`.
+/// base level), summed per kind from each tile's own base resolution
+/// (`3 * n_kind² * 4` bytes each; v0.7.0 asphalt is 1024², the other nine
+/// kinds 512² → 39.0 MiB for the 10-kind scanned set).
 pub fn mat_set_bytes(m: view MatSet) -> u64 {
-    let n = m.mips[0u64].levels[0u64].n
-    MAT_COUNT * 3u64 * n * n * 4u64
+    let total = 0u64
+    let k = 0u64
+    while k < m.mips.len() {
+        let n = m.mips[k].levels[0u64].n
+        total += 3u64 * n * n * 4u64
+        k += 1u64
+    }
+    total
 }
 
 /// Bilinear sample of one map of a material tile at the mip level chosen for
@@ -1434,10 +1668,10 @@ priv fn tile_at(m: view MatSet, kind: u64, u: f64, v: f64, foot_m: f64, which: u
     }
 }
 
-/// Computes v4 chunk material: tile-sampled splat albedo, tangent normal from
-/// the tile normal maps (triplanar on cliffs), ORM (DEM cavity AO x tile AO,
-/// blended roughness), macro + meso + micro variation, and the v0.6.0
-/// two-scale lawn macro (34 m + 9 m luma / green-straw drift on grass texels).
+/// Computes v4 chunk material with the **lush** ground palette (equivalent to
+/// `bake_chunk_material_v4_palette(..., GroundPalette.lush())`); all existing
+/// v0.4–v0.6 consumers keep this signature and byte behaviour for a given
+/// `MatSet`.
 ///
 /// **Heightfield contract (KI-33, v0.6.0):** pass a heightfield whose heights
 /// are **absolute metres** (e.g. `heightfield_from_dem_grid`). The snow
@@ -1450,6 +1684,19 @@ priv fn tile_at(m: view MatSet, kind: u64, u: f64, v: f64, foot_m: f64, which: u
 pub fn bake_chunk_material_v4(
     hf: Heightfield, chunk: ChunkMesh, params: MaterialParamsV4,
     m: view MatSet, sm: view SurfaceMaps,
+) -> ChunkTex {
+    bake_chunk_material_v4_palette(hf, chunk, params, m, sm, GroundPalette.lush())
+}
+
+/// v0.7.0 biome-palette bake: identical to `bake_chunk_material_v4` except the
+/// splat's grass and dry slots are remapped through `pal` (see
+/// `ground_palette_kind` / `biome_ground_for`). `.lush()` is byte-identical to
+/// `bake_chunk_material_v4`; `.dry_biome()` renders both ground slots with
+/// MAT_DRY_GROUND (Golden scrub; tile R−G +20.4 DN).
+pub fn bake_chunk_material_v4_palette(
+    hf: Heightfield, chunk: ChunkMesh, params: MaterialParamsV4,
+    m: view MatSet, sm: view SurfaceMaps,
+    pal: GroundPalette,
 ) -> ChunkTex {
     let w = if chunk.tex_w < 4u64 { 4u64 } else { chunk.tex_w }
     let hh = if chunk.tex_h < 2u64 { 2u64 } else { chunk.tex_h }
@@ -1581,7 +1828,7 @@ pub fn bake_chunk_material_v4(
             while kg < 5u64 {
                 let wt = wts[kg]
                 if wt > 0.004 {
-                    let mk = kinds[kg]
+                    let mk = ground_palette_kind(pal, kinds[kg])
                     let tm = mat_tile_m(mk)
                     let a0 = tile_at(m, mk, x / tm, z / tm, foot, 0u64)
                     let n0 = tile_at(m, mk, x / tm, z / tm, foot, 1u64)

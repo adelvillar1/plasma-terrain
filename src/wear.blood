@@ -1,0 +1,203 @@
+/// Road wear rules for `terrain` (v0.7.0, Wave 13 0M): pure field functions
+/// plus baked mask textures for the road bake/draw path.
+///
+/// A two-lane carriageway carries four wheel tracks (lane centres at 25 % and
+/// 75 % of the carriageway width, ±`ROAD_WEAR_WHEEL_OFFSET_M`), each a 0.50 m
+/// band feathered at the edges with **longitudinal intensity and lateral
+/// wander variation** (spike 0M: constant bands read as stripes; the wheel
+/// polish must also be roughness-driven — Δroughness −0.128 at full polish,
+/// albedo only +1.7 DN). Kerb grime is a 0.25 m splash band fading inward
+/// (0M: 14.9 % coverage, −6.6 DN mean at 0.86 roughness), and gutter streaks
+/// a narrow broken 0.16 m dark line at the same edge.
+///
+/// **Mask texture contract (RGBA8, u across, v along):**
+/// - **R** = wheel-track polish (0..1): roughness −= 0.128·R, albedo ×= 1 + 0.06·R
+/// - **G** = kerb grime (0..1): roughness += 0.10·G, albedo ×= 1 − 0.22·G
+/// - **B** = gutter streak (0..1): roughness += 0.04·B, albedo ×= 1 − 0.12·B
+/// - **A** = 255
+///
+/// `u` spans the carriageway width (`0` = left kerb, `1` = right kerb); the
+/// row `py` maps to `v_m = (py + 0.5) / h * length_m`. Pure, deterministic.
+namespace terrain
+
+/// Lateral offset (metres) of each wheel track from its lane centre.
+pub const ROAD_WEAR_WHEEL_OFFSET_M: f64 = 0.35
+/// Half-width (metres) of one wheel track band (full 0.50 m band).
+pub const ROAD_WEAR_WHEEL_HALF_M: f64 = 0.25
+/// Roughness delta at full wheel polish (0.86 → 0.732 in 0M).
+pub const ROAD_WEAR_WHEEL_ROUGH_DELTA: f64 = 0.128
+/// Albedo gain at full wheel polish (+6 %; +1.7 DN on the scanned asphalt).
+pub const ROAD_WEAR_WHEEL_ALBEDO_GAIN: f64 = 0.06
+/// Kerb splash-grime band width (metres) from each carriageway edge.
+pub const ROAD_WEAR_KERB_BAND_M: f64 = 0.25
+/// Albedo darkening at full kerb grime (−22 %; −6.6 DN in 0M).
+pub const ROAD_WEAR_KERB_DARKEN: f64 = 0.22
+/// Roughness increase at full kerb grime.
+pub const ROAD_WEAR_KERB_ROUGH_GAIN: f64 = 0.10
+/// Gutter streak band width (metres) from each carriageway edge.
+pub const ROAD_WEAR_GUTTER_BAND_M: f64 = 0.16
+/// Albedo darkening at full gutter streak.
+pub const ROAD_WEAR_GUTTER_DARKEN: f64 = 0.12
+/// Roughness increase at full gutter streak.
+pub const ROAD_WEAR_GUTTER_ROUGH_GAIN: f64 = 0.04
+/// Lane-centre positions as fractions of the carriageway width (2 lanes).
+pub const ROAD_WEAR_LANE_CENTRES: [f64; 2] = [0.25, 0.75]
+
+/// Road wear parameters for one carriageway strip (v0.7.0). `width_m` is the
+/// carriageway width across `u`; `length_m` the strip length along `v`.
+/// `seed` drives the longitudinal variation, lateral wander and kerb/gutter
+/// breakup. Copy value type.
+@derive(Copy)
+pub struct RoadWear {
+    pub width_m: f64
+    pub length_m: f64
+    pub lane_offset_m: f64
+    pub wheel_half_m: f64
+    pub wander_m: f64
+    pub coeff_var_min: f64
+    pub kerb_band_m: f64
+    pub gutter_band_m: f64
+    pub seed: u64
+}
+
+/// Builds the road-wear parameters for a carriageway strip: `width_m` clamps
+/// to `3.0..=20.0 m`, `length_m` clamps to `>= 1.0 m`; two lanes at 25 % / 75 %
+/// of the width, 0.35 m track offset, 0.25 m wheel half-band, 0.20 m lateral
+/// wander, 0.40 intensity floor, 0.25 m kerb band, 0.16 m gutter band.
+pub fn road_wear_for(width_m: f64, length_m: f64, seed: u64) -> RoadWear {
+    let w = clamp_f64(width_m, 3.0, 20.0)
+    let l = if length_m > 1.0 { length_m } else { 1.0 }
+    RoadWear {
+        width_m: w,
+        length_m: l,
+        lane_offset_m: ROAD_WEAR_WHEEL_OFFSET_M,
+        wheel_half_m: ROAD_WEAR_WHEEL_HALF_M,
+        wander_m: 0.20,
+        coeff_var_min: 0.40,
+        kerb_band_m: ROAD_WEAR_KERB_BAND_M,
+        gutter_band_m: ROAD_WEAR_GUTTER_BAND_M,
+        seed: seed,
+    }
+}
+
+/// One sample of the road wear field (all mask channels 0..1 plus the derived
+/// roughness delta and albedo gain to apply to the scanned road surface).
+@derive(Copy)
+pub struct RoadWearSample {
+    pub wheel: f64
+    pub kerb: f64
+    pub gutter: f64
+    pub roughness_delta: f64
+    pub albedo_gain: f64
+}
+
+/// Pure road wear sample at carriageway coordinates `u` (across 0..1, clamped)
+/// and `v_m` (metres along the strip). Deterministic in `w.seed`.
+pub fn road_wear_at(w: RoadWear, u: f64, v_m: f64) -> RoadWearSample {
+    let uc = clamp_f64(u, 0.0, 1.0)
+    let x = uc * w.width_m
+    let v = if v_m > 0.0 { v_m } else { 0.0 }
+    // ---- wheel tracks: two lanes × two tracks, longitudinal variation ----
+    let mut_wheel: f64 = 0.0
+    let li = 0u64
+    while li < 2u64 {
+        let lane_c = w.width_m * ROAD_WEAR_LANE_CENTRES[li]
+        let lane_s = w.seed + li * 1013u64 + 17u64
+        // intensity: slow (~22 m) + medium (~6 m) longitudinal patchiness
+        let slow = noise2(seed_stream(lane_s, 1u64), v * 0.045, 0.5)
+        let med = noise2(seed_stream(lane_s, 2u64), v * 0.16, 0.5)
+        let var_i = w.coeff_var_min + (1.0 - w.coeff_var_min) * clamp_f64(0.65 * slow + 0.35 * med, 0.0, 1.0)
+        let s = -1i64
+        while s <= 1i64 {
+            let sf = s.to_f64()
+            let track_seed = seed_stream(lane_s, if s < 0i64 { 3u64 } else { 4u64 })
+            // lateral wander: driver line drifts ±wander_m along the strip
+            let wander = (noise2(track_seed, v * 0.013, 0.5) - 0.5) * 2.0 * w.wander_m
+            let d = std.f64.abs(x - (lane_c + sf * w.lane_offset_m + wander))
+            let core = w.wheel_half_m * 0.70
+            let band = 1.0 - smoothstep(core, w.wheel_half_m, d)
+            let wgt = band * var_i
+            if wgt > mut_wheel { mut_wheel = wgt }
+            s += 2i64
+        }
+        li += 1u64
+    }
+    let edge = if x < w.width_m - x { x } else { w.width_m - x }
+    // ---- kerb grime: 0.25 m edge band with breakup noise ----
+    let k0 = 1.0 - smoothstep(w.kerb_band_m * 0.35, w.kerb_band_m, edge)
+    let kn = 0.55 + 0.45 * noise2(seed_stream(w.seed, 31u64), v * 0.42, edge * 2.5)
+    let kerb = k0 * kn
+    // ---- gutter streaks: narrow broken dark line at the kerb line ----
+    let g0 = 1.0 - smoothstep(w.gutter_band_m * 0.25, w.gutter_band_m, edge)
+    let streak = smoothstep(0.34, 0.72, noise2(seed_stream(w.seed, 41u64), v * 0.13, 0.37))
+    let gutter = g0 * (0.25 + 0.75 * streak)
+    let rough_delta = -ROAD_WEAR_WHEEL_ROUGH_DELTA * mut_wheel
+        + ROAD_WEAR_KERB_ROUGH_GAIN * kerb
+        + ROAD_WEAR_GUTTER_ROUGH_GAIN * gutter
+    let alb_gain = ROAD_WEAR_WHEEL_ALBEDO_GAIN * mut_wheel
+        - ROAD_WEAR_KERB_DARKEN * kerb
+        - ROAD_WEAR_GUTTER_DARKEN * gutter
+    RoadWearSample {
+        wheel: mut_wheel,
+        kerb: kerb,
+        gutter: gutter,
+        roughness_delta: rough_delta,
+        albedo_gain: alb_gain,
+    }
+}
+
+/// Applies the wear albedo gain to a base albedo value (`0..1`), clamped.
+pub fn road_wear_apply_albedo(s: RoadWearSample, albedo: f64) -> f64 {
+    clamp_f64(albedo * (1.0 + s.albedo_gain), 0.0, 1.0)
+}
+
+/// Applies the wear roughness delta to a base roughness (`0..1`), clamped
+/// `0.05..=1.0` (0.86 at full wheel polish → 0.732).
+pub fn road_wear_apply_roughness(s: RoadWearSample, roughness: f64) -> f64 {
+    clamp_f64(roughness + s.roughness_delta, 0.05, 1.0)
+}
+
+/// Baked road wear masks: `w` x `h` RGBA8 (R = wheel polish, G = kerb grime,
+/// B = gutter streak, A = 255). `u` across 0..1 maps to columns, rows to
+/// `v_m = (py + 0.5) / h * w.length_m` (see the module contract).
+pub struct WearMasks {
+    pub w: u64
+    pub h: u64
+    pub width_m: f64
+    pub length_m: f64
+    pub rgba: Vec<u8>
+}
+
+/// Bakes the road wear masks for `w` at `tex_w` x `tex_h` (each clamped `>= 2`)
+/// following the RGBA channel contract above. Deterministic.
+pub fn road_wear_masks(w: RoadWear, tex_w: u64, tex_h: u64) -> WearMasks {
+    let tw = if tex_w < 2u64 { 2u64 } else { tex_w }
+    let th = if tex_h < 2u64 { 2u64 } else { tex_h }
+    let rgba = Vec.with_capacity<u8>(tw * th * 4u64)
+    let py = 0u64
+    while py < th {
+        let v_m = (py.to_f64() + 0.5) / th.to_f64() * w.length_m
+        let px = 0u64
+        while px < tw {
+            let u = (px.to_f64() + 0.5) / tw.to_f64()
+            let s = road_wear_at(w, u, v_m)
+            rgba.push(unit_u8(s.wheel))
+            rgba.push(unit_u8(s.kerb))
+            rgba.push(unit_u8(s.gutter))
+            rgba.push(255u8)
+            px += 1u64
+        }
+        py += 1u64
+    }
+    WearMasks { w: tw, h: th, width_m: w.width_m, length_m: w.length_m, rgba: rgba }
+}
+
+priv fn unit_u8(v: f64) -> u8 {
+    let c = clamp_f64(v, 0.0, 1.0)
+    (c * 255.0 + 0.5).to_u64().to_u8()
+}
+
+/// PNG-ready view of a baked road wear mask.
+pub fn road_wear_png(m: WearMasks) -> png.Image {
+    png.Image { w: m.w, h: m.h, rgba: m.rgba.clone() }
+}

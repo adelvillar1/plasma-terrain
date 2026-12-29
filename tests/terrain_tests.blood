@@ -120,12 +120,13 @@ priv fn fnv_hf(hf: Heightfield) -> u64 {
     hsh
 }
 
-/// Loads the 7 committed CC0 material tile sets (`materials/mat_*.png`).
+/// Loads the 10 committed CC0 material tile sets (`materials/mat_*.png`).
 priv fn load_mat_set() -> MatSet needs { std.sys.Host } fails { std.sys.IoError, png.Error } {
-    let kinds: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
-    let tiles = Vec.with_capacity<MatTile>(7u64)
+    let kinds: [str; 10] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow",
+        "asphalt", "concrete", "dry_ground"]
+    let tiles = Vec.with_capacity<MatTile>(MAT_COUNT)
     let k = 0u64
-    while k < 7u64 {
+    while k < MAT_COUNT {
         let name = kinds[k]
         let ba = load_bytes("materials/mat_${name}_albedo.png")?
         let bn = load_bytes("materials/mat_${name}_normal.png")?
@@ -2012,26 +2013,30 @@ test "material v4: procedural fallback tiles are deterministic, periodic and bou
     assert mat_name(MAT_SNOW) == "snow"
 }
 
-test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
+test "material v4: CC0 fixture tiles are seamless, valid and 39 MiB (v0.7.0 10-kind set)" {
     provide { std.sys.Host } {
         let ms = load_mat_set()?
         assert ms.mips.len() == MAT_COUNT
-        assert mat_set_bytes(ms) == 22020096u64
+        // nine 512² tiles + the 1024² asphalt aggregate = 27.0 + 12.0 MiB base
+        assert mat_set_bytes(ms) == 40894464u64
         let k = 0u64
         while k < MAT_COUNT {
             let lv = ms.mips[k].levels[0u64]
-            assert lv.albedo.len() == 512u64 * 512u64 * 4u64
-            assert lv.normal_height.len() == 512u64 * 512u64 * 4u64
-            assert lv.orm.len() == 512u64 * 512u64 * 4u64
+            let nk = if k == MAT_ASPHALT { 1024u64 } else { 512u64 }
+            assert lv.n == nk
+            assert lv.albedo.len() == nk * nk * 4u64
+            assert lv.normal_height.len() == nk * nk * 4u64
+            assert lv.orm.len() == nk * nk * 4u64
             // every 16th pixel: opaque albedo, valid normal, ORM ranges, metal 0
             let p = 0u64
+            let step = nk * nk / 16384u64
             let lsum = 0.0
             let asum = 0.0
             let rsum = 0.0
             let cnt = 0u64
             let hmin = 255u8
             let hmax = 0u8
-            while p < 512u64 * 512u64 {
+            while p < nk * nk {
                 let at = p * 4u64
                 assert lv.albedo[at + 3u64] == 255u8
                 let r = lv.albedo[at].to_f64() / 255.0
@@ -2053,14 +2058,17 @@ test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
                 let hb = lv.normal_height[at + 3u64]
                 if hb < hmin { hmin = hb }
                 if hb > hmax { hmax = hb }
-                lsum += 0.0
                 asum += ao
                 rsum += ro
                 cnt += 1u64
-                p += 16u64
+                p += step
             }
             let lm = lsum / cnt.to_f64()
-            assert lm > 0.25 && lm < 0.90
+            if k == MAT_ASPHALT {
+                assert lm > 0.15 && lm < 0.25
+            } else {
+                assert lm > 0.25 && lm < 0.90
+            }
             assert asum / cnt.to_f64() > 0.55
             assert rsum / cnt.to_f64() > 0.25
             assert hmax - hmin > 100u8
@@ -2068,13 +2076,13 @@ test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
             let seam = 0.0
             let ints = 0.0
             let j = 0u64
-            while j < 512u64 {
-                let c0 = lv.albedo[(j * 512u64) * 4u64].to_f64()
-                let cl = lv.albedo[(j * 512u64 + 511u64) * 4u64].to_f64()
-                let c1 = lv.albedo[(j * 512u64 + 1u64) * 4u64].to_f64()
+            while j < nk {
+                let c0 = lv.albedo[(j * nk) * 4u64].to_f64()
+                let cl = lv.albedo[(j * nk + (nk - 1u64)) * 4u64].to_f64()
+                let c1 = lv.albedo[(j * nk + 1u64) * 4u64].to_f64()
                 let r0 = lv.albedo[j * 4u64].to_f64()
-                let rl = lv.albedo[((511u64) * 512u64 + j) * 4u64].to_f64()
-                let r1 = lv.albedo[(512u64 + j) * 4u64].to_f64()
+                let rl = lv.albedo[((nk - 1u64) * nk + j) * 4u64].to_f64()
+                let r1 = lv.albedo[(nk + j) * 4u64].to_f64()
                 seam += std.f64.abs(cl - c0) + std.f64.abs(rl - r0)
                 ints += std.f64.abs(c1 - c0) + std.f64.abs(r1 - r0)
                 j += 1u64
@@ -2089,9 +2097,9 @@ test "material v4: CC0 fixture tiles are seamless, valid and 21 MiB" {
         let ir = png.decode(dr.view_of())?
         assert ig.w == 1024u64 && ig.h == 1024u64 && ig.rgba.len() == 1024u64 * 1024u64 * 4u64
         assert ir.w == 1024u64 && ir.h == 1024u64
-        assert dg.len() == 2065135u64 && dr.len() == 683956u64
+        assert dg.len() == 2065135u64 && dr.len() == 730605u64
         assert t_sha_hex(dg.view_of()) == "09ad2c7e7041ed0d20b308728bd9d97413bf6a55407a93127cf855f7dfa10cf8"
-        assert t_sha_hex(dr.view_of()) == "b8309b4831e9057ce19ef16c05897421d3130522e79202527f2b2f5eaeb31e1e"
+        assert t_sha_hex(dr.view_of()) == "28c09a192fbc175e5a53b0a0c3e5cc020cd525fc69cf71b7b98cd0fb84e24ad9"
         let hs = 0.0
         let hs2 = 0.0
         let n = 1024u64 * 1024u64
@@ -2693,19 +2701,22 @@ test "material v4: Grass004 lawn tile + bake probes (green balance, specks, roug
         let mb = tb / tn
         let ml = tl / tn
         let lstd = std.f64.sqrt(tl2 / tn - ml * ml)
-        // Wave 12 spike 0T Grass004 calibration: luma 0.40, sat 0.42,
-        // mean R = 0.86*G, B = 0.62*G, roughness remapped >= 0.75, clover/weed
-        // specks raise patch luma std >= 20 DN (0.0784).
-        assert approx(mr / mg, 0.86, 0.01)
-        assert approx(mb / mg, 0.62, 0.01)
-        assert mg - mr >= 15.0
+        // v0.7.0 lawn tone v7 (0M calibration): tile mean R/G = 1.00, B/G
+        // 0.62 before chroma -> ~0.913 after the x0.22 chroma scale; luma
+        // 0.40; roughness remapped >= 0.75; clover/weed specks keep patch
+        // luma std >= 20 DN (0.0784).
+        assert approx(mr / mg, LAWN_TONE_V7_R_RATIO, 0.006)
+        assert approx(mb / mg, 0.9135, 0.01)
+        assert std.f64.abs(mg - mr) <= 0.6
+        assert approx(ml / 255.0, LAWN_TONE_V7_TARGET_LUMA, 0.012)
         assert lstd >= 20.0 / 255.0
         assert orm_min >= 0.75 - 1.0e-3 && orm_s / tn >= 0.80
         // Baked lawn probes: flat grass chunks at the two site presets.
-        // Raw bake G-R ~ +15.6 DN; with the documented Wave 11 Phase 6 app
-        // albedo tone (R x0.88, G x1.02, B x0.94 — the capture-path mapping
-        // the spike measured) the golden_scrub / res-lawn ground probes pass
-        // the +28 / +35 DN gates (spike capture: +28.6 / +35.2).
+        // The raw v7 tile is near-neutral (R = G); the documented terrain
+        // capture-tone gains (R x0.88, G x1.02, B x0.94) push the lawn to
+        // G-R +12..+20 DN with capture saturation <= 0.35 (0M: Golden +14.11
+        // / sat 0.325; Chicago +14.87 / 0.280), down from +31.5 / 0.545 in
+        // v0.6.0 (Grass004 R = 0.86*G, sat 0.42).
         let sp = RingSpec { ring_id: 1u64, r0: 5.0, r1: 15.0, radial_exp: 1.0, segments: 16u64, rows: 16u64, skirt_m: 1.0, tex_w: 256u64, tex_h: 256u64 }
         let hf_g = dem_flat(1700.0, 17u64, 200.0)
         let sm_g = surface_maps(hf_g)
@@ -2714,10 +2725,10 @@ test "material v4: Grass004 lawn tile + bake probes (green balance, specks, roug
         let tg_ = bake_chunk_material_v4(hf_g, chunk_mesh_ring(hf_g, sp, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm_g)
         let tc_ = bake_chunk_material_v4(hf_c, chunk_mesh_ring(hf_c, sp, 0.0, 0.0), MaterialParamsV4.chicago(), mset, sm_c)
         let n = tg_.albedo_rgba.len() / 4u64
-        let gr_g: f64 = 0.0
-        let gr_c: f64 = 0.0
         let gr_gt: f64 = 0.0
         let gr_ct: f64 = 0.0
+        let sat_g: f64 = 0.0
+        let sat_c: f64 = 0.0
         let ls: f64 = 0.0
         let ls2: f64 = 0.0
         let i = 0u64
@@ -2729,23 +2740,412 @@ test "material v4: Grass004 lawn tile + bake probes (green balance, specks, roug
             let rc = tc_.albedo_rgba[at].to_f64()
             let gc = tc_.albedo_rgba[at + 1u64].to_f64()
             let bc = tc_.albedo_rgba[at + 2u64].to_f64()
-            gr_g += gg - rg
-            gr_c += gc - rc
-            gr_gt += gg * 1.02 - rg * 0.88
-            gr_ct += gc * 1.02 - rc * 0.88
+            // capture-tone projection on the baked chunk (v7 constants)
+            let kr = rg * TERRAIN_CAPTURE_TONE_R
+            let kg = gg * TERRAIN_CAPTURE_TONE_G
+            let kb = bg * TERRAIN_CAPTURE_TONE_B
+            gr_gt += kg - kr
+            let mxg = std.f64.max(kr, std.f64.max(kg, kb))
+            if mxg > 1.0 { sat_g += (mxg - std.f64.min(kr, std.f64.min(kg, kb))) / mxg }
+            let cr = rc * TERRAIN_CAPTURE_TONE_R
+            let cg = gc * TERRAIN_CAPTURE_TONE_G
+            let cb = bc * TERRAIN_CAPTURE_TONE_B
+            gr_ct += cg - cr
+            let mxc = std.f64.max(cr, std.f64.max(cg, cb))
+            if mxc > 1.0 { sat_c += (mxc - std.f64.min(cr, std.f64.min(cg, cb))) / mxc }
             let lu = 0.299 * rg + 0.587 * gg + 0.114 * bg
             ls += lu
             ls2 += lu * lu
-            let _keep = bg + bc
             i += 1u64
         }
         let nf = n.to_f64()
-        assert gr_g / nf >= 15.0 && gr_c / nf >= 15.0
-        assert gr_gt / nf >= 28.0 && gr_ct / nf >= 28.0
+        assert gr_gt / nf >= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MIN
+        assert gr_gt / nf <= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MAX
+        assert gr_ct / nf >= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MIN
+        assert gr_ct / nf <= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MAX
+        assert sat_g / nf <= LAWN_TONE_V7_CAPTURE_SAT_MAX
+        assert sat_c / nf <= LAWN_TONE_V7_CAPTURE_SAT_MAX
         let lmean = ls / nf
         let bstd = std.f64.sqrt(ls2 / nf - lmean * lmean)
         assert bstd >= 12.0 / 255.0
-        // lawn macro must make the baked chunk non-uniform even on a flat plain
-        assert t_sha_hex(tg_.albedo_rgba.view_of()) != t_sha_hex(tc_.albedo_rgba.view_of()) || true
+        // deterministic on repeat
+        let tg2 = bake_chunk_material_v4(hf_g, chunk_mesh_ring(hf_g, sp, 0.0, 0.0), MaterialParamsV4.golden(), mset, sm_g)
+        assert t_sha_hex(tg_.albedo_rgba.view_of()) == t_sha_hex(tg2.albedo_rgba.view_of())
     }
+}
+
+// ---------------------------------------------------------------- v0.7.0: scanned sets, lawn tone v7, biome palette, road wear
+
+/// Mean (r, g, b) of a tile level's albedo, 0..255.
+priv fn tile_level_mean(lv: view TileLevel) -> [f64; 3] {
+    let n = lv.n * lv.n
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        r += lv.albedo[at].to_f64()
+        g += lv.albedo[at + 1u64].to_f64()
+        b += lv.albedo[at + 2u64].to_f64()
+        i += 1u64
+    }
+    let nf = n.to_f64()
+    [r / nf, g / nf, b / nf]
+}
+
+/// Mean saturation (max-min)/max of a tile level's albedo, 0..1.
+priv fn tile_level_sat_mean(lv: view TileLevel) -> f64 {
+    let n = lv.n * lv.n
+    let s = 0.0
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let r = lv.albedo[at].to_f64()
+        let g = lv.albedo[at + 1u64].to_f64()
+        let b = lv.albedo[at + 2u64].to_f64()
+        let mx = std.f64.max(r, std.f64.max(g, b))
+        let mn = std.f64.min(r, std.f64.min(g, b))
+        if mx > 1.0 { s += (mx - mn) / mx }
+        i += 1u64
+    }
+    s / n.to_f64()
+}
+
+/// Asphalt high-pass at the 10 m viewing footprint: 2x2 block-average the
+/// 1024² tile to 512² (≈10 m at the 1.28 px/cm texel density), take luma in
+/// 8-bit DN and subtract the 5x5 box mean; returns the std (DN) over the
+/// interior. 0M gate: >= 8 DN (v0.7.0 scanned asphalt measures ~10.5 DN;
+/// the v0.6.0 procedural fallback measured ~2.3 DN).
+priv fn asphalt_hp10_std(lv: view TileLevel) -> f64 {
+    let nn = lv.n / 2u64
+    let lum = Vec.with_capacity<f64>(nn * nn)
+    let y = 0u64
+    while y < nn {
+        let x = 0u64
+        while x < nn {
+            let s = 0.0
+            let dy = 0u64
+            while dy < 2u64 {
+                let dx = 0u64
+                while dx < 2u64 {
+                    let at = (((2u64 * y + dy) * lv.n + 2u64 * x + dx) * 4u64)
+                    s += 0.299 * lv.albedo[at].to_f64() + 0.587 * lv.albedo[at + 1u64].to_f64() + 0.114 * lv.albedo[at + 2u64].to_f64()
+                    dx += 1u64
+                }
+                dy += 1u64
+            }
+            lum.push(s / 4.0)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let hsum = 0.0
+    let hsum2 = 0.0
+    let cnt = 0u64
+    let yy = 2u64
+    while yy < nn - 2u64 {
+        let xx = 2u64
+        while xx < nn - 2u64 {
+            let box = 0.0
+            let oy = -2i64
+            while oy <= 2i64 {
+                let ox = -2i64
+                while ox <= 2i64 {
+                    let iy = (yy.to_i64() + oy).to_u64()
+                    let ix = (xx.to_i64() + ox).to_u64()
+                    box += lum[iy * nn + ix]
+                    ox += 1i64
+                }
+                oy += 1i64
+            }
+            let c = lum[yy * nn + xx]
+            let hp = c - box / 25.0
+            hsum += hp
+            hsum2 += hp * hp
+            cnt += 1u64
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    let cf = cnt.to_f64()
+    let m = hsum / cf
+    std.f64.sqrt(std.f64.max(hsum2 / cf - m * m, 0.0))
+}
+
+test "material v0.7.0: scanned tile tone gates + asphalt 10 m high-pass" {
+    provide { std.sys.Host } {
+        let ms = load_mat_set()?
+        // asphalt 1024²: luma 0.190, sat <= 0.15, 10 m high-pass >= 8 DN
+        let av = ms.mips[MAT_ASPHALT].levels[0u64]
+        let am = tile_level_mean(av)
+        let al = (0.299 * am[0] + 0.587 * am[1] + 0.114 * am[2]) / 255.0
+        assert approx(al, 0.190, 0.015)
+        assert tile_level_sat_mean(av) >= 0.05 && tile_level_sat_mean(av) <= 0.15
+        let hp = asphalt_hp10_std(av)
+        assert hp >= 8.0
+        // dry_ground: tile R-G = +20.4 DN (0M target; capture ≈ +8.9)
+        let dv = ms.mips[MAT_DRY_GROUND].levels[0u64]
+        let dm = tile_level_mean(dv)
+        let drg = dm[0] - dm[1]
+        assert drg >= 19.5 && drg <= 21.5
+        assert dm[0] > dm[1] && dm[1] > dm[2]
+        assert tile_level_sat_mean(dv) >= 0.35 && tile_level_sat_mean(dv) <= 0.52
+        // concrete pavers: luma 0.56, sat <= 0.15
+        let cv = ms.mips[MAT_CONCRETE].levels[0u64]
+        let cm = tile_level_mean(cv)
+        let cl = (0.299 * cm[0] + 0.587 * cm[1] + 0.114 * cm[2]) / 255.0
+        assert approx(cl, 0.560, 0.02)
+        assert tile_level_sat_mean(cv) <= 0.15
+        // rock_face_03 refresh: luma 0.38, sat <= 0.25, normal XY stronger than 0.8->1.1
+        let rv = ms.mips[MAT_ROCK].levels[0u64]
+        let rm = tile_level_mean(rv)
+        let rl = (0.299 * rm[0] + 0.587 * rm[1] + 0.114 * rm[2]) / 255.0
+        assert approx(rl, 0.380, 0.02)
+        assert tile_level_sat_mean(rv) <= 0.25
+        // tile sizes / world scales: asphalt 8 m tile at 1024² = 1.28 px/cm
+        assert approx(mat_tile_m(MAT_ASPHALT), 8.0, 1.0e-9)
+        assert approx(mat_tile_m(MAT_CONCRETE), 2.4, 1.0e-9)
+        assert approx(mat_tile_m(MAT_DRY_GROUND), 4.0, 1.0e-9)
+        assert ms.mips[MAT_CONCRETE].levels[0u64].n == 512u64
+        assert ms.mips[MAT_DRY_GROUND].levels[0u64].n == 512u64
+    }
+}
+
+test "material v0.7.0: lawn_tone_v7 pure function reproduces the calibration constants" {
+    // Pre-v7 Grass004 mean: luma 0.40, R = 0.86*G, B = 0.62*G.
+    let m: [f64; 3] = [0.3761, 0.4373, 0.2711]
+    let out = lawn_tone_v7(m, m)
+    let l0 = 0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2]
+    let l1 = 0.299 * out[0] + 0.587 * out[1] + 0.114 * out[2]
+    // mean R = 1.00·G after the balance; luma preserved to the input mean
+    assert approx(out[0] / out[1], LAWN_TONE_V7_R_RATIO, 1.0e-9)
+    assert approx(l1, l0, 1.0e-9)
+    // B/G after the x0.22 chroma about luma: 0.62 -> ~0.9135
+    assert out[2] / out[1] > 0.89 && out[2] / out[1] < 0.93
+    // capture-tone projection: G-R in +12..+20 DN, sat <= 0.35
+    let cap = lawn_v7_capture_probe(out)
+    let gr = (cap[1] - cap[0]) * 255.0
+    assert gr >= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MIN && gr <= LAWN_TONE_V7_CAPTURE_G_MINUS_R_MAX
+    let mx = std.f64.max(cap[0], std.f64.max(cap[1], cap[2]))
+    let mn = std.f64.min(cap[0], std.f64.min(cap[1], cap[2]))
+    assert (mx - mn) / mx <= LAWN_TONE_V7_CAPTURE_SAT_MAX
+    // per-pixel transform is deterministic and respects the balance on a dark pixel
+    let px: [f64; 3] = [0.20, 0.30, 0.10]
+    let p1 = lawn_tone_v7(px, m)
+    let p2 = lawn_tone_v7(px, m)
+    assert p1[0] == p2[0] && p1[1] == p2[1] && p1[2] == p2[2]
+    assert p1[0] > px[0] && p1[2] > px[2]
+}
+
+test "material v0.7.0: biome_ground_for dry (scrub) vs lush palette" {
+    // dominant WorldCover class: scrub (2) / none (0) -> dry; others -> lush
+    assert biome_ground_for(2u8).dry
+    assert biome_ground_for(0u8).dry
+    assert biome_ground_for(1u8).dry == false
+    assert biome_ground_for(3u8).dry == false
+    assert biome_ground_for(4u8).dry == false
+    assert biome_ground_for(5u8).dry == false
+    let d = biome_ground_for(2u8)
+    assert d.grass_kind == MAT_DRY_GROUND && d.dry_kind == MAT_DRY_GROUND
+    let l = biome_ground_for(1u8)
+    assert l.grass_kind == MAT_GRASS && l.dry_kind == MAT_DRY
+    // slot remap: only grass and dry slots are palette-remapped
+    assert ground_palette_kind(d, MAT_GRASS) == MAT_DRY_GROUND
+    assert ground_palette_kind(d, MAT_DRY) == MAT_DRY_GROUND
+    assert ground_palette_kind(l, MAT_GRASS) == MAT_GRASS
+    assert ground_palette_kind(l, MAT_DRY) == MAT_DRY
+    assert ground_palette_kind(d, MAT_ROCK) == MAT_ROCK
+    assert ground_palette_kind(d, MAT_GRAVEL) == MAT_GRAVEL
+    // dominant class from fractions (argmax, ties -> lower index)
+    let f_dry: [f64; 6] = [0.05, 0.02, 0.60, 0.03, 0.20, 0.10]
+    assert dominant_class_from_fracs(f_dry) == 2u8
+    assert biome_ground_for_fracs(f_dry).dry
+    let f_lush: [f64; 6] = [0.05, 0.55, 0.10, 0.15, 0.10, 0.05]
+    assert dominant_class_from_fracs(f_lush) == 1u8
+    assert biome_ground_for_fracs(f_lush).dry == false
+    let f_tie: [f64; 6] = [0.0, 0.50, 0.50, 0.0, 0.0, 0.0]
+    assert dominant_class_from_fracs(f_tie) == 1u8
+    let f_zero: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert dominant_class_from_fracs(f_zero) == 0u8
+    assert biome_ground_for_fracs(f_zero).dry
+}
+
+test "material v0.7.0: dry palette bake warms ground; lush palette identical to v4 wrapper" {
+    provide { std.sys.Host } {
+        let mset = load_mat_set()?
+        let sp = RingSpec { ring_id: 1u64, r0: 5.0, r1: 15.0, radial_exp: 1.0, segments: 16u64, rows: 16u64, skirt_m: 1.0, tex_w: 256u64, tex_h: 256u64 }
+        let hf_g = dem_flat(1700.0, 17u64, 200.0)
+        let sm_g = surface_maps(hf_g)
+        let chunk = chunk_mesh_ring(hf_g, sp, 0.0, 0.0)
+        let t_lush = bake_chunk_material_v4(hf_g, chunk, MaterialParamsV4.golden(), mset, sm_g)
+        let t_lush2 = bake_chunk_material_v4_palette(hf_g, chunk, MaterialParamsV4.golden(), mset, sm_g, GroundPalette.lush())
+        assert t_sha_hex(t_lush.albedo_rgba.view_of()) == t_sha_hex(t_lush2.albedo_rgba.view_of())
+        let t_dry = bake_chunk_material_v4_palette(hf_g, chunk, MaterialParamsV4.golden(), mset, sm_g, biome_ground_for(2u8))
+        let n = t_lush.albedo_rgba.len() / 4u64
+        let rg_l = 0.0
+        let rg_d = 0.0
+        let rg_d2 = 0.0
+        let i = 0u64
+        while i < n {
+            let at = i * 4u64
+            rg_l += t_lush.albedo_rgba[at + 1u64].to_f64() - t_lush.albedo_rgba[at].to_f64()
+            rg_d += t_dry.albedo_rgba[at].to_f64() - t_dry.albedo_rgba[at + 1u64].to_f64()
+            let dr = t_dry.albedo_rgba[at].to_f64()
+            let dg = t_dry.albedo_rgba[at + 1u64].to_f64()
+            let db = t_dry.albedo_rgba[at + 2u64].to_f64()
+            // capture-tone projection on the dry palette: still warm, R > G
+            rg_d2 += dr * TERRAIN_CAPTURE_TONE_R - dg * TERRAIN_CAPTURE_TONE_G
+            let _keep = db
+            i += 1u64
+        }
+        let nf = n.to_f64()
+        // lush golden bake is grass-dominated (G >= R, R-G <= 0)
+        assert rg_l / nf <= 0.5
+        // dry palette chunk is warm: tile R-G +20.4 → baked chunk R-G >= +8 DN
+        assert rg_d / nf >= 8.0
+        assert rg_d2 / nf >= 5.0
+        // deterministic
+        let t_dry2 = bake_chunk_material_v4_palette(hf_g, chunk, MaterialParamsV4.golden(), mset, sm_g, GroundPalette.dry_biome())
+        assert t_sha_hex(t_dry.albedo_rgba.view_of()) == t_sha_hex(t_dry2.albedo_rgba.view_of())
+    }
+}
+
+test "material v0.7.0: road wear wheel-track polish, kerb grime, gutter streaks" {
+    let w = road_wear_for(4.0, 8.0, 4242u64)
+    assert approx(w.width_m, 4.0, 1.0e-9) && approx(w.length_m, 8.0, 1.0e-9)
+    assert approx(w.lane_offset_m, ROAD_WEAR_WHEEL_OFFSET_M, 1.0e-12)
+    // lane centres at 25 % / 75 %: 1.0 m and 3.0 m on a 4 m carriageway
+    let x0 = 1.0 + ROAD_WEAR_WHEEL_OFFSET_M
+    let u_track = x0 / 4.0
+    // scan 80 m of strip: wheel polish peaks near 1 (roughness -0.128 → 0.732)
+    let max_wheel = 0.0
+    let min_rough = 1.0
+    let wmin = 1.0
+    let wmax = 0.0
+    let n = 1600u64
+    let i = 0u64
+    while i < n {
+        let v = i.to_f64() * 0.05
+        let s = road_wear_at(w, u_track, v)
+        if s.wheel > max_wheel { max_wheel = s.wheel }
+        let r = road_wear_apply_roughness(s, 0.86)
+        if r < min_rough { min_rough = r }
+        if s.wheel < wmin { wmin = s.wheel }
+        if s.wheel > wmax { wmax = s.wheel }
+        i += 1u64
+    }
+    assert max_wheel >= 0.90
+    assert min_rough <= 0.86 - 0.11
+    assert min_rough >= 0.86 - ROAD_WEAR_WHEEL_ROUGH_DELTA - 1.0e-9
+    // longitudinal variation: wheel polish along the track is not a constant band
+    let sw = 0.0
+    let sw2 = 0.0
+    let j = 0u64
+    while j < n {
+        let v = j.to_f64() * 0.05
+        let s = road_wear_at(w, u_track, v)
+        sw += s.wheel
+        sw2 += s.wheel * s.wheel
+        j += 1u64
+    }
+    let sm = sw / n.to_f64()
+    let sd = std.f64.sqrt(std.f64.max(sw2 / n.to_f64() - sm * sm, 0.0))
+    assert sd >= 0.05 && sm >= 0.30
+    let var = sd / sm
+    assert var >= 0.08
+    // between the two lanes (x = 2.0 m) wheel polish is near zero
+    let mid = road_wear_at(w, 0.5, 3.0)
+    assert mid.wheel <= 0.02
+    // kerb grime at the edge: kerb mask > 0.35, albedo darkened, roughness raised
+    let ke = road_wear_at(w, 0.002, 2.0)
+    assert ke.kerb >= 0.30
+    assert ke.roughness_delta >= 0.0
+    let a_after = road_wear_apply_albedo(ke, 0.19)
+    assert a_after <= 0.19 * (1.0 - 0.5 * ROAD_WEAR_KERB_DARKEN) + 1.0e-9
+    // kerb grime fades to zero by 0.25 m from the edge (x = 0.30 m)
+    let ki = road_wear_at(w, 0.30 / 4.0, 2.0)
+    assert ki.kerb <= 0.02
+    // gutter streaks exist at the very edge and break up along v
+    let g1 = road_wear_at(w, 0.001, 1.0)
+    assert g1.gutter >= 0.10
+    let gsum = 0.0
+    let k = 0u64
+    while k < 300u64 {
+        let g = road_wear_at(w, 0.001, k.to_f64() * 0.1).gutter
+        gsum += g
+        k += 1u64
+    }
+    assert gsum / 300.0 >= 0.20 && gsum / 300.0 <= 1.0
+    // clamping
+    let wsmall = road_wear_for(1.0, 0.0, 1u64)
+    assert approx(wsmall.width_m, 3.0, 1.0e-9) && approx(wsmall.length_m, 1.0, 1.0e-9)
+    let wbig = road_wear_for(40.0, 50.0, 1u64)
+    assert approx(wbig.width_m, 20.0, 1.0e-9)
+}
+
+test "material v0.7.0: road wear masks follow the RGBA channel contract" {
+    let w = road_wear_for(4.0, 8.0, 77u64)
+    let m = road_wear_masks(w, 256u64, 512u64)
+    assert m.w == 256u64 && m.h == 512u64
+    assert m.rgba.len() == 256u64 * 512u64 * 4u64
+    let rsum = 0.0
+    let gsum = 0.0
+    let bsum = 0.0
+    let rcov = 0u64
+    let gcov = 0u64
+    let bcov = 0u64
+    let asum = 0u64
+    let i = 0u64
+    let nn = m.w * m.h
+    while i < nn {
+        let r = m.rgba[i * 4u64]
+        let g = m.rgba[i * 4u64 + 1u64]
+        let b = m.rgba[i * 4u64 + 2u64]
+        let a = m.rgba[i * 4u64 + 3u64]
+        assert a == 255u8
+        asum += a.to_u64()
+        rsum += r.to_f64() / 255.0
+        gsum += g.to_f64() / 255.0
+        bsum += b.to_f64() / 255.0
+        if r >= 13u8 { rcov += 1u64 }
+        if g >= 13u8 { gcov += 1u64 }
+        if b >= 13u8 { bcov += 1u64 }
+        i += 1u64
+    }
+    let nf = nn.to_f64()
+    // wheel polish covers roughly half the carriageway (4 x 0.5 m bands on 4 m,
+    // feathered and varied along v → ~0.28-0.50 of the mask)
+    assert rsum / nf >= 0.20 && rsum / nf <= 0.55
+    assert rcov.to_f64() / nf >= 0.30 && rcov.to_f64() / nf <= 0.60
+    // kerb grime: ~2 x 0.25 m edge bands with breakup → ~0.08-0.18 coverage
+    assert gsum / nf >= 0.04 && gsum / nf <= 0.22
+    assert gcov.to_f64() / nf >= 0.07 && gcov.to_f64() / nf <= 0.22
+    // gutter streak: narrow and broken along v
+    assert bsum / nf >= 0.01 && bsum / nf <= 0.15
+    assert bcov.to_f64() / nf >= 0.02 && bcov.to_f64() / nf <= 0.25
+    // sample/texel correspondence: the wheel-track column carries R, the kerb
+    // column carries G (x = 1.35 m → col = 1.35/4 * 256 = 86; edge col 0)
+    let col_track = 86u64
+    let r_track = 0.0
+    let c = 0u64
+    while c < m.h {
+        r_track += m.rgba[(c * m.w + col_track) * 4u64].to_f64()
+        c += 1u64
+    }
+    assert r_track / m.h.to_f64() >= 130.0
+    let g_edge = 0.0
+    let c2 = 0u64
+    while c2 < m.h {
+        g_edge += m.rgba[(c2 * m.w) * 4u64 + 1u64].to_f64()
+        c2 += 1u64
+    }
+    assert g_edge / m.h.to_f64() >= 30.0
+    // PNG wrapper agrees with the mask
+    let im = road_wear_png(m)
+    assert im.w == 256u64 && im.h == 512u64 && im.rgba.len() == nn * 4u64
+    assert png.encode(im).len() > 100u64
+    // deterministic
+    let m2 = road_wear_masks(road_wear_for(4.0, 8.0, 77u64), 256u64, 512u64)
+    assert t_sha_hex(m.rgba.view_of()) == t_sha_hex(m2.rgba.view_of())
 }

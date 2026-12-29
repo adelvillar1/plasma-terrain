@@ -6,11 +6,13 @@ from a **real DEM grid in absolute metres** (`DemGrid` →
 ≤1 m micro-detail) or the seeded procedural fallback (fBm/ridged heightfields
 with analytic height/slope/normal queries), crack-free polar-ring chunked LOD
 meshes (5 rings, 105,376 tris, optional far-ring 2048×512 preset), **material
-v4** per-chunk baking from 7 tileable CC0 PBR materials (grass = ambientCG
-Grass004 lawn tile / dry grass / soil / scree / rock / gravel / snow; bake-time
-splat with slope / altitude / curvature / flow masks, triplanar cliffs, DEM
-cavity AO, macro/meso/micro variation, 34 m + 9 m lawn macro and ORM maps),
-2 × 1024² **detail normal+height tiles** (gpu3d v0.14 slot 9 normal mode +
+v4** per-chunk baking from 10 tileable CC0 PBR materials (grass v7 lawn tile /
+dry grass / soil / scree / rock / gravel / snow + v0.7.0 scanned **asphalt
+1024²**, **concrete pavers**, **dry-biome ground mix**; bake-time splat with
+slope / altitude / curvature / flow masks, biome palette, triplanar cliffs,
+DEM cavity AO, macro/meso/micro variation, 34 m + 9 m lawn macro and ORM maps),
+pure **road-wear rules** (wheel-track polish, kerb grime, gutter streaks +
+RGBA mask bake), 2 × 1024² **detail normal+height tiles** (gpu3d v0.14 slot 9 normal mode +
 parallax alpha, 32 m world tile) plus the legacy 512² luma detail overlay,
 draped road ribbons with marking helpers, **kerb / sidewalk ribbons + polyline
 offset** for road edges, **road-network helpers** (junction graph from
@@ -23,27 +25,26 @@ placement/density helpers including a **vegetation `DensityGrid`**
 (`density_from_cells` max-per-cell rule, `class_at`, `species_weights_at`,
 `tree_density_grid`). Pure L1 library; no GPU, I/O, services or failures.
 
-Status: **v0.6.0** (Blood 0.0.19, macOS arm64; Wave 12 Phase 3b). Pure
+Status: **v0.7.0** (Blood 0.0.19, macOS arm64; Wave 13 Phase 2). Pure
 library: no `needs`, no failures, no I/O. Dependencies `geom` and `png`
 (`Dep { name: "geom" }`, `Dep { name: "png" }`; `png` is only used for
 `png.Image` return types — callers call `png.encode`). No app/sky vocabulary,
-no `dem` dependency (plain f32 grid input). v0.6.0 adds: **clustered junctions**
-(`Junction.node_ids`, `junction_polygons_clustered` — trim clamp
-`min(trim, 0.5·L)`, 60° narrow-fork cap at the mouth intersection, closed-loop
-ways with no loop-node junction + untrimmed strip, union of overlapping /
-trim-linked junction rings with short-link mid-plane clipping + bisector
-separation, exact strip-vs-junction triangle subtraction with a 32 m spatial
-grid, 0.6 m narrow kerb-nose chamfers; per-site gates jj/sj 0.0 and loop trim
-0.0 on the four real `roads.json` networks; kerb defaults widened to 0.24 m /
-1.5 m ramp / `DROPPED_KERB_HALF_LEN_M` 3.4); **material v4** — ambientCG
-`Grass004` CC0 lawn tile (luma 0.40, sat 0.42, green balance R=0.86·G /
-B=0.62·G, normal ×2.2, 420 clover + 160 weed specks, roughness remap ≥ 0.75),
-34 m + 9 m lawn macro, KI-34 tile-mip footprint fix (`arc = 2π·rad / w`),
-KI-33 absolute-metre heightfield contract; **far-ring 2048×512 preset**
-(`ring_specs_far_hires`, +9 MiB); KI-33..KI-36 filed. `junction_polygons` stays
-the v0.5.0 geometry-compatible unmerged entry; legacy `drape_road` /
-`kerb_ribbon_mesh` / `sidewalk_ribbon_mesh` and every earlier API are
-unchanged (legacy outputs pinned byte-identical).
+no `dem` dependency (plain f32 grid input). v0.7.0 adds: **10 scanned CC0 tile
+sets** — scanned **asphalt_05** aggregate 1024² at 8 m (roads,
+1.28 px/cm, 10 m high-pass 10.5 DN ≥ 8 gate), **concrete_pavers_02** 512² at
+2.4 m (sidewalks/kerbs), **rocky_trail_02 + 30 % brown_mud_dry** dry-ground
+mix 512² at 4 m (tile R−G +20.41 DN), **rock_face_03** refresh (luma 0.380,
+sat 0.166, normal XY 1.10, hp 0.40), and **Grass004 lawn tone v7** (tile mean
+R/G 1.00, B/G 0.62 → chroma ×0.22, luma 0.400; capture-tone G−R +14.34 DN,
+sat 0.159; pure `lawn_tone_v7` + calibration constants); **`biome_ground_for`**
+(dry/lush `GroundPalette` by WorldCover dominant class; `bake_chunk_material_v4_palette`);
+**`road_wear_for` / `road_wear_at` / `road_wear_masks`** (wheel-track polish
+−0.128 roughness at full polish, longitudinal variation, kerb grime, gutter
+streaks; RGBA mask channel contract); KI-37 resolved as **not library-side**
+(sun-angle specular glint, kept/accepted), KI-38 (wear coverage/model limits)
+and KI-39 (asphalt pore-slip risk) filed. All v0.6.0 and earlier APIs and
+legacy outputs stay unchanged; the v0.6.0 fixtures for unchanged kinds remain
+byte-identical (detail_ground, grass normal/orm).
 
 ## Contract
 
@@ -58,7 +59,8 @@ ribbons + polyline offset), `src/roads_network.blood` (v0.6.0 road-network
 graph, junction polygons + clustered junction merges, trimmed strips,
 kerb/sidewalk loops + chamfers, trimmed markings, draped junction surfaces)
 and `src/placement.blood` (point rules, density
-maps, building pads, vegetation DensityGrid). World units are metres, +Y up;
+maps, building pads, vegetation DensityGrid), `src/wear.blood` (v0.7.0 road
+wear rules + RGBA mask bake). World units are metres, +Y up;
 X/Z are the ground plane. All outputs are deterministic for the given
 params/seed/arguments; fixtures pin the outputs (`tests/fixtures/NOTES.md`).
 
@@ -316,8 +318,9 @@ uploaded). Wave 11 Decision 11 terrain row: **44.0 MiB** (was 37.0 MiB).
 
 ### Material v4 (`src/material_v4.blood`, v0.4.0)
 
-Seven tileable PBR materials (`MAT_GRASS 0`, `MAT_DRY 1`, `MAT_SOIL 2`,
-`MAT_SCREE 3`, `MAT_ROCK 4`, `MAT_GRAVEL 5`, `MAT_SNOW 6`; `MAT_COUNT 7`) with
+Ten tileable PBR materials (`MAT_GRASS 0`, `MAT_DRY 1`, `MAT_SOIL 2`,
+`MAT_SCREE 3`, `MAT_ROCK 4`, `MAT_GRAVEL 5`, `MAT_SNOW 6`, v0.7.0
+`MAT_ASPHALT 7`, `MAT_CONCRETE 8`, `MAT_DRY_GROUND 9`; `MAT_COUNT 10`) with
 three maps each:
 
 - `albedo` RGBA8 sRGB, A = 255
@@ -326,38 +329,74 @@ three maps each:
   (A/255 − 0.5)·2·mat_height_amp_m(kind)`)
 - `orm` RGBA8: R = AO, G = roughness, B = 0 (metal, dielectric), A = 255
 
-World tile size `mat_tile_m(kind)`: grass/dry 4 m, soil 3 m, scree 5 m, rock
-8 m, gravel 2.5 m, snow 6 m; `mat_height_amp_m`: 0.050 / 0.045 / 0.040 /
-0.075 / 0.130 / 0.022 / 0.070 m; `mat_normal_scale`: 0.55 / 0.50 / 0.65 /
-0.75 / 0.80 / 0.80 / 0.60; `mat_name(kind)` returns the kind string.
+World tile size `mat_tile_m(kind)`: grass/dry/dry_ground 4 m, soil 3 m, scree
+5 m, rock 8 m, gravel 2.5 m, snow 6 m, asphalt 8 m, concrete 2.4 m; tile
+resolution: asphalt 1024² (1.28 px/cm), every other kind 512² (e.g. concrete
+2.13 px/cm, dry_ground 1.28 px/cm, grass 1.28 px/cm); `mat_height_amp_m`:
+0.050 / 0.045 / 0.040 / 0.075 / 0.130 / 0.022 / 0.070 / 0.012 / 0.030 / 0.055 m;
+`mat_normal_scale`: 0.55 / 0.50 / 0.65 / 0.75 / 0.80 / 0.80 / 0.60 / 0.85 /
+0.85 / 0.60; `mat_name(kind)` returns the kind string.
 
-**Sources (CC0).** The shipped tile art is six Poly Haven photogrammetry sets
-and one ambientCG procedural PBR set, all CC0 1.0, rasterised to 512² by
+**Sources (CC0).** The shipped tile art is nine Poly Haven photogrammetry
+sets and one ambientCG procedural PBR set, all CC0 1.0, rasterised by
 `scripts/gen_material_tiles.py` (dev-only; Pillow + numpy; network at
 generation only; URLs + pinned sha256 in `scripts/material_sources.json`;
 outputs + derivation in `tests/fixtures/materials/SOURCES.md`):
 `Grass004` (grass, ambientCG 1K-JPG zip sha `4b63495f459db848…`, Color
 `9e1c60da…`, NormalGL `8014a81d…`, Rough `70658098…`, Disp `8268bbb7…`),
 `grass_ground` (dry), `farm_soil` (soil), `rocks_ground_03` (scree),
-`rock_face_03` (rock), `rock_ground` (gravel), `snow_02` (snow). Per tile:
-albedo = source diffuse (wrap-resized), tone-calibrated (chroma → target
-saturation, gain → target luma); normal = source `nor_gl` wrap-resized, XY
-scaled per kind and renormalised, green inverted (GL +Y up → library v-down);
+`rock_face_03` (rock, v0.7.0 calibration), `rock_ground` (gravel), `snow_02`
+(snow), v0.7.0 **`asphalt_05`** (asphalt, 1K maps, sha pinned in
+`material_sources.json`), **`concrete_pavers_02`** (concrete) and
+**`rocky_trail_02`** + grain **`brown_mud_dry`** (dry_ground, 70 % / 30 % mix).
+Per tile: albedo = source diffuse (wrap-resized), tone-calibrated (chroma →
+target saturation, gain → target luma); normal = source `nor_gl` wrap-resized,
+XY scaled per kind and renormalised, green inverted (GL +Y up → library v-down);
 height (normal A) = source displacement p1..p99 stretch; ORM R = height-cavity
 AO (periodic box blur r=8 px / 0.22 · 0.70, clamp 0.35..1), G = source
-roughness, B = 0. **v0.6.0 grass lawn tile** (Wave 12 spike 0T): luma 0.400,
-sat 0.420, green balance mean R = 0.86·G and B = 0.62·G (luma re-normalised),
-normal XY ×2.2, 420 clover + 160 weed periodic specks (seed 1206; albedo
-tints, height bumps, normal gradient) and source roughness remapped to
-≥ 0.75 (`0.75 + 0.25·r`). Tile albedo sha
-`1d3a39075e16f26a0863bf11effb64e1503436bd313dab106d312e7df44564c7` (711,829 B,
-mean RGB (95.7,111.5,68.9), G−R +15.8 DN, luma std 20.6 DN), normal sha
-`51a09d4c8660c1c7…`, ORM sha `a9bcb92ad937fc16…` (mean 0.816, min 0.757); the
-other six kinds are byte-identical to v0.4.0. The procedural stamp generator
-(`mat_tile_new`, `mat_set_new`) stays as the pure fallback (~1.7/5 art,
-KI-19). Tile bytes: 7 × 3 × 512² × 4 = **22,020,096 B (21.0 MiB)** raw,
-build-time only (never uploaded; committed PNGs 15,385,136 B = 14.7 MiB, 23
-PNGs incl. both detail tiles).
+roughness, B = 0. Tile bytes: 3 × 3 × 1024² × 4 (asphalt) + 9 × 3 × 512² × 4 =
+**40,894,464 B (39.0 MiB)** raw, build-time only (never uploaded; committed
+PNGs 25,611,404 B = 24.4 MiB, 32 PNGs incl. both detail tiles), +18.9 MiB
+raw / +10.4 MiB on disk vs v0.6.0.
+
+**v0.7.0 scanned sets + lawn tone v7 (Wave 13 0M calibration).** Measured on
+the committed fixtures (`v07_tiles` in `terrain_measured.json`):
+
+| kind | source | n | tile_m | luma | sat | R−G / capture |
+|---|---|---|---|---|---|---|
+| asphalt | Poly Haven asphalt_05 | 1024² | 8.0 m | 0.190 | 0.112 | 10 m high-pass **10.5 DN** ≥ 8 gate (was 2.3 DN procedural); capture G−R +4.14 |
+| concrete | Poly Haven concrete_pavers_02 | 512² | 2.4 m | 0.560 | 0.103 | hp gain 0.60; capture G−R +12.71 |
+| dry_ground | rocky_trail_02 70 % + brown_mud_dry 30 % | 512² | 4.0 m | 0.461 | 0.442 | tile R−G **+20.41 DN** (capture ≈ +8.9, 0M); capture-tone projection −1.71 G−R / sat 0.407 |
+| rock (refresh) | Poly Haven rock_face_03 | 512² | 8.0 m | 0.380 | 0.166 | normal XY 0.80 → 1.10, hp 0.40, rms 0.020 |
+| grass (v7) | ambientCG Grass004 | 512² | 4.0 m | 0.398 | **0.096** | tile mean R = G = 102.44, B 93.54 (B/G 0.913); capture G−R **+14.34**, sat **0.159** (v0.6.0: +15.8 tile / sat 0.42; capture was +31.5 / 0.545 at 0M) |
+
+Asphalt composition: calibrate (0.190, 0.100) → high-pass 1.80 about a 2 px
+Gaussian → recalibrate; normal XY 1.30; ORM as above (mean rough 0.86, AO
+0.815). Concrete: calibrate (0.560, 0.100) → hp 0.60 → recalibrate; normal XY
+1.40. Dry ground: rocky_trail_02 warm-calibrated (0.500, 0.200; R>G>B balance)
+plus brown_mud_dry high-pass ×1.2, 70/30 mix → R gain `(mG + 8/255)/mR`, B ×0.94
+→ warm push R ×1.10, B ×0.92 → **+20.4 DN**; normal/height/roughness from
+rocky_trail_02. Rock refresh: (0.380, 0.160), normal XY 1.10, hp 0.40. The
+other six kinds are byte-identical to v0.4.0/v0.6.0 except grass albedo.
+**Lawn tone v7** is the pure function `lawn_tone_v7(rgb, tile_mean_rgb)` with
+exposed constants `LAWN_TONE_V7_R_RATIO 1.00`, `LAWN_TONE_V7_B_RATIO 0.62`,
+`LAWN_TONE_V7_CHROMA 0.22`, `LAWN_TONE_V7_TARGET_LUMA 0.400`,
+`TERRAIN_CAPTURE_TONE_{R,G,B} 0.88/1.02/0.94`, gates
+`LAWN_TONE_V7_CAPTURE_G_MINUS_R_{MIN,MAX} 12/20` and
+`LAWN_TONE_V7_CAPTURE_SAT_MAX 0.35`, plus `lawn_v7_capture_probe(rgb)`. The
+generator applies the identical transform to the quantised Grass004 tile
+(byte-exact with the 0M sweep). **Biome palette**: `@derive(Copy, Eq) struct
+GroundPalette { dry, grass_kind, dry_kind }`, `GroundPalette.lush()` /
+`.dry_biome()`, `biome_ground_for(dominant_class: u8)` (WorldCover
+`CLASS_NONE 0` / `CLASS_SCRUB 2` → dry palette; grass/tree/built/water →
+lush), `dominant_class_from_fracs([f64; 6])`, `biome_ground_for_fracs`,
+`ground_palette_kind(pal, kind)` (grass/dry slots remapped only), and
+`bake_chunk_material_v4_palette(hf, chunk, params, m, sm, pal)` — `.lush()`
+is byte-identical to `bake_chunk_material_v4`; `.dry_biome()` bakes the Golden
+ground palette (flat 1700 m chunk mean R−G ≥ +8 DN). The v0.6.0 Grass004
+tile/bake test is updated to v7 (tile R/G 1.00, B/G 0.9135, luma 0.398,
+capture G−R 14.3, sat ≤ 0.35). New kinds' procedural fallbacks
+(`mat_tile_new`, `mat_set_new`) exist and stay ~1.7/5 art (KI-19).
 
 - `pub struct MatTile { kind, w, h, albedo, normal_height, orm }`.
 - `mat_tile_new(kind: u64, seed: u64, n: u64) -> MatTile` — procedural
@@ -416,17 +455,70 @@ PNGs incl. both detail tiles).
   origin-shifted heightfield while this bake uses the absolute one. Returns
   the same `ChunkTex` as v3 (`chunk_*_png`, `chunk_mean_roughness`,
   `chunk_tex_*_bytes` helpers apply unchanged).
+- `mat_set_bytes(m: view MatSet) -> u64` — base bytes summed per kind from
+  each tile level's own `n` (`3·n²·4`; v0.7.0: 40,894,464 B = 39.0 MiB).
+- v0.7.0 **lawn tone v7 / biome palette**: `lawn_tone_v7(rgb, tile_mean_rgb) ->
+  [f64; 3]`, `lawn_v7_capture_probe(rgb) -> [f64; 3]`, constants above;
+  `@derive(Copy, Eq) struct GroundPalette { dry, grass_kind, dry_kind }`,
+  `GroundPalette.lush()`, `GroundPalette.dry_biome()`,
+  `biome_ground_for(dominant_class: u8) -> GroundPalette`,
+  `dominant_class_from_fracs(fracs: [f64; 6]) -> u8`,
+  `biome_ground_for_fracs(fracs: [f64; 6]) -> GroundPalette`,
+  `ground_palette_kind(pal: GroundPalette, kind: u64) -> u64`,
+  `bake_chunk_material_v4_palette(hf, chunk, params, m, sm, pal: GroundPalette)
+  -> ChunkTex`.
 - Heights are **byte-identical**: baking never mutates `hf.heights` (FNV
   `12492395923984373128` Golden / `17359076287340344659` Chicago identical
   before/after, 0/64 `height_at` mismatches; KI-14). Measured 5-ring release
-  bake with 512² tiles (v0.6.0): **Golden 1,176 ms** (target ≤ 1,500),
-  **Chicago 1,340 ms** (target ≤ 2,200); v0.4.0 measured 916 / 1,064 ms (the
-  lawn macro adds two noise reads per texel).
+  bake with the v0.7.0 10-kind set (1024² asphalt + nine 512²):
+  **Golden 1,910 ms**, **Chicago 2,599 ms** (v0.6.0 was 1,176 / 1,340 ms; the
+  1024² asphalt tile adds ~0.7–1.2 s of tile sampling; `terrain_measured.json
+  v4_bakes` carries the current numbers).
   Speckle probe (spike 0e): ring-1 flat luma residual after 3×3 blur 0.0586
   (v3) → 0.0016 (v4) = −97 %; cliff/flat high-frequency ratio 0.62–0.68
   (≤ 1.5); grazing stretch 1.00–1.04 (KI-20: triplanar is neutral on Golden's
   ring 3–4 cliffs, mechanism verified on a synthetic 35° plane). The v3
   `bake_chunk_material` is kept unchanged (its fixture bytes/tests still pass).
+
+### Road wear rules (`src/wear.blood`, v0.7.0)
+
+Pure field functions + baked RGBA masks for the road ribbon bake/draw path
+(Wave 13 0M: v0.6.0-style constant bands read as stripes; wheel polish must be
+**roughness-driven** rather than mostly albedo).
+
+| quantity | rule | constant |
+|---|---|---|
+| wheel tracks | 2 lanes at 25 % / 75 % of width, 4 tracks at ±0.35 m, 0.50 m band (core 0.175 m, feather to 0.25 m), lateral wander ±0.20 m, intensity floor 0.40 with ~22 m + ~6 m longitudinal noise | `ROAD_WEAR_WHEEL_OFFSET_M 0.35`, `ROAD_WEAR_WHEEL_HALF_M 0.25` |
+| wheel polish | roughness −= **0.128**·R (0.86 → 0.732 at full polish), albedo ×= 1 + 0.06·R | `ROAD_WEAR_WHEEL_ROUGH_DELTA 0.128`, `ROAD_WEAR_WHEEL_ALBEDO_GAIN 0.06` |
+| kerb grime | 0.25 m band at both edges × (0.55 + 0.45·noise), albedo ×= 1 − 0.22·G, roughness += 0.10·G | `ROAD_WEAR_KERB_BAND_M 0.25`, `ROAD_WEAR_KERB_DARKEN 0.22`, `ROAD_WEAR_KERB_ROUGH_GAIN 0.10` |
+| gutter streaks | 0.16 m edge band × broken lengthwise streak (0.25 + 0.75·smoothstep noise), albedo ×= 1 − 0.12·B, roughness += 0.04·B | `ROAD_WEAR_GUTTER_BAND_M 0.16`, `ROAD_WEAR_GUTTER_DARKEN 0.12`, `ROAD_WEAR_GUTTER_ROUGH_GAIN 0.04` |
+
+**Mask texture contract (RGBA8, `u` across the carriageway 0..1, rows along
+the strip `v_m = (py + 0.5)/h · length_m`): R = wheel polish, G = kerb grime,
+B = gutter streak, A = 255.** Apply `roughness' = clamp(roughness +
+roughness_delta, 0.05, 1)` and `albedo' = albedo · (1 + albedo_gain)` from
+`RoadWearSample` (helpers `road_wear_apply_albedo`, `road_wear_apply_roughness`).
+
+- `road_wear_for(width_m: f64, length_m: f64, seed: u64) -> RoadWear` (width
+  clamps 3.0..20.0 m, length ≥ 1 m; `@derive(Copy) struct RoadWear { width_m,
+  length_m, lane_offset_m, wheel_half_m, wander_m, coeff_var_min, kerb_band_m,
+  gutter_band_m, seed }`).
+- `road_wear_at(w: RoadWear, u: f64, v_m: f64) -> RoadWearSample` — pure,
+  deterministic sample (`@derive(Copy) struct RoadWearSample { wheel, kerb,
+  gutter, roughness_delta, albedo_gain }`).
+- `road_wear_masks(w: RoadWear, tex_w: u64, tex_h: u64) -> WearMasks`
+  (`struct WearMasks { w, h, width_m, length_m, rgba: Vec<u8> }`) and
+  `road_wear_png(m: WearMasks) -> png.Image`.
+- Measured on a 4 m × 8 m strip, 256×512 mask, seed 4242 (`v07_wear` in
+  `terrain_measured.json`): wheel mean 0.328 / coverage >0.05 **0.484**;
+  kerb mean 0.068 / coverage **0.111** (0M blurred band measured 0.149);
+  gutter mean 0.024 / coverage 0.068; wheel-track mean 0.749 with
+  longitudinal **CV 0.141** (was constant in v0.6.0 bands); peak wheel 0.909
+  at a fixed track sample (Δroughness −0.116; −0.128 at exact track centre),
+  roughness 0.86 → 0.744 sampled; kerb edge mask 0.890, combined edge albedo
+  gain −0.269. Limits: KI-38 (2-lane 25/75 model only; coverage/band
+  parameters approximate; the mask applies to the carriageway strip, not
+  junctions; no traffic-load or tire-stripe model).
 
 ### Detail normal+height tiles (`src/material_v4.blood`, gpu3d v0.14 slot 9)
 
@@ -963,9 +1055,23 @@ terrain.density_set_grid(mut dp, move grid)
 // grid term is 0 outside the grid rectangle.
 ```
 
-## Non-goals (v0.6.0)
+## Non-goals (v0.7.0)
 
-- No GPU/web/IO/app concerns: upload, batching, shadows, noise/ambient
+- **No road-wear field beyond the carriageway strip** (KI-38): two lanes at
+  25 % / 75 % only (no multi-lane, turning lanes, parking bays or junction
+  aprons); kerb/gutter masks are continuous fields at the strip edges with
+  no drain inlets, potholes, tire marks or traffic-load model; wheel-track
+  coverage/longitudinal contrast are heuristic; the mask is applied by the
+  caller's road bake/draw path (no library road texture bake).
+- **No new material art beyond CC0 sources** (KI-19/26/39): scanned sets are
+  tone-calibrated PBR approximations (not raw PBR); procedural fallbacks for
+  the three new kinds stay placeholder art; the 1024² asphalt tile's aggregate
+  can pore-slip/alias at very close/grazing views and is box-filtered in the
+  mip chain.
+- No biome tile *art* per biome: `biome_ground_for` picks between the lush
+  (grass + dry) and dry (dry_ground) palettes only; no per-class custom
+  palettes, altitude/slope palette switching inside the palette map.
+- **No GPU/web/IO/app concerns**: upload, batching, shadows, noise/ambient
   occlusion are the renderer's job; no sky or app vocabulary.
 - No DEM decoder, terrarium tile fetch, projection or georeferencing in this
   library: `DemGrid` is a plain f32 grid in absolute metres over a square
@@ -991,9 +1097,11 @@ terrain.density_set_grid(mut dp, move grid)
   merge residuals (KI-27): 4 chicago / 2 golden clipped mouths keep stale seam
   metadata, the chicago_ind closed-loop strip self-overlaps at the 5° teardrop
   tip and its stem kerb has no loop-end junction. **Far-ring 2048×512 is an
-  opt-in preset** (`ring_specs_far_hires`), default stays 1024×256; the app
-  must resolve the KI-36 ring 3/4 cyan seam before enabling it with reduced
-  haze. Detail tile stays 32 m / 0.5 (KI-35).
+  opt-in preset** (`ring_specs_far_hires`), default stays 1024×256; the
+  Golden far-ridge seam seen in `golden_day` was diagnosed in v0.7.0 as a
+  sun-angle specular glint (not the ring 3/4 geometry — KI-37), so the app
+  side can enable the preset with reduced haze once the specular is handled.
+  Detail tile stays 32 m / 0.5 (KI-35).
 - **Triplanar only at bake time on steep texels** (rock/scree); no vertex-space
   triplanar, no multi-ring tiling atlas, no per-biome material tiles or detail
   tiles; detail normal+height tiles are world-UV normal perturbation (no
@@ -1034,9 +1142,12 @@ terrain.density_set_grid(mut dp, move grid)
 
 ## Testing
 
-- `tests/terrain_tests.blood` — **52 pure tests** (27 carried from v0.2.0 +
-  12 v0.4.0 + 4 v0.6.0 additions: KI-33 absolute heightfield, KI-34
-  mip regression, far-hires preset, Grass004 tile/bake probes): determinism,
+- `tests/terrain_tests.blood` — **58 pure tests** (the 52 v0.6.0 tests +
+  6 v0.7.0 additions: scanned tile tone gates + asphalt 10 m high-pass,
+  `lawn_tone_v7` pure constants, `biome_ground_for` palette + slot remap,
+  dry-palette bake vs lush wrapper identity, road-wear field rules with
+  longitudinal variation, road-wear RGBA mask channel contract; the v0.6.0
+  Grass004 test is updated to the v7 tone): determinism,
   bilinear/bicubic math,
   finite-difference gradient vs `normal_at`, DEM validation, ring/ladder and
   tri budgets, mesh validity/finite/winding/area, vertex heights and normals,
@@ -1057,8 +1168,8 @@ terrain.density_set_grid(mut dp, move grid)
   reduction, `offset_polyline` miter/round-trip, kerb L-prism
   heights/width/clamps/300 tris per 100 m, sidewalk crown/curb join/200 tris
   per 100 m; plus **v0.4.0**: procedural fallback tile determinism/validity,
-  CC0 fixture tiles decode + seam metric + normal/ORM validity + 21 MiB set
-  bytes + 1024² detail fixture hashes, `surface_maps` determinism + heights
+  CC0 fixture tiles decode + seam metric + normal/ORM validity + 39 MiB set
+  bytes (v0.7.0: asphalt 1024² + nine 512²) + 1024² detail fixture hashes, `surface_maps` determinism + heights
   untouched, `splat_v4_at` normalized sums + slope/snow/dry-bias response, v4
   bake determinism + heights byte-identical + ranges, triplanar cliff switch
   (synthetic 35° differs; flat identical), detail tile rebuild from materials,
@@ -1093,10 +1204,11 @@ terrain.density_set_grid(mut dp, move grid)
   byte-identical (FNV hashes pinned).
 - Fixtures: `tests/fixtures/terrain_measured.json`, `chunk_albedo.png`,
   `chunk_normal.png`, `chunk_rough.png`, `chunk_orm.png` (v0.4: baked with
-  `bake_chunk_material_v4` from the CC0 tiles), `detail_overlay.png` (v0.3
-  legacy luma, seed 7), `materials/mat_<kind>_{albedo,normal,orm}.png` (21
-  tiles, 512²), `materials/detail_ground.png` + `detail_rock.png` (1024²),
-  `materials/SOURCES.md` + `NOTES.md`, and
+  `bake_chunk_material_v4` from the CC0 tiles; re-baked for the v0.7.0 tile
+  set), `detail_overlay.png` (v0.3 legacy luma, seed 7),
+  `materials/mat_<kind>_{albedo,normal,orm}.png` (30 tiles: asphalt 1024²,
+  the other nine 512²), `materials/detail_ground.png` + `detail_rock.png`
+  (1024²), `materials/SOURCES.md` + `NOTES.md`, and
   `tests/fixtures/dem/{chicago,golden}_z14_512.f32` (+ `dem_fixtures.json`,
   `NOTES.md`). Generated by `scripts/gen_material_tiles.py` (CC0 tiles),
   `blood run --release terrain.main` (chunk PNGs + measurement JSON) and
@@ -1111,12 +1223,12 @@ terrain.density_set_grid(mut dp, move grid)
   gates = 0, loop trim 0, seam counts; §Real-site probe table in
   `tests/fixtures/NOTES.md`).
 - Fresh workspace copy verification: `blood check .` ok;
-  `blood test . --release` → **72/72 passed** (52 `terrain_tests` +
-  16 `roads_network_tests` + 4 `roads_clustered_tests`).
+  `blood test . --release` → **78/78 passed** (58 `terrain_tests` +
+  16 `roads_network_tests` + 4 `roads_clustered_tests`; v0.7.0).
 
 ## Known issues
 
-See `docs/known-issues.md` (KI-1..KI-36): analytic erosion approximation,
+See `docs/known-issues.md` (KI-1..KI-39): analytic erosion approximation,
 texture memory/bake cost, polar-ring pinch handling, uniform Catmull-Rom road
 overshoot, simple markings, visual residuals from the v0.1 sheet review,
 DEM-grid cell/fixture limits, no DEM erosion, ORM/detail limits, ribbon
@@ -1144,4 +1256,10 @@ stays 32 m / 0.5; AC re-scoped to patch luma std ≥ 20 / hp ≥ 7) and KI-36
 (accepted/app prerequisite: reduced haze reveals a cyan ring 3/4 L-shaped seam
 on the Golden right hill; far-ring 2048×512 + fog 150–4000 / Aerial 0.00008 /
 sun_hint 0.80 are app Phase 5 params, preset exposed via
-`ring_specs_far_hires()`).**
+`ring_specs_far_hires()`).** **v0.7.0 adds KI-37 (kept/accepted — the
+`golden_day` far-ridge seam is a sun-angle specular glint on ring 4, not a
+terrain geometry/DEM/tile gap: updated with the Phase 2 diagnosis and probe
+numbers), KI-38 (road-wear coverage/model limits: 2-lane 25/75 strip only,
+kerb coverage 0.111 vs 0M 0.149 blurred, 0.40–1.0 longitudinal variation,
+no drain/traffic model) and KI-39 (scanned asphalt 1024² pore-slip risk at
+close/grazing views and box-filter mip smoothing; 10 m gate 10.5 DN).**
