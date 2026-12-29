@@ -798,3 +798,86 @@ test "clustered junctions: four real site networks pass merge gates (probe table
         }
     }
 }
+
+// v0.8.0 ribbon-clip probes --------------------------------------------------
+
+/// Vertices of a ribbon inside the carriageway only (fast 0T raw/fix probe).
+priv fn rc_ribbon_inside_road(net: RoadNetwork, mesh: RibbonMesh) -> u64 {
+    let mut_v = 0u64
+    let i = 0u64
+    while i < mesh.verts {
+        let x = mesh.positions[i * 3u64].to_f64()
+        let z = mesh.positions[i * 3u64 + 2u64].to_f64()
+        if ribbon_point_in_carriageway(net, x, z, 0.0) { mut_v += 1u64 }
+        i += 1u64
+    }
+    mut_v
+}
+
+/// Counts, for a kerb/sidewalk ribbon, vertices that lie inside the
+/// carriageway or a junction ring and triangles with at least one such vertex.
+priv fn rc_ribbon_inside(net: RoadNetwork, junctions: Vec<Junction>, mesh: RibbonMesh) -> (u64, u64) {
+    let bad_v = Vec.with_capacity<u8>(mesh.verts)
+    let nv = mesh.verts
+    let i = 0u64
+    let mut_v = 0u64
+    while i < nv {
+        let x = mesh.positions[i * 3u64].to_f64()
+        let z = mesh.positions[i * 3u64 + 2u64].to_f64()
+        let bad = ribbon_point_in_carriageway(net, x, z, 0.0) || ribbon_point_in_junction(junctions, x, z)
+        if bad { mut_v += 1u64 }
+        bad_v.push(if bad { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+    let nt = mesh.indices.len() / 3u64
+    let mut_t = 0u64
+    let t = 0u64
+    while t < nt {
+        let a = mesh.indices[t * 3u64].to_u64()
+        let b = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let c = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if bad_v[a] != 0u8 || bad_v[b] != 0u8 || bad_v[c] != 0u8 { mut_t += 1u64 }
+        t += 1u64
+    }
+    (mut_v, mut_t)
+}
+
+test "v0.8.0 ribbon clip: mirrored chains normalised and pavers off carriageway + junction rings (chicago_res pinned)" {
+    provide { std.sys.Host } {
+        let hf = sp0_hf()
+        let text = std.sys.Fs.read_text("tests/fixtures/loc/chicago_res/roads.json".clone())?
+        let roads = sp0_parse_roads(text)?
+        let ways = sp0_road_ways(roads)
+        let net = road_network_from_polylines(ways)
+        let jc = junction_polygons_clustered(net, JunctionOpts.default())
+        // Raw (v0.7.0 behaviour: no orientation fix, no clip) — the 0T defect.
+        let o0 = KerbSidewalkOpts.default()
+        o0.face_road_fix = false
+        o0.clip_over_carriageway = false
+        let raw = trimmed_kerb_sidewalk(hf, net, jc, o0)
+        let raw_bad = rc_ribbon_inside_road(net, raw.sidewalk)
+        // Orientation fix only (no clip).
+        let o1 = KerbSidewalkOpts.default()
+        o1.clip_over_carriageway = false
+        let fix = trimmed_kerb_sidewalk(hf, net, jc, o1)
+        let fix_bad = rc_ribbon_inside_road(net, fix.sidewalk)
+        // Full v0.8.0 defaults (orientation fix + carriageway/junction clips).
+        let full = trimmed_kerb_sidewalk(hf, net, jc, KerbSidewalkOpts.default())
+        let (full_bad, full_bad_tris) = rc_ribbon_inside(net, jc, full.sidewalk)
+        // The defect and the fix: 35.6 % of sidewalk vertices sat over the
+        // carriageway before the chain-side normalisation; the full default
+        // leaves 0.51 % vertices and 492 of 79,810 triangles touching road or
+        // junction (the junction ring clip removes the SW-corner paver tongue).
+        assert raw_bad * 100u64 >= raw.sidewalk.verts * 25u64
+        assert fix_bad * 100u64 <= fix.sidewalk.verts * 3u64
+        assert full_bad * 100u64 <= full.sidewalk.verts * 1u64
+        assert raw_bad == 21723u64 && fix_bad == 1209u64 && full_bad == 306u64
+        assert full_bad_tris == 492u64
+        assert raw.sidewalk.verts == 61092u64 && fix.sidewalk.verts == 61092u64
+        assert full.sidewalk.verts == 60124u64 && full.sidewalk.tris == 79810u64
+        assert full.orient_flips == 31u64
+        assert full.kerb.tris == 161923u64 && full.kerb.verts == 162887u64
+        assert full.ribbon_clip_tris == 2575u64
+        assert rn_ok(full.ribbon_clip_m2, 2152.2828, 1.0e-3)
+    }
+}

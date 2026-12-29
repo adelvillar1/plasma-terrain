@@ -1,12 +1,17 @@
-/// Road wear rules for `terrain` (v0.7.0, Wave 13 0M): pure field functions
-/// plus baked mask textures for the road bake/draw path.
+/// Road wear rules for `terrain` (v0.8.0, Wave 14B A2.1; v0.7.0 base from
+/// Wave 13 0M): pure field functions plus baked mask textures for the road
+/// bake/draw path.
 ///
 /// A two-lane carriageway carries four wheel tracks (lane centres at 25 % and
-/// 75 % of the carriageway width, ±`ROAD_WEAR_WHEEL_OFFSET_M`), each a 0.50 m
-/// band feathered at the edges with **longitudinal intensity and lateral
-/// wander variation** (spike 0M: constant bands read as stripes; the wheel
-/// polish must also be roughness-driven — Δroughness −0.128 at full polish,
-/// albedo only +1.7 DN). Kerb grime is a 0.25 m splash band fading inward
+/// 75 % of the carriageway width, ±`ROAD_WEAR_WHEEL_OFFSET_M`), each a 0.60 m
+/// band in v0.8.0 (half-width 0.30 m; was 0.50 m in v0.7.0) feathered at the
+/// edges with **longitudinal intensity and lateral wander variation** (spike
+/// 0M: constant bands read as stripes; the wheel polish must also be
+/// roughness-driven — Δroughness −0.128 at full polish, albedo only +1.7 DN
+/// under the v0.7 mask contract). v0.8.0 adds the shipped application gains
+/// (`ROAD_WEAR_WHEEL_GAIN` 0.45 in the 0.42–0.48 window, `road_wear_albedo_mult`):
+/// spike 0T measured +32.3 DN at gain 0.62 and overshot on junction aprons.
+/// Kerb grime is a 0.25 m splash band fading inward
 /// (0M: 14.9 % coverage, −6.6 DN mean at 0.86 roughness), and gutter streaks
 /// a narrow broken 0.16 m dark line at the same edge.
 ///
@@ -22,8 +27,9 @@ namespace terrain
 
 /// Lateral offset (metres) of each wheel track from its lane centre.
 pub const ROAD_WEAR_WHEEL_OFFSET_M: f64 = 0.35
-/// Half-width (metres) of one wheel track band (full 0.50 m band).
-pub const ROAD_WEAR_WHEEL_HALF_M: f64 = 0.25
+/// Half-width (metres) of one wheel track band (v0.8.0: full **0.60 m** band,
+/// widened from 0.50 m in the 0T spike so the track reads at 10 m).
+pub const ROAD_WEAR_WHEEL_HALF_M: f64 = 0.30
 /// Roughness delta at full wheel polish (0.86 → 0.732 in 0M).
 pub const ROAD_WEAR_WHEEL_ROUGH_DELTA: f64 = 0.128
 /// Albedo gain at full wheel polish (+6 %; +1.7 DN on the scanned asphalt).
@@ -42,6 +48,32 @@ pub const ROAD_WEAR_GUTTER_DARKEN: f64 = 0.12
 pub const ROAD_WEAR_GUTTER_ROUGH_GAIN: f64 = 0.04
 /// Lane-centre positions as fractions of the carriageway width (2 lanes).
 pub const ROAD_WEAR_LANE_CENTRES: [f64; 2] = [0.25, 0.75]
+/// Shipped wheel-track albedo gain window (v0.8.0, spike 0T): the 0.62
+/// prototype measured +32.3 DN at 10 m but overshot on junction aprons, so the
+/// shipped default sits in the recommended **0.42–0.48** window.
+pub const ROAD_WEAR_WHEEL_GAIN_MIN: f64 = 0.42
+/// Shipped default wheel-track albedo gain (mid of the 0.42–0.48 window;
+/// `road_wear_albedo_mult` multiplies the base albedo by `1 + gain·wheel`).
+pub const ROAD_WEAR_WHEEL_GAIN: f64 = 0.45
+/// Upper end of the shipped wheel-gain window (0.62 overshot, see KI-42).
+pub const ROAD_WEAR_WHEEL_GAIN_MAX: f64 = 0.48
+/// v0.8.0 shipped kerb-grime albedo darkening (replaces the v0.7.0 0.22 for
+/// the `road_wear_albedo_mult` path; the v0.7.0 `road_wear_at` mask contract
+/// and `road_wear_apply_albedo` are unchanged).
+pub const ROAD_WEAR_KERB_GAIN: f64 = 0.30
+/// v0.8.0 shipped gutter-streak albedo darkening.
+pub const ROAD_WEAR_GUTTER_GAIN: f64 = 0.30
+/// Width (metres) of the baked dark kerb-edge ramp (u edge distance).
+pub const ROAD_WEAR_EDGE_BAND_M: f64 = 0.60
+/// Albedo darkening at the very carriageway edge (quadratic ramp, u edges).
+pub const ROAD_WEAR_EDGE_GAIN: f64 = 0.34
+/// Roughness-delta gain over the mask contract for the v0.8.0 bake
+/// (`road_wear_apply_roughness_gain`: wheel −0.128 → −0.147 at gain 1.15).
+pub const ROAD_WEAR_ROUGH_GAIN: f64 = 1.15
+/// Display-DN wheel-track albedo contrast gate at a 10 m top-down view
+/// (Wave 14 AC7; the shipped 0.45 gain projects ≈ 20–22 DN against the
+/// scanned asphalt tile's 0.190 luma — see KI-42).
+pub const ROAD_WEAR_WHEEL_ALBEDO_DN: f64 = 15.0
 
 /// Road wear parameters for one carriageway strip (v0.7.0). `width_m` is the
 /// carriageway width across `u`; `length_m` the strip length along `v`.
@@ -62,8 +94,9 @@ pub struct RoadWear {
 
 /// Builds the road-wear parameters for a carriageway strip: `width_m` clamps
 /// to `3.0..=20.0 m`, `length_m` clamps to `>= 1.0 m`; two lanes at 25 % / 75 %
-/// of the width, 0.35 m track offset, 0.25 m wheel half-band, 0.20 m lateral
-/// wander, 0.40 intensity floor, 0.25 m kerb band, 0.16 m gutter band.
+/// of the width, 0.35 m track offset, 0.30 m wheel half-band (0.60 m full
+/// band, core 0.21 m), 0.20 m lateral wander, 0.40 intensity floor, 0.25 m
+/// kerb band, 0.16 m gutter band.
 pub fn road_wear_for(width_m: f64, length_m: f64, seed: u64) -> RoadWear {
     let w = clamp_f64(width_m, 3.0, 20.0)
     let l = if length_m > 1.0 { length_m } else { 1.0 }
@@ -155,6 +188,45 @@ pub fn road_wear_apply_albedo(s: RoadWearSample, albedo: f64) -> f64 {
 /// `0.05..=1.0` (0.86 at full wheel polish → 0.732).
 pub fn road_wear_apply_roughness(s: RoadWearSample, roughness: f64) -> f64 {
     clamp_f64(roughness + s.roughness_delta, 0.05, 1.0)
+}
+
+/// v0.8.0 shipped road-wear albedo multiplier with an explicit wheel gain
+/// (tuning helper: sweep 0.42..0.48; `road_wear_albedo_mult` pins the default).
+/// `base = 1 + wheel_gain·wheel − 0.30·kerb − 0.30·gutter`, times the 0.60 m
+/// quadratic kerb-edge ramp `1 − 0.34·edge²`. `u` is the carriageway
+/// coordinate across 0..1; for a junction apron pass the `apron_strip_uvs`
+/// u (clamped 0.15..0.85), where the edge ramp evaluates to 0 and the kerb /
+/// gutter samples are 0 (no kerb-edge grime on aprons).
+pub fn road_wear_albedo_mult_gain(s: RoadWearSample, u: f64, wheel_gain: f64) -> f64 {
+    let edge_u = if u < 1.0 - u { u } else { 1.0 - u }
+    let eu = if edge_u < 0.0 { 0.0 } else { edge_u }
+    let edge = clamp_f64(1.0 - eu * 8.0 / ROAD_WEAR_EDGE_BAND_M, 0.0, 1.0)
+    let base = 1.0 + wheel_gain * s.wheel - ROAD_WEAR_KERB_GAIN * s.kerb - ROAD_WEAR_GUTTER_GAIN * s.gutter
+    base * (1.0 - ROAD_WEAR_EDGE_GAIN * edge * edge)
+}
+
+/// v0.8.0 shipped road-wear albedo multiplier (`ROAD_WEAR_WHEEL_GAIN` 0.45,
+/// kerb / gutter 0.30, 0.60 m kerb-edge ramp 0.34). Multiply the base albedo
+/// by this value and clamp to `0..1`; `road_wear_apply_albedo_v8` does both.
+pub fn road_wear_albedo_mult(s: RoadWearSample, u: f64) -> f64 {
+    road_wear_albedo_mult_gain(s, u, ROAD_WEAR_WHEEL_GAIN)
+}
+
+/// v0.8.0 shipped albedo result: `clamp(albedo·road_wear_albedo_mult(s, u), 0, 1)`.
+pub fn road_wear_apply_albedo_v8(s: RoadWearSample, albedo: f64, u: f64) -> f64 {
+    clamp_f64(albedo * road_wear_albedo_mult(s, u), 0.0, 1.0)
+}
+
+/// Applies the v0.8.0 roughness-delta gain (`ROAD_WEAR_ROUGH_GAIN` 1.15 →
+/// wheel −0.128·1.15 = −0.147 at full polish) to a base roughness, clamped
+/// `0.05..=1.0`. `road_wear_apply_roughness` (gain 1.0) stays the v0.7.0 API.
+pub fn road_wear_apply_roughness_gain(s: RoadWearSample, roughness: f64, gain: f64) -> f64 {
+    clamp_f64(roughness + s.roughness_delta * gain, 0.05, 1.0)
+}
+
+/// Applies the shipped v0.8.0 roughness gain (`ROAD_WEAR_ROUGH_GAIN`).
+pub fn road_wear_apply_roughness_v8(s: RoadWearSample, roughness: f64) -> f64 {
+    road_wear_apply_roughness_gain(s, roughness, ROAD_WEAR_ROUGH_GAIN)
 }
 
 /// Baked road wear masks: `w` x `h` RGBA8 (R = wheel polish, G = kerb grime,

@@ -826,30 +826,34 @@ test "kerbs: arcs at every corner, one loop around the X, no sidewalk across roa
     assert ks.paths == 1u64 && ks.closed_loops == 1u64
     assert ks.corner_arcs == 4u64
     assert ks.dropped_kerbs == 0u64
-    assert ks.kerb.verts == 1680u64 && ks.kerb.tris == 1680u64
+    assert ks.kerb.verts == 2240u64 && ks.kerb.tris == 2240u64
     assert ks.sidewalk.verts == 840u64 && ks.sidewalk.tris == 1120u64
     assert rn_ok(ks.kerb.length_m, 489.7852, 1.0e-3)
     assert rn_ok(ks.sidewalk.length_m, ks.kerb.length_m, 1.0e-9)
     assert rn_ok(ks.kerb.width_m, 0.24, 1.0e-12) && rn_ok(ks.sidewalk.width_m, 2.0, 1.0e-12)
     let i = 0u64
     while i < ks.kerb.verts {
-        let slot = i % 6u64
+        // clipped/compacted meshes lose the per-station slot order: derive the
+        // profile column from the v UV (column / 7, `kerb_profile_columns`).
+        let slot = (ks.kerb.uvs[i * 2u64 + 1u64].to_f64() * 7.0 + 0.5).to_u64()
         let x = ks.kerb.positions[i * 3u64].to_f64()
         let y = ks.kerb.positions[i * 3u64 + 1u64].to_f64()
         let z = ks.kerb.positions[i * 3u64 + 2u64].to_f64()
         let g = height_at(hf, x, z)
-        let want = if slot == 0u64 || slot == 5u64 { g } else { g + 0.02 + 0.12 }
+        // v0.8.0 8-column profile: gutter pan (cols 0-2, 5 mm lift), kerbstone
+        // top + faces (cols 3-6, 0.15 m), buried outer bottom (col 7).
+        let want = if slot <= 2u64 { g + 0.02 + 0.005 } else if slot <= 6u64 { g + 0.02 + 0.15 } else { g }
         assert rn_ok(y, want, 3.0e-4)
         i += 1u64
     }
     let j = 0u64
     while j < ks.sidewalk.verts {
-        let col = j % 3u64
+        let col = (ks.sidewalk.uvs[j * 2u64].to_f64() * 2.0 + 0.5).to_u64()
         let x = ks.sidewalk.positions[j * 3u64].to_f64()
         let y = ks.sidewalk.positions[j * 3u64 + 1u64].to_f64()
         let z = ks.sidewalk.positions[j * 3u64 + 2u64].to_f64()
         let g = height_at(hf, x, z)
-        let want = if col == 1u64 { g + 0.02 + 0.12 + 0.02 } else { g + 0.02 + 0.12 }
+        let want = if col == 1u64 { g + 0.02 + 0.15 + 0.02 } else { g + 0.02 + 0.15 }
         assert rn_ok(y, want, 3.0e-4)
         j += 1u64
     }
@@ -857,7 +861,11 @@ test "kerbs: arcs at every corner, one loop around the X, no sidewalk across roa
     let jt = junction_surface_mesh(js, hf, 0.02, 8.0)
     assert mesh_overlap_area(ks.sidewalk.positions.view_of(), ks.sidewalk.indices.view_of(), st.positions.view_of(), st.indices.view_of()) <= 1.0e-4
     assert mesh_overlap_area(ks.sidewalk.positions.view_of(), ks.sidewalk.indices.view_of(), jt.positions.view_of(), jt.indices.view_of()) <= 1.0e-4
-    assert mesh_overlap_area(ks.kerb.positions.view_of(), ks.kerb.indices.view_of(), st.positions.view_of(), st.indices.view_of()) <= 1.0e-4
+    // v0.8.0: the 0.30 m gutter pan intentionally overlaps the outer gutter_w
+    // of the carriageway strip (spike 0T), so kerb-vs-strip overlap is the
+    // pan area on the strip-covered loops — bounded by gutter_w × length.
+    let kgov = mesh_overlap_area(ks.kerb.positions.view_of(), ks.kerb.indices.view_of(), st.positions.view_of(), st.indices.view_of())
+    assert kgov > 100.0 && kgov <= 0.30 * ks.kerb.length_m
     let kt = trimmed_kerb_sidewalk(hf, net_t(), juncs(net_t()), KerbSidewalkOpts.default())
     assert kt.corner_arcs == 2u64 && kt.closed_loops == 1u64 && kt.paths == 1u64
     let ky = trimmed_kerb_sidewalk(hf, net_y(), juncs(net_y()), KerbSidewalkOpts.default())
@@ -869,13 +877,14 @@ test "kerbs: arcs at every corner, one loop around the X, no sidewalk across roa
     let ns = net_straight_100()
     let kss = trimmed_kerb_sidewalk(hf, ns, juncs(ns), KerbSidewalkOpts.default())
     assert rn_ok(kss.kerb.length_m, kss.sidewalk.length_m, 1.0e-9)
-    assert kss.kerb.tris.to_f64() * 100.0 / kss.kerb.length_m <= 360.0
+    assert kss.kerb.tris == 976u64 && kss.sidewalk.tris == 488u64
+    assert kss.kerb.tris.to_f64() * 100.0 / kss.kerb.length_m <= 480.0
     assert kss.sidewalk.tris.to_f64() * 100.0 / kss.sidewalk.length_m <= 240.0
     let ks2 = trimmed_kerb_sidewalk(hf, net_x(), juncs(net_x()), KerbSidewalkOpts.default())
     assert rn_fnv_f32(ks.kerb.positions.view_of()) == rn_fnv_f32(ks2.kerb.positions.view_of())
     assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == rn_fnv_f32(ks2.sidewalk.positions.view_of())
-    assert rn_fnv_f32(ks.kerb.positions.view_of()) == 14620126977792037481u64
-    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == 9313991219500847217u64
+    assert rn_fnv_f32(ks.kerb.positions.view_of()) == 15786430866425432546u64
+    assert rn_fnv_f32(ks.sidewalk.positions.view_of()) == 7707969907470993319u64
 }
 
 test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1.5 m ramp; arcs off gives open paths" {
@@ -886,7 +895,7 @@ test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1.5 m ramp; arcs off gi
     kerb_opts_add_zone(mut opts, 30.0, 3.5, 3.2)
     let ks = trimmed_kerb_sidewalk(hf, net, js, opts)
     assert ks.dropped_kerbs == 1u64
-    assert ks.kerb.tris == 1680u64
+    assert ks.kerb.tris == 2240u64
     let lo = 1.0e9
     let hi = -1.0e9
     let mid = 0u64
@@ -895,16 +904,17 @@ test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1.5 m ramp; arcs off gi
         let x = ks.kerb.positions[i * 3u64].to_f64()
         let y = ks.kerb.positions[i * 3u64 + 1u64].to_f64()
         let z = ks.kerb.positions[i * 3u64 + 2u64].to_f64()
-        if i % 6u64 == 2u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
+        let slot = (ks.kerb.uvs[i * 2u64 + 1u64].to_f64() * 7.0 + 0.5).to_u64()
+        if slot == 3u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
             let rel = y - height_at(hf, x, z) - 0.02
             if rel < lo { lo = rel }
             if rel > hi { hi = rel }
-            if rel > 0.03 && rel < 0.11 { mid += 1u64 }
+            if rel > 0.03 && rel < 0.14 { mid += 1u64 }
         }
         i += 1u64
     }
     assert rn_ok(lo, 0.02, 1.0e-3)
-    assert rn_ok(hi, 0.12, 1.0e-3)
+    assert rn_ok(hi, 0.15, 1.0e-3)
     assert mid >= 1u64
     let kn = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
     assert kn.dropped_kerbs == 0u64
@@ -914,13 +924,14 @@ test "kerbs: dropped-kerb zone flattens to 0.02 m with a 1.5 m ramp; arcs off gi
         let x = kn.kerb.positions[i2 * 3u64].to_f64()
         let y = kn.kerb.positions[i2 * 3u64 + 1u64].to_f64()
         let z = kn.kerb.positions[i2 * 3u64 + 2u64].to_f64()
-        if i2 % 6u64 == 2u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
+        let slot2 = (kn.kerb.uvs[i2 * 2u64 + 1u64].to_f64() * 7.0 + 0.5).to_u64()
+        if slot2 == 3u64 && x > 22.0 && x < 38.0 && z > 2.5 && z < 4.5 {
             let rel = y - height_at(hf, x, z) - 0.02
             if rel < lo2 { lo2 = rel }
         }
         i2 += 1u64
     }
-    assert rn_ok(lo2, 0.12, 1.0e-3)
+    assert rn_ok(lo2, 0.15, 1.0e-3)
     let o2 = KerbSidewalkOpts.default()
     o2.junction_arcs = false
     let ko = trimmed_kerb_sidewalk(hf, net, js, o2)
@@ -1072,11 +1083,11 @@ test "drape_polygon_mesh: ear clip covers the ring area, heights, up winding, uv
 test "road network probe table: X/T/Y/skew/cul-de-sac junction tris, seams, kerb arcs, markings excluded" {
     let hf = nhf()
     let exp: [u64; 55] = [
-        78, 88, 4, 16, 392, 4, 1680, 1120, 20, 8, 4,
-        53, 62, 3, 12, 294, 2, 1236, 824, 15, 6, 3,
-        52, 60, 3, 12, 318, 3, 1296, 864, 18, 6, 3,
-        84, 94, 4, 16, 384, 4, 1692, 1128, 20, 8, 4,
-        26, 30, 1, 4, 106, 0, 492, 328, 6, 2, 0,
+        78, 88, 4, 16, 392, 4, 2240, 1120, 20, 8, 4,
+        53, 62, 3, 12, 294, 2, 1632, 824, 15, 6, 3,
+        52, 60, 3, 12, 318, 3, 1728, 864, 18, 6, 3,
+        84, 94, 4, 16, 384, 4, 2256, 1128, 20, 8, 4,
+        26, 30, 1, 4, 106, 0, 656, 328, 6, 2, 0,
     ]
     let i = 0u64
     while i < 5u64 {
@@ -1118,4 +1129,115 @@ test "legacy: drape_road / kerb_ribbon_mesh / sidewalk_ribbon_mesh byte-identica
     assert rn_fnv_f32(ls.uvs.view_of()) == 1716785577916519722u64
     assert rn_fnv_u32(ls.indices.view_of()) == 1203738738257569543u64
     assert lk.tris > 0u64 && ls.tris > 0u64 && lr.tris > 0u64
+}
+
+test "v0.8.0 kerb profile mesh: 8-column gutter pan + 0.15 m kerbstone; dropped profile flush" {
+    let hf = nhf()
+    let p = KerbProfile.default()
+    assert rn_ok(p.height_m, 0.15, 1.0e-12) && rn_ok(p.gutter_w_m, 0.30, 1.0e-12)
+    assert p.dropped == false
+    let cols = kerb_profile_columns(p, 0.24, 0.0)
+    assert cols.column == 8u64
+    assert rn_ok(cols.lateral_m[0], -0.30, 1.0e-12)
+    assert rn_ok(cols.lateral_m[1], 0.0, 1.0e-12)
+    assert rn_ok(cols.lateral_m[5], 0.24, 1.0e-12)
+    assert rn_ok(cols.lateral_m[7], 0.24, 1.0e-12)
+    assert rn_ok(cols.rise_m[0], 0.005, 1.0e-12) && rn_ok(cols.rise_m[2], 0.005, 1.0e-12)
+    assert rn_ok(cols.rise_m[3], 0.15, 1.0e-12) && rn_ok(cols.rise_m[6], 0.15, 1.0e-12)
+    assert rn_ok(cols.rise_m[7], -0.02, 1.0e-12)
+    // 100 m straight profile: 8-column profile, guarded ~1 m resample
+    let pts: [f64; 4] = [-50.0, 0.0, 50.0, 0.0]
+    let m = kerb_profile_mesh(hf, pts, 0.24, p, 0.02)
+    assert m.verts == 832u64 && m.tris == 824u64
+    assert rn_ok(m.width_m, 0.24, 1.0e-12)
+    let i = 0u64
+    while i < m.verts {
+        let slot = (m.uvs[i * 2u64 + 1u64].to_f64() * 7.0 + 0.5).to_u64()
+        let x = m.positions[i * 3u64].to_f64()
+        let y = m.positions[i * 3u64 + 1u64].to_f64()
+        let z = m.positions[i * 3u64 + 2u64].to_f64()
+        let g = height_at(hf, x, z)
+        let want = if slot <= 2u64 { g + 0.02 + 0.005 } else if slot <= 6u64 { g + 0.02 + 0.15 } else { g }
+        assert rn_ok(y, want, 3.0e-4)
+        // lateral order: gutter inner -0.30, road edge 0, kerb outer +0.24
+        let lat = std.f64.abs(z)
+        if slot == 0u64 { assert rn_ok(lat, 0.30, 2.0e-3) }
+        if slot == 1u64 || slot == 2u64 { assert rn_ok(lat, 0.0, 2.0e-3) }
+        if slot >= 5u64 { assert rn_ok(lat, 0.24, 2.0e-3) }
+        i += 1u64
+    }
+    // dropped profile: crossing → flush kerbstone at dropped_height_m
+    let dp = kerb_profile_for(LANE_CLASS_RESIDENTIAL, true)
+    assert dp.dropped == true && rn_ok(dp.height_m, 0.0, 1.0e-12)
+    let dc = kerb_profile_columns(dp, 0.24, 0.02)
+    assert rn_ok(dc.rise_m[3], 0.02, 1.0e-12) && rn_ok(dc.rise_m[0], 0.005, 1.0e-12)
+    let rp = kerb_profile_for(LANE_CLASS_SECONDARY, false)
+    assert rp.dropped == false && rn_ok(rp.height_m, 0.15, 1.0e-12)
+    // degenerate input → empty ribbon
+    let none: [f64; 2] = [0.0, 0.0]
+    let e = kerb_profile_mesh(hf, none, 0.24, p, 0.02)
+    assert e.tris == 0u64 && e.verts == 0u64
+}
+
+test "v0.8.0 apron UVs: role map, planar frame on widest approach, u squeezed 0.15..0.85" {
+    let net = net_x()
+    let js = juncs(net)
+    let mode = apron_uv_mode(ROAD_UV_ROLE_APRON)
+    assert apron_uv_mode_name(mode) == "planar-apron"
+    assert apron_uv_mode_name(apron_uv_mode(ROAD_UV_ROLE_LANE)) == "lane-relative"
+    let f = apron_frame(js[0])
+    assert f.found == true && f.width_m > 0.0
+    assert rn_ok(f.trim_x, js[0].approaches[f.approach_index].trim_x, 1.0e-12)
+    // two points on the frame axis: same u, v = along / 32 m
+    let p0: [f32; 6] = [
+        f.trim_x.to_f32(), 0.0f32, f.trim_z.to_f32(),
+        (f.trim_x + f.dir_x * 10.0).to_f32(), 0.0f32, (f.trim_z + f.dir_z * 10.0).to_f32(),
+    ]
+    let uv = apron_strip_uvs(js[0], p0)
+    assert uv.len() == 4u64
+    assert rn_ok(uv[0].to_f64(), uv[2].to_f64(), 1.0e-6)
+    assert rn_ok(uv[1].to_f64(), 0.0, 1.0e-6)
+    assert rn_ok(uv[3].to_f64(), 10.0 / APRON_UV_V_TILE_M, 1.0e-5)
+    assert uv[0].to_f64() >= APRON_UV_U_MIN && uv[0].to_f64() <= APRON_UV_U_MAX
+    // lateral edge of the frame → u 0.85 (no kerb-edge grime on the apron)
+    let p1: [f32; 3] = [
+        (f.trim_x - f.dir_z * f.width_m * 0.5).to_f32(), 0.0f32,
+        (f.trim_z + f.dir_x * f.width_m * 0.5).to_f32(),
+    ]
+    let uvb = apron_strip_uvs(js[0], p1)
+    assert rn_ok(uvb[0].to_f64(), APRON_UV_U_MAX, 1.0e-5)
+    // deterministic
+    let uv2 = apron_strip_uvs(js[0], p0)
+    assert rn_fnv_f32(uv.view_of()) == rn_fnv_f32(uv2.view_of())
+}
+
+test "v0.8.0 clip helpers: junction ring drops profile triangles over the apron; long-edge clip" {
+    let hf = nhf()
+    let js = juncs(net_x())
+    let j0 = js[0]
+    assert ribbon_point_in_junction(js, j0.x, j0.z) == true
+    assert ribbon_point_in_junction(js, j0.x + 200.0, j0.z) == false
+    let pts: [f64; 4] = [j0.x - 30.0, j0.z, j0.x + 30.0, j0.z]
+    let m = kerb_profile_mesh(hf, pts, 0.24, KerbProfile.default(), 0.02)
+    let c = clip_ribbon_over_junctions(js, m.clone())
+    assert c.removed_tris > 0u64 && c.tris_after < c.tris_before
+    assert c.verts_inside_before > 0u64 && c.verts_inside_after < c.verts_inside_before
+    assert c.removed_m2 > 0.0
+    // no bridge edges in a 60 m straight profile at 2 m stations
+    let lc = clip_ribbon_long_edges(m, KERB_RIBBON_MAX_EDGE_M)
+    assert lc.removed_tris == 0u64 && lc.tris_after == lc.tris_before
+}
+
+test "v0.8.0 ribbon helpers: carriageway point test shrinks with margin; per-chain flips counted" {
+    let hf = nhf()
+    let net = net_x()
+    let ks = trimmed_kerb_sidewalk(hf, net, juncs(net), KerbSidewalkOpts.default())
+    // the X loop is correctly oriented (no flips) and carries the 0.24 m kerb /
+    // 0.30 m gutter options through to the result
+    assert ks.orient_flips == 0u64
+    assert rn_ok(ks.gutter_w_m, 0.30, 1.0e-12)
+    let x = net.half_ways[0].points_xz[0]
+    let z = net.half_ways[0].points_xz[1]
+    assert ribbon_point_in_carriageway(net, x, z, 0.0) == true
+    assert ribbon_point_in_carriageway(net, x, z, 100.0) == false
 }

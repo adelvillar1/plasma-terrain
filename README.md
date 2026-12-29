@@ -25,11 +25,25 @@ placement/density helpers including a **vegetation `DensityGrid`**
 (`density_from_cells` max-per-cell rule, `class_at`, `species_weights_at`,
 `tree_density_grid`). Pure L1 library; no GPU, I/O, services or failures.
 
-Status: **v0.7.0** (Blood 0.0.19, macOS arm64; Wave 13 Phase 2). Pure
+Status: **v0.8.0** (Blood 0.0.19, macOS arm64; Wave 14B A2.1). Pure
 library: no `needs`, no failures, no I/O. Dependencies `geom` and `png`
 (`Dep { name: "geom" }`, `Dep { name: "png" }`; `png` is only used for
 `png.Image` return types — callers call `png.encode`). No app/sky vocabulary,
-no `dem` dependency (plain f32 grid input). v0.7.0 adds: **10 scanned CC0 tile
+no `dem` dependency (plain f32 grid input). **v0.8.0 adds the road-ground
+detail set (spike 0T):** an **8-column kerb profile** (0.30 m concrete gutter
+pan 5 mm above the asphalt + 0.15 m kerbstone, `KerbProfile` /
+`kerb_profile_columns` / `kerb_profile_mesh` / `kerb_profile_for`, 8 tris per
+station; dropped kerbs flatten at crossings), **planar per-apron UVs**
+(`apron_uv_mode` / `apron_frame` / `apron_strip_uvs`, widest approach frame,
+u squeezed 0.15–0.85 so no kerb-edge grime or gutter streak lands on a
+junction), **shipped road-wear gains** (`ROAD_WEAR_WHEEL_GAIN` 0.45 in the
+0.42–0.48 window, 0.60 m wheel band, kerb/gutter 0.30, 0.60 m edge ramp;
+`road_wear_albedo_mult` / `road_wear_apply_albedo_v8` /
+`road_wear_apply_roughness_v8`), and the **ribbon safety clips**
+(`clip_sidewalk_over_carriageway` 35.6 % → 2.0 % sidewalk vertices over the
+carriageway on `chicago_res`, `clip_ribbon_long_edges`, and
+`clip_ribbon_over_junctions` which removes the 0T SW-corner paver tongue;
+2,575 tris / 2,152 m² clipped at the default). v0.7.0 adds: **10 scanned CC0 tile
 sets** — scanned **asphalt_05** aggregate 1024² at 8 m (roads,
 1.28 px/cm, 10 m high-pass 10.5 DN ≥ 8 gate), **concrete_pavers_02** 512² at
 2.4 m (sidewalks/kerbs), **rocky_trail_02 + 30 % brown_mud_dry** dry-ground
@@ -57,10 +71,11 @@ v4, triplanar/cavity/macro bake, detail normal+height tiles),
 `src/roads.blood` (draped roads + markings + road distance + kerb/sidewalk
 ribbons + polyline offset), `src/roads_network.blood` (v0.6.0 road-network
 graph, junction polygons + clustered junction merges, trimmed strips,
-kerb/sidewalk loops + chamfers, trimmed markings, draped junction surfaces)
+kerb/sidewalk loops + chamfers, trimmed markings, draped junction surfaces;
+v0.8.0 kerb profile / apron UVs / ribbon safety clips)
 and `src/placement.blood` (point rules, density
 maps, building pads, vegetation DensityGrid), `src/wear.blood` (v0.7.0 road
-wear rules + RGBA mask bake). World units are metres, +Y up;
+wear rules + RGBA mask bake, v0.8.0 shipped gains). World units are metres, +Y up;
 X/Z are the ground plane. All outputs are deterministic for the given
 params/seed/arguments; fixtures pin the outputs (`tests/fixtures/NOTES.md`).
 
@@ -480,7 +495,7 @@ capture G−R 14.3, sat ≤ 0.35). New kinds' procedural fallbacks
   ring 3–4 cliffs, mechanism verified on a synthetic 35° plane). The v3
   `bake_chunk_material` is kept unchanged (its fixture bytes/tests still pass).
 
-### Road wear rules (`src/wear.blood`, v0.7.0)
+### Road wear rules (`src/wear.blood`, v0.7.0 + v0.8.0 gains)
 
 Pure field functions + baked RGBA masks for the road ribbon bake/draw path
 (Wave 13 0M: v0.6.0-style constant bands read as stripes; wheel polish must be
@@ -488,7 +503,7 @@ Pure field functions + baked RGBA masks for the road ribbon bake/draw path
 
 | quantity | rule | constant |
 |---|---|---|
-| wheel tracks | 2 lanes at 25 % / 75 % of width, 4 tracks at ±0.35 m, 0.50 m band (core 0.175 m, feather to 0.25 m), lateral wander ±0.20 m, intensity floor 0.40 with ~22 m + ~6 m longitudinal noise | `ROAD_WEAR_WHEEL_OFFSET_M 0.35`, `ROAD_WEAR_WHEEL_HALF_M 0.25` |
+| wheel tracks | 2 lanes at 25 % / 75 % of width, 4 tracks at ±0.35 m, **0.60 m band in v0.8.0** (core 0.21 m, feather to 0.30 m; was 0.50 m), lateral wander ±0.20 m, intensity floor 0.40 with ~22 m + ~6 m longitudinal noise | `ROAD_WEAR_WHEEL_OFFSET_M 0.35`, `ROAD_WEAR_WHEEL_HALF_M 0.30` |
 | wheel polish | roughness −= **0.128**·R (0.86 → 0.732 at full polish), albedo ×= 1 + 0.06·R | `ROAD_WEAR_WHEEL_ROUGH_DELTA 0.128`, `ROAD_WEAR_WHEEL_ALBEDO_GAIN 0.06` |
 | kerb grime | 0.25 m band at both edges × (0.55 + 0.45·noise), albedo ×= 1 − 0.22·G, roughness += 0.10·G | `ROAD_WEAR_KERB_BAND_M 0.25`, `ROAD_WEAR_KERB_DARKEN 0.22`, `ROAD_WEAR_KERB_ROUGH_GAIN 0.10` |
 | gutter streaks | 0.16 m edge band × broken lengthwise streak (0.25 + 0.75·smoothstep noise), albedo ×= 1 − 0.12·B, roughness += 0.04·B | `ROAD_WEAR_GUTTER_BAND_M 0.16`, `ROAD_WEAR_GUTTER_DARKEN 0.12`, `ROAD_WEAR_GUTTER_ROUGH_GAIN 0.04` |
@@ -519,6 +534,23 @@ roughness_delta, 0.05, 1)` and `albedo' = albedo · (1 + albedo_gain)` from
   gain −0.269. Limits: KI-38 (2-lane 25/75 model only; coverage/band
   parameters approximate; the mask applies to the carriageway strip, not
   junctions; no traffic-load or tire-stripe model).
+- **v0.8.0 shipped gains (spike 0T; KI-42):** `ROAD_WEAR_WHEEL_GAIN_MIN 0.42`,
+  `ROAD_WEAR_WHEEL_GAIN 0.45`, `ROAD_WEAR_WHEEL_GAIN_MAX 0.48` — the 0T
+  prototype at gain 0.62 measured +32.3 DN at 10 m and overshot on junction
+  aprons, so the shipped default is the mid of the 0.42–0.48 window (≈ 20–22 DN
+  against the scanned 0.190-luma asphalt). `ROAD_WEAR_KERB_GAIN` /
+  `ROAD_WEAR_GUTTER_GAIN 0.30`, `ROAD_WEAR_EDGE_BAND_M 0.60`,
+  `ROAD_WEAR_EDGE_GAIN 0.34` (quadratic edge ramp), `ROAD_WEAR_ROUGH_GAIN 1.15`
+  (wheel roughness −0.128 → −0.147) and `ROAD_WEAR_WHEEL_ALBEDO_DN 15.0` (the
+  AC7 contrast gate).
+- **v0.8.0 apply helpers:** `road_wear_albedo_mult(s: RoadWearSample, u: f64)
+  -> f64` = `(1 + 0.45·wheel − 0.30·kerb − 0.30·gutter) · (1 − 0.34·edge²)`
+  with the edge term 0 for `u` 0.15–0.85, so a junction-apron u (from
+  `apron_strip_uvs`) gets no kerb-edge darkening; `road_wear_albedo_mult_gain`
+  sweeps the gain; `road_wear_apply_albedo_v8(s, albedo, u)` and
+  `road_wear_apply_roughness_v8(s, roughness)` clamp the result. The v0.7.0
+  mask contract (`road_wear_at`, `road_wear_apply_albedo`,
+  `road_wear_apply_roughness`) is unchanged and stays the raw-mask path.
 
 ### Detail normal+height tiles (`src/material_v4.blood`, gpu3d v0.14 slot 9)
 
@@ -789,19 +821,23 @@ contributes its ring gaps (side remainders + fillet arcs + disc bridges, never
 a mouth edge); edges and gaps are chained at the global corner ids into closed
 loops around the road/block boundary (CW chains reversed to CCW so the road
 lies on the left and legacy side `(tz, -tx)` points away from the road). Per
-chain: raised kerb L-prism (6 profile verts / 6 tris per station: inner face at
-the road edge, top `kerb_width_m` at `height_at + lift_m + kerb_height_m`,
-outer face down to the terrain; `u = arc / 8 m`, `v` profile slot — same shape
-as `kerb_ribbon_mesh`) and sidewalk band `kerb_width_m .. kerb_width_m +
+chain: v0.8.0 **8-column kerb profile** (8 verts / 8 tris per station:
+0.30 m concrete gutter pan 5 mm above the asphalt overlapping the outer
+`gutter_w_m` of the strip, inner face, 0.24 m × 0.15 m kerbstone top, outer
+face buried 0.02 m; `u = arc / 8 m`, `v = column / 7` — the same profile as
+`kerb_profile_mesh`) and sidewalk band `kerb_width_m .. kerb_width_m +
 sidewalk_width_m` (3 columns, edges at `lift + kerb height`, mid column
 `+ crown_m`; `u` 0..1 across, `v = arc / 8 m`). Miter offsets (closed wrap
 join) at `kerb_width`, `kerb_width + sidewalk_width / 2`, `kerb_width +
 sidewalk_width` follow the fillet arcs (arc stations are radial). Kerb and
-sidewalk never cross a mouth (asserted: zero overlap with strips and junction
-surfaces). `KerbSidewalkOpts { kerb_width_m 0.24 (clamps 0.15–0.30),
-kerb_height_m 0.12 (0.02–0.50), sidewalk_width_m 2.0 (1.7–2.2), crown_m 0.02,
+sidewalk never cross a mouth (asserted: zero sidewalk overlap with strips and
+junction surfaces; the gutter pan intentionally overlaps the strip's outer
+0.30 m). `KerbSidewalkOpts { kerb_width_m 0.24 (clamps 0.15–0.30),
+kerb_height_m 0.15 (0.02–0.50; v0.8.0 raised 0.12 → 0.15), gutter_w_m 0.30
+(0–0.60), sidewalk_width_m 2.0 (1.7–2.2), crown_m 0.02,
 lift_m 0.02, dropped_height_m 0.02, dropped_ramp_m 1.5, junction_arcs true,
-zones: Vec<DroppedKerb> }` (v0.6.0 widens default kerb 0.18→0.24 m and ramp
+zones: Vec<DroppedKerb>, face_road_fix true, clip_over_carriageway true }`
+(v0.6.0 widens default kerb 0.18→0.24 m and ramp
 1.0→1.5 m so the kerb face reads ≥ 3 px at capture scale; also
 `DROPPED_KERB_HALF_LEN_M = 3.4` documented as the recommended zone
 half-length); `DroppedKerb { x, z, half_len_m }`,
@@ -810,15 +846,20 @@ its centre lies within `DROPPED_KERB_MATCH_M` (3 m) of the loop, flattening the
 kerb to `dropped_height_m` within `half_len_m` arc distance of the nearest
 station with a linear `dropped_ramp_m` ramp back to `kerb_height_m`.
 `KerbSidewalkMesh { kerb: RibbonMesh, sidewalk: RibbonMesh, paths,
-closed_loops, corner_arcs, dropped_kerbs, kerb_chamfers }` (v0.6.0:
+closed_loops, corner_arcs, dropped_kerbs, kerb_chamfers, orient_flips,
+ribbon_clip_tris, ribbon_clip_m2, gutter_w_m }` (v0.6.0:
 `kerb_chamfers` counts 0.6 m chamfers on sharp kerb noses — turn > 120° with
 both adjacent segments ≥ 1.2 m; closed-loop ways emit outer + inner closed
-kerb boundary loops); `junction_arcs = false` emits the
+kerb boundary loops; v0.8.0 `orient_flips` counts chains reversed by
+`rn_chain_faces_road`; `ribbon_clip_tris` / `ribbon_clip_m2` sum the kerb
+long-edge clip + sidewalk carriageway clip + junction-ring clip, 2,575 tris /
+2,152.3 m² at the defaults on `chicago_res`); `junction_arcs = false` emits the
 strip-edge polylines only (open paths, `paths = 2` per half-way, no arcs). X:
-1 closed loop, 280 stations, 1,680 kerb tris / 1,680 verts, 1,120 sidewalk
+1 closed loop, 280 stations, 2,240 kerb tris / 2,240 verts, 1,120 sidewalk
 tris / 840 verts, loop length 489.79 m (4 × 49.5 m edges + 4 × 90° arcs +
 4 dead-end caps); T 2 arcs, Y 3, skew 4, cul-de-sac 0 — always one closed loop
-around the road; budgets ≤ 360 kerb tris / 240 sidewalk tris per 100 m.
+around the road; budgets ≤ 480 kerb tris / 240 sidewalk tris per 100 m
+(v0.7.0 was 6-column L-prism at 1,680 tris / ≤ 360 per 100 m).
 
 **Markings — `road_markings_trimmed(hf, network, junctions, opts: MarkingOpts) -> MarkingMesh`.**
 All paint is clipped `clip_m` (2 m) before each junction seam; stop bars sit
@@ -841,6 +882,69 @@ the app material: keep it `<= ROAD_PAINT_ALBEDO_MAX` (0.34 linear). X: 20
 dashes, 8 edge lines, 4 stop bars (240 tris); service / living street /
 footway: 0 centre dashes; straight 100 m residential: 10 dashes, 2 edge lines
 (112 tris).
+
+### Kerb profile, apron UVs, ribbon clips (`src/roads_network.blood`, v0.8.0)
+
+Spike 0T road-ground set, all pure and deterministic.
+
+- **Kerb profile.** `@derive(Copy) struct KerbProfile { height_m, gutter_w_m,
+  dropped }` (`KerbProfile.default()` = 0.15 / 0.30 / false);
+  `kerb_profile_for(way_class: u64, crossing: bool) -> KerbProfile` (crossing →
+  `{ 0.0, 0.30, true }`, else the raised profile);
+  `@derive(Copy) struct KerbProfileColumns { column, lateral_m: [f64; 8],
+  rise_m: [f64; 8] }` and
+  `kerb_profile_columns(profile, kerb_width_m, dropped_height_m) ->
+  KerbProfileColumns` — lateral `[-g, 0, 0, 0, 0, k, k, k]`, rises
+  `[0.005, 0.005, 0.005, h, h, h, h, -0.02]` (`h` = the dropped height when
+  `profile.dropped`, else `height_m`; width 0.15–0.30, gutter 0–0.60).
+  `kerb_profile_mesh(hf, polyline_xz: [f64], width_m, profile, lift_m) ->
+  RibbonMesh` builds one polyline's 8-column profile (`u = arc / 8 m`,
+  `v = column / 7`, 4 quads / 8 tris per station; a 2-point polyline is
+  subdivided at 2 m first; 100 m straight = 832 verts / 824 tris).
+  Constants: `KERB_PROFILE_HEIGHT_M 0.15`, `KERB_PROFILE_GUTTER_W_M 0.30`,
+  `KERB_PROFILE_GUTTER_LIFT_M 0.005` (gutter 4–6 mm above the road-strip
+  surface, else it is invisible), `KERB_PROFILE_BURY_M 0.02`,
+  `KERB_PROFILE_COLUMNS 8`, `KERB_PROFILE_QUADS 4`.
+- **Apron UVs.** `ROAD_UV_ROLE_LANE 0` / `ROAD_UV_ROLE_APRON 1`;
+  `@derive(Copy, Eq) enum ApronUvMode { LaneRelative, PlanarApron }`,
+  `apron_uv_mode(role: u64) -> ApronUvMode`,
+  `apron_uv_mode_name(mode) -> str` (`"lane-relative"` / `"planar-apron"`).
+  `@derive(Copy) struct ApronFrame { found, approach_index, dir_x, dir_z,
+  trim_x, trim_z, width_m }`; `apron_frame(junction: Junction) -> ApronFrame`
+  picks the **widest non-path approach** (ties: lower index).
+  `apron_strip_uvs(junction, pos: [f32]) -> Vec<f32>` projects each apron
+  vertex on that one planar frame: `u = 0.15 + 0.70·clamp(0.5 + lateral/width,
+  0, 1)` (clamped `APRON_UV_U_MIN 0.15` .. `APRON_UV_U_MAX 0.85`, so the
+  0.60 m kerb-edge grime ramp and gutter streak never land on an apron) and
+  `v = along / 32 m` (`APRON_UV_V_TILE_M 32.0`). One frame per apron — a
+  per-segment strip projection fans the wear into radial smears.
+- **Ribbon safety clips.** `clip_sidewalk_over_carriageway(network, mesh,
+  clearance_m) -> RibbonClip` drops sidewalk triangles whose centroid lies in
+  a non-path half-way's carriageway rectangle shrunk by `clearance_m`
+  (`RIBBON_CLIP_CLEARANCE_M 0.05`); `clip_ribbon_long_edges(mesh,
+  max_edge_m) -> RibbonClip` drops kerb bridge triangles longer than
+  `KERB_RIBBON_MAX_EDGE_M 5.0`; `ribbon_point_in_junction(junctions, x, z) ->
+  bool` and `clip_ribbon_over_junctions(junctions, mesh) -> RibbonClip` drop
+  sidewalk triangles whose centroid lies inside a junction polygon ring (the
+  apron surface is `junction_surface_mesh`) — this removes the 0T
+  SW-corner paver tongue. `struct RibbonClip { mesh, tris_before, tris_after,
+  removed_tris, removed_m2, verts_before, verts_after, verts_inside_before,
+  verts_inside_after }`; `ribbon_clip_passthrough(mesh)` for the off path.
+  `KerbSidewalkOpts.face_road_fix` (chain-side normalisation,
+  `rn_chain_faces_road`) and `.clip_over_carriageway` (all three clips) are
+  ON by default.
+- **Measured on `chicago_res` (four real-site fixture, default opts):** 31
+  mirrored chains flipped; sidewalk vertices inside the carriageway
+  21,723 / 61,092 = **35.6 % → 1,209 = 2.0 %** after the flip, **306 =
+  0.51 %** after the clips; 2,575 triangles / 2,152.3 m² removed (949 kerb
+  long-edge + 1,539 sidewalk-over-carriageway + 87 junction-ring); kerb
+  162,872 → 161,923 tris, sidewalk 81,436 → 79,810 tris; 492 of 79,810
+  remaining triangles touch road or junction (edge-crossing). Site tri total
+  836,055 → 876,773 (+40,718, +4.9 %) from the 8-column profile. Limits:
+  KI-41 (chain orientation is start-point based — an 8-station majority vote
+  mis-flipped the `net_x` loop and left the res fixture unchanged);
+  KI-44 (junction ring clip is centroid-based, not a polygon subtraction);
+  KI-45 (strip-seam wear v-phase mismatch at apron/strip seams).
 
 **Junction surface — `drape_polygon_mesh(hf, ring_xz, lift_m, uv_tile_m) -> DrapedPoly`, `junction_surface_mesh(junctions, hf, lift_m, uv_tile_m) -> DrapedPoly`.**
 Ear-clip triangulation of a simple ring (collinear boundary points dropped,
@@ -1223,12 +1327,13 @@ terrain.density_set_grid(mut dp, move grid)
   gates = 0, loop trim 0, seam counts; §Real-site probe table in
   `tests/fixtures/NOTES.md`).
 - Fresh workspace copy verification: `blood check .` ok;
-  `blood test . --release` → **78/78 passed** (58 `terrain_tests` +
-  16 `roads_network_tests` + 4 `roads_clustered_tests`; v0.7.0).
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --release` → **84/84 passed**
+  (59 `terrain_tests` + 20 `roads_network_tests` + 5
+  `roads_clustered_tests`; v0.8.0).
 
 ## Known issues
 
-See `docs/known-issues.md` (KI-1..KI-39): analytic erosion approximation,
+See `docs/known-issues.md` (KI-1..KI-45): analytic erosion approximation,
 texture memory/bake cost, polar-ring pinch handling, uniform Catmull-Rom road
 overshoot, simple markings, visual residuals from the v0.1 sheet review,
 DEM-grid cell/fixture limits, no DEM erosion, ORM/detail limits, ribbon
@@ -1263,3 +1368,17 @@ numbers), KI-38 (road-wear coverage/model limits: 2-lane 25/75 strip only,
 kerb coverage 0.111 vs 0M 0.149 blurred, 0.40–1.0 longitudinal variation,
 no drain/traffic model) and KI-39 (scanned asphalt 1024² pore-slip risk at
 close/grazing views and box-filter mip smoothing; 10 m gate 10.5 DN).**
+**v0.8.0 adds KI-41 (kerb profile / chain-orientation scope: start-point
+normalisation kept after the multi-station vote mis-flipped the `net_x` loop;
+the 8-column profile is on `trimmed_kerb_sidewalk` / `kerb_profile_mesh` while
+the legacy `kerb_ribbon_mesh` stays 6-column), KI-42 (wheel-gain trade-off:
+0.45 default in the 0.42–0.48 window, the 0.62 prototype's +32.3 DN is not
+what ships; the 20–22 DN projection is a tile-gain estimate, re-measured in the
+app re-capture), KI-43 (planar apron UVs: one frame per apron on the widest
+approach, so skewed aprons are not lane-accurate and the v phase starts at the
+approach trim), KI-44 (ribbon clips are centroid-based triangle drops, not
+exact polygon subtraction — 492 of 79,810 res sidewalk triangles still touch
+road/junction; the SW-corner paver tongue is removed in geometry, vision
+confirmation deferred to the A2.4 re-capture) and KI-45 (apron/strip wear
+v-phase mismatch: apron v = along/32 m from the trim, strip v is world-anchored
+x/z / 8, so the wear noise phase jumps at the seam).**

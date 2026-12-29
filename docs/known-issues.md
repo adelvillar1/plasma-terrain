@@ -1,12 +1,20 @@
-# Known issues — terrain v0.7.0
+# Known issues — terrain v0.8.0
 
-## Burn-down status (2026-12-28)
+## Burn-down status (2026-12-29)
 
-40 KI rows (KI-1..KI-40) — 2 fixed (KI-33, KI-34), 0 open, 38 accepted/documented
-(KI-37 kept/accepted with the Phase 2 diagnosis). Version v0.7.0 (Blood 0.0.19,
+45 KI rows (KI-1..KI-45) — 2 fixed (KI-33, KI-34), 0 open, 43 accepted/documented
+(KI-37 kept/accepted with the Phase 2 diagnosis). Version v0.8.0 (Blood 0.0.19,
 macOS arm64); evidence: fresh workspace copy `blood check .` ok,
-`blood test . --release` **78/78 passed**, probe tables and pinned hashes in
-`tests/fixtures/NOTES.md`. v0.7.0 is Wave 13 Phase 2: **scanned CC0 material
+`BLOOD_NO_VERDICT_CACHE=1 blood test . --release` **84/84 passed**, probe tables
+and pinned hashes in `tests/fixtures/NOTES.md`. v0.8.0 is Wave 14B A2.1 (spike
+0T): **8-column kerb profile** (0.30 m gutter pan 5 mm above the asphalt +
+0.15 m kerbstone, dropped kerbs at crossings; res kerb 122,154 → 162,872 tris,
+site +40,718 / +4.9 %), **planar per-apron UVs** (widest approach frame,
+u 0.15–0.85), **shipped road-wear gains** (wheel 0.45 in the 0.42–0.48 window,
+0.60 m band, kerb/gutter 0.30, 0.60 m edge ramp, roughness gain 1.15) and the
+**ribbon safety clips** (sidewalk vertices over the carriageway 35.6 % → 2.0 %
+after the chain-side fix → 0.51 % after carriageway + junction-ring clips;
+2,575 tris / 2,152.3 m² removed on `chicago_res`). v0.7.0 was Wave 13 Phase 2: **scanned CC0 material
 sets** (asphalt_05 1024² 8 m high-pass 10.5 DN; concrete_pavers_02 512² 2.4 m;
 rocky_trail_02 70 % + brown_mud_dry 30 % dry_ground tile R−G +20.41 DN;
 rock_face_03 refresh; Grass004 lawn tone v7 capture G−R +14.34 DN / sat 0.159),
@@ -66,7 +74,7 @@ kept as the v0.5.0 geometry-compatible entry; legacy `drape_road` /
 
 ### Verified / resolved by investigation (0)
 
-### Accepted / documented (34)
+### Accepted / documented (39)
 
 - **KI-1 — Analytic erosion approximation, not a physical solver.**
   Shaping is domain-warped fBm + ridged multifractal (`ridge_mix`), high-
@@ -656,3 +664,54 @@ kept as the v0.5.0 geometry-compatible entry; legacy `drape_road` /
   pass through) and keys on the WorldCover dominant class alone (no
   fractional mix, no elevation/slope biome switching, no per-site bespoke
   palette).
+- **KI-41 — Kerb profile / chain-orientation scope (v0.8.0; accepted).**
+  The 8-column profile (gutter pan, inner face, 0.15 m kerbstone, buried outer
+  face; 8 verts / 8 tris per station) is emitted by `trimmed_kerb_sidewalk`
+  and `kerb_profile_mesh`; the legacy `kerb_ribbon_mesh` stays the 6-column
+  L-prism, so a consumer mixing the two gets two different kerb cross-sections.
+  `kerb_profile_mesh` clamps width 0.15–0.30 m and gutters 0–0.60 m, and it
+  subdivides a 2-point polyline at 2 m (`rn_densify` itself only resamples
+  ≥ 3 points). Chain-side normalisation remains **start-point based**
+  (`rn_chain_faces_road`, 0.75 m probe): v0.8.0 also tried an 8-station
+  majority vote — it left all 31 `chicago_res` chain decisions unchanged and
+  mis-flipped the `net_x` closed loop (118.8 m² of sidewalk back over the
+  strips), so it was reverted. Dropped kerbs stay via `DroppedKerb` zones
+  (ramped); a profile-level dropped kerb (`kerb_profile_for(crossing)` +
+  `kerb_profile_columns(.., dropped_height_m)`) is flush and carries no ramp.
+- **KI-42 — Wheel-track gain trade-off (v0.8.0; accepted; re-measure in app).**
+  The 0T prototype at gain 0.62 measured **+32.3 DN** at 10 m but overshot on
+  junction aprons, so the library ships `ROAD_WEAR_WHEEL_GAIN` **0.45** in the
+  recommended 0.42–0.48 window with the band widened 0.50 → 0.60 m
+  (`ROAD_WEAR_WHEEL_HALF_M 0.30`) and roughness gain 1.15 (−0.147 at full
+  polish). The ≈ 20–22 DN figure is a tile-gain projection against the scanned
+  0.190-luma asphalt, not an in-scene measurement: the app re-capture must
+  confirm the AC7 ≥ 15 DN gate and that the bands do not over-read at a
+  junction. `ROAD_WEAR_WHEEL_ALBEDO_DN 15.0` is the gate constant.
+- **KI-43 — Planar apron UVs are one frame per apron (widest approach).**
+  `apron_strip_uvs` projects every apron vertex on the widest non-path
+  approach frame (`apron_frame`), u squeezed 0.15..0.85 (no kerb-edge grime /
+  gutter streak on an apron) and v = along/32 m from that approach's trim.
+  Consequences: a skewed/irregular apron's wear is not lane-accurate on the
+  other approaches, the junction polygon is not split per approach, and the v
+  phase is anchored to the trim rather than the world grid. The alternative
+  (per-segment nearest projection) was rejected in 0T — it fans the wear into
+  radial smears.
+- **KI-44 — Ribbon safety clips are centroid-based triangle drops.** The
+  SW-corner paver tongue (0T residual 2) is removed by
+  `clip_ribbon_over_junctions` (bounding-box-guarded `ring_contains_xz` on the
+  triangle centroid): 87 extra triangles / 66.4 m² on `chicago_res`, giving
+  306 / 60,124 vertices (0.51 %) and 492 / 79,810 triangles still touching
+  road or junction (edge-crossing only — no triangle centroid is inside).
+  This is not an exact polygon subtraction; `clip_sidewalk_over_carriageway`
+  drops by centroid with a 5 cm shrink, and `clip_ribbon_long_edges` uses a
+  fixed 5 m edge threshold. Vision confirmation of the tongue (and that no
+  sidewalk gap opens at the corner) needs the app A2.4 re-capture — no app
+  edits are in scope for this library phase.
+- **KI-45 — Apron/strip wear v-phase mismatch at the seam (0T residual 4;
+  accepted, not fixed).** An apron's wear v is `along / 32 m` measured from
+  the approach trim on the apron frame; a through-strip's v is world-anchored
+  `x/8, z/8` (`RoadStripOpts.uv_tile_m 8.0`), so the wheel-noise phase jumps
+  where an apron meets a strip. Fixing it needs a shared wear-v anchor across
+  strips, aprons and junction surfaces (a bake-path contract change), so the
+  seam discontinuity is documented rather than patched in v0.8.0; it is low
+  visibility at capture scale (0T) but visible in a 3 m close-up.
