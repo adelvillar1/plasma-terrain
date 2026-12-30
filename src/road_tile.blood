@@ -20,7 +20,12 @@
 ///   (`TACTILE_W_M`) for dropped-kerb ramps.
 /// - **paint** (`ROAD_LANE_PAINT`) — the junction-paint cell: one 4.4 m period
 ///   with a 0.4 m stop bar and two 0.5 m zebra bars (`junction_paint_uvs`),
-///   baked into the apron material instead of emitted as geometry.
+///   baked at **2× texel density** in v0.9.1 (`ROAD_PAINT_TEXEL_SCALE`, 512 →
+///   1024²) so paint edges stay sharp under the depth-equal decal path.
+/// - **stone joint** — v0.9.1: an 18 mm joint band with an 8.1 mm dark core on
+///   the kerb lane (`ROAD_KERB_JOINT_BAND_M`, `ROAD_KERB_JOINT_DARKEN`); the
+///   manifest pins `joint_dn` ≥ `ROAD_KERB_JOINT_CONTRAST` 12 DN at the
+///   `kerb_straight` view texel and `edge_dn` for the paint lane.
 ///
 /// The library emits PNGs; the app's `tools/bcn_bake` compresses them per rule
 /// T1. Pure, deterministic.
@@ -54,6 +59,37 @@ pub const ROAD_KERB_ATLAS_H: u64 = 512u64
 pub const GUTTER_LANE: [f64; 2] = [0.0, 0.3508771929824561]
 /// `v` band of the kerbstone (faces + top) in the same atlas.
 pub const KERB_STONE_LANE: [f64; 2] = [0.3508771929824561, 1.0]
+
+/// **v0.9.1** stone-joint band width (metres) along `u`, centred on the
+/// `ROAD_KERB_JOINT_M` wrap: 18 mm total, split into a dark core
+/// (`ROAD_KERB_JOINT_CORE_FRAC`) and two short ramps back to the stone face.
+/// 18 mm is ~2 screen px at 10 m (the `kerb_straight` view distance) and
+/// survives minification to the view texel.
+pub const ROAD_KERB_JOINT_BAND_M: f64 = 0.018
+/// **v0.9.1** fraction of the joint half-band that is the dark core (0.45 →
+/// an 8.1 mm core); the remaining half-band ramps back to the face.
+pub const ROAD_KERB_JOINT_CORE_FRAC: f64 = 0.45
+/// **v0.9.1** albedo darkening at the joint core (0.38 → the core is 62 % of
+/// the stone face luma; **43.4 DN** measured at the `kerb_straight` view texel
+/// on the 512² bake — the `ROAD_KERB_JOINT_CONTRAST` gate is 12 DN).
+pub const ROAD_KERB_JOINT_DARKEN: f64 = 0.38
+/// **v0.9.1** joint-contrast gate (DN) against the stone face at the
+/// `kerb_straight` view distance (`road_lane_kerb_joint_dn`).
+pub const ROAD_KERB_JOINT_CONTRAST: f64 = 12.0
+/// **v0.9.1** view-texel resolution of the joint statistic: 128 box-filtered
+/// columns per 1.0 m joint period = 7.8 mm per column, the kerbstone footprint
+/// at the `kerb_straight` camera distance (~10–12 m). Resolution-independent:
+/// a 96² test cell and the 512/1024 bake are both resampled to this grid.
+pub const ROAD_KERB_JOINT_STAT_PX_PER_M: u64 = 128u64
+
+/// **v0.9.1** paint-lane texel-density multiplier (item KL-t 4: the depth-equal
+/// decal path must not be oiled by a soft paint lane). `road_lane_paint`
+/// bakes at `n × ROAD_PAINT_TEXEL_SCALE` per axis, so the same 4.4 m world
+/// cell carries 2× the texels.
+pub const ROAD_PAINT_TEXEL_SCALE: u64 = 2u64
+/// **v0.9.1** minimum paint-lane edge gradient (DN per texel) the bake must
+/// hold; pinned in `road_atlas_manifest.tsv` as `edge_dn`.
+pub const ROAD_PAINT_EDGE_GRADIENT_MIN: f64 = 120.0
 
 /// Stable lane name (`"asphalt"`, `"apron"`, `"gutter"`, `"kerb"`,
 /// `"tactile"`, `"paint"`; unknown ids → `"asphalt"`).
@@ -135,6 +171,101 @@ pub fn road_lane_contrast(t: RoadLaneTex) -> f64 {
         i += 1u64
     }
     std.f64.sqrt(acc / n.to_f64())
+}
+
+/// **v0.9.1** maximum luma step (DN) between orthogonally adjacent texels of a
+/// lane's albedo. The paint lane's stop/zebra boundaries are hard paint edges,
+/// so a sharp 2× bake holds a large DN/px value; a soft or blurred lane falls
+/// far below `ROAD_PAINT_EDGE_GRADIENT_MIN`. Pinned in the manifest as
+/// `edge_dn` (0 for a lane narrower than 2 px).
+pub fn road_lane_edge_gradient(t: RoadLaneTex) -> f64 {
+    if t.w < 2u64 || t.h < 1u64 { return 0.0 }
+    let mut_g = 0.0
+    let y = 0u64
+    while y < t.h {
+        let x = 0u64
+        while x + 1u64 < t.w {
+            let a = rt_luma(t.albedo[(y * t.w + x) * 4u64], t.albedo[(y * t.w + x) * 4u64 + 1u64], t.albedo[(y * t.w + x) * 4u64 + 2u64])
+            let b = rt_luma(t.albedo[(y * t.w + x + 1u64) * 4u64], t.albedo[(y * t.w + x + 1u64) * 4u64 + 1u64], t.albedo[(y * t.w + x + 1u64) * 4u64 + 2u64])
+            let d = std.f64.abs(b - a) * 255.0
+            if d > mut_g { mut_g = d }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let x2 = 0u64
+    while x2 < t.w {
+        let y2 = 0u64
+        while y2 + 1u64 < t.h {
+            let a = rt_luma(t.albedo[(y2 * t.w + x2) * 4u64], t.albedo[(y2 * t.w + x2) * 4u64 + 1u64], t.albedo[(y2 * t.w + x2) * 4u64 + 2u64])
+            let b = rt_luma(t.albedo[((y2 + 1u64) * t.w + x2) * 4u64], t.albedo[((y2 + 1u64) * t.w + x2) * 4u64 + 1u64], t.albedo[((y2 + 1u64) * t.w + x2) * 4u64 + 2u64])
+            let d = std.f64.abs(b - a) * 255.0
+            if d > mut_g { mut_g = d }
+            y2 += 1u64
+        }
+        x2 += 1u64
+    }
+    mut_g
+}
+
+/// **v0.9.1** stone-joint contrast (DN) against the kerbstone face at the
+/// `kerb_straight` view distance: the lane is box-resampled to
+/// `ROAD_KERB_JOINT_STAT_PX_PER_M` columns per 1.0 m joint period (7.8 mm per
+/// view texel), the face reference is the mean of the middle 40 % (`u`
+/// 0.30–0.70) of the stone band, and the joint value is the darkest view texel
+/// within `u < 0.0625` (the joint band). Returns 0 for non-kerb lanes.
+/// Resolution-independent (96² test cells and 512/1024 bakes give the same
+/// measurement).
+pub fn road_lane_kerb_joint_dn(t: RoadLaneTex) -> f64 {
+    if t.lane != ROAD_LANE_KERB || t.w < 4u64 || t.h < 8u64 { return 0.0 }
+    let stone0 = (GUTTER_LANE[1] * t.h.to_f64()).to_u64()
+    let row0 = if stone0 + 1u64 < t.h { stone0 } else { 0u64 }
+    if row0 + 1u64 >= t.h { return 0.0 }
+    let cols = ROAD_KERB_JOINT_STAT_PX_PER_M
+    let face_sum = 0.0
+    let face_n = 0u64
+    let joint_min = 1.0
+    let joint_n = 0u64
+    let c = 0u64
+    while c < cols {
+        let u0 = c.to_f64() / cols.to_f64()
+        let u1 = (c + 1u64).to_f64() / cols.to_f64()
+        let sx0 = (u0 * t.w.to_f64()).to_u64()
+        let mut_sx1 = (u1 * t.w.to_f64() + 0.999999).to_u64()
+        if mut_sx1 <= sx0 { mut_sx1 = sx0 + 1u64 }
+        if mut_sx1 > t.w { mut_sx1 = t.w }
+        let sum = 0.0
+        let n = 0u64
+        let y = row0
+        while y < t.h {
+            let x = if sx0 < t.w { sx0 } else { t.w - 1u64 }
+            let xe = if mut_sx1 > x { mut_sx1 } else { x + 1u64 }
+            while x < xe && x < t.w {
+                sum += rt_luma(t.albedo[(y * t.w + x) * 4u64], t.albedo[(y * t.w + x) * 4u64 + 1u64], t.albedo[(y * t.w + x) * 4u64 + 2u64])
+                n += 1u64
+                x += 1u64
+            }
+            y += 1u64
+        }
+        if n > 0u64 {
+            let m = sum / n.to_f64()
+            // face reference: middle 40 % of the tile (away from both joints)
+            if c * 100u64 >= cols * 30u64 && c * 100u64 < cols * 70u64 {
+                face_sum += m
+                face_n += 1u64
+            }
+            // joint core: u < 0.0625 (8 of 128 columns), the dark band
+            if c * 100u64 < cols * 8u64 && joint_n < 64u64 {
+                if m < joint_min { joint_min = m }
+                joint_n += 1u64
+            }
+        }
+        c += 1u64
+    }
+    if face_n == 0u64 || joint_n == 0u64 { return 0.0 }
+    let fm = face_sum / face_n.to_f64()
+    let dn = (fm - joint_min) * 255.0
+    if dn > 0.0 { dn } else { 0.0 }
 }
 
 priv fn rt_mean_rough(t: MatTile) -> f64 {
@@ -287,19 +418,31 @@ pub fn road_lane_kerb(seed: u64, w: u64, h: u64) -> RoadLaneTex {
                 alb.push(pan.albedo[pi]); alb.push(pan.albedo[pi + 1u64]); alb.push(pan.albedo[pi + 2u64]); alb.push(255u8)
                 orm.push(pan.orm[pi]); orm.push(pan.orm[pi + 1u64]); orm.push(pan.orm[pi + 2u64]); orm.push(255u8)
             } else {
-                // stone joint at the u=0 wrap only: a 3 px groove on the left
-                // edge; tiling joins it to the right edge as one joint.
-                let seam = u * ww.to_f64()
-                let joint = clamp_f64(1.0 - seam / 3.0, 0.0, 1.0)
+                // v0.9.1 stone joint: an 18 mm band centred on the u wrap
+                // (tiling joins the left/right edges into one joint). The
+                // 8.1 mm core darkens the stone face by ROAD_KERB_JOINT_DARKEN
+                // and ramps back over the rest of the band; AO + roughness
+                // follow the same core. Distances are in metres along u
+                // (one tile = ROAD_KERB_JOINT_M).
+                let dist_m = std.f64.min(u, 1.0 - u) * ROAD_KERB_JOINT_M
+                let band_half = ROAD_KERB_JOINT_BAND_M * 0.5
+                let core_half = band_half * ROAD_KERB_JOINT_CORE_FRAC
+                let joint = if dist_m >= band_half {
+                    0.0
+                } else if dist_m <= core_half {
+                    1.0
+                } else {
+                    (band_half - dist_m) / (band_half - core_half)
+                }
                 let lipv = if v < gv + 0.03 { (gv + 0.03 - v) / 0.03 } else { 0.0 }
                 let bevel = if v > 0.94 { (v - 0.94) / 0.06 } else { 0.0 }
-                let tone = 1.0 - 0.30 * joint + 0.05 * bevel - 0.20 * clamp_f64(lipv, 0.0, 1.0)
+                let tone = 1.0 - ROAD_KERB_JOINT_DARKEN * joint + 0.05 * bevel - 0.20 * clamp_f64(lipv, 0.0, 1.0)
                 alb.push(rt_u8(base.albedo[si].to_f64() / 255.0 * tone))
                 alb.push(rt_u8(base.albedo[si + 1u64].to_f64() / 255.0 * tone))
                 alb.push(rt_u8(base.albedo[si + 2u64].to_f64() / 255.0 * tone))
                 alb.push(255u8)
-                let ao = 1.0 - 0.40 * joint - 0.35 * clamp_f64(lipv, 0.0, 1.0)
-                let rough = clamp_f64(base.orm[si + 1u64].to_f64() / 255.0 + 0.08 * joint, 0.05, 1.0)
+                let ao = 1.0 - 0.55 * joint - 0.35 * clamp_f64(lipv, 0.0, 1.0)
+                let rough = clamp_f64(base.orm[si + 1u64].to_f64() / 255.0 + 0.10 * joint, 0.05, 1.0)
                 orm.push(rt_u8(ao)); orm.push(rt_u8(rough)); orm.push(0u8); orm.push(255u8)
             }
             px += 1u64
@@ -364,22 +507,29 @@ pub fn road_lane_tactile(seed: u64, n: u64) -> RoadLaneTex {
     RoadLaneTex { lane: ROAD_LANE_TACTILE, w: nn, h: nn, v0: 0.0, v1: 1.0, albedo: alb, orm: orm }
 }
 
-/// Bakes the **junction-paint** lane cell: asphalt base with a 0.4 m stop bar
-/// at `v 0.00–0.09` (full `u`) and two 0.5 m zebra bars at `v 0.45–0.57` and
-/// `v 0.70–0.82` (white bars across 45 % of `u`), matching
-/// `JUNCTION_PAINT_V_TILE_M` 4.4 m and `junction_paint_uvs`.
+/// Bakes the **junction-paint** lane cell at **2× texel density** (v0.9.1):
+/// the output is `n·ROAD_PAINT_TEXEL_SCALE` square (512 → 1024²), so the same
+/// 4.4 m world cell carries twice the texels and the paint edges stay sharp
+/// under the depth-equal decal path (item KL-t 4). Content is unchanged: an
+/// asphalt base with a 0.4 m stop bar at `v 0.00–0.09` (full `u`) and two
+/// 0.5 m zebra bars at `v 0.45–0.57` and `v 0.70–0.82` (white bars across
+/// 45 % of `u`), matching `JUNCTION_PAINT_V_TILE_M` 4.4 m and
+/// `junction_paint_uvs`.
 pub fn road_lane_paint(seed: u64, n: u64) -> RoadLaneTex {
     let nn = if n < 16u64 { 16u64 } else { n }
-    let base = mat_tile_new(MAT_ASPHALT, seed + 8801u64, nn)
-    let alb = Vec.with_capacity<u8>(nn * nn * 4u64)
-    let orm = Vec.with_capacity<u8>(nn * nn * 4u64)
+    let ww = nn * ROAD_PAINT_TEXEL_SCALE
+    let hh = nn * ROAD_PAINT_TEXEL_SCALE
+    let base = mat_tile_new(MAT_ASPHALT, seed + 8801u64, ww)
+    let alb = Vec.with_capacity<u8>(ww * hh * 4u64)
+    let orm = Vec.with_capacity<u8>(ww * hh * 4u64)
     let py = 0u64
-    while py < nn {
-        let v = (py.to_f64() + 0.5) / nn.to_f64()
+    while py < hh {
+        let v = (py.to_f64() + 0.5) / hh.to_f64()
         let px = 0u64
-        while px < nn {
-            let u = (px.to_f64() + 0.5) / nn.to_f64()
-            let i = (py * nn + px) * 4u64
+        while px < ww {
+            let u = (px.to_f64() + 0.5) / ww.to_f64()
+            let si = (py % base.h * base.w + (px % base.w)) * 4u64
+            let i = (py * ww + px) * 4u64
             let stop = v >= 0.00 && v < 0.09
             let z0 = v >= 0.45 && v < 0.57
             let z1 = v >= 0.70 && v < 0.82
@@ -391,14 +541,14 @@ pub fn road_lane_paint(seed: u64, n: u64) -> RoadLaneTex {
                 alb.push(rt_u8(0.90 * wear)); alb.push(rt_u8(0.90 * wear)); alb.push(rt_u8(0.88 * wear)); alb.push(255u8)
                 orm.push(235u8); orm.push(rt_u8(0.62)); orm.push(0u8); orm.push(255u8)
             } else {
-                alb.push(base.albedo[i]); alb.push(base.albedo[i + 1u64]); alb.push(base.albedo[i + 2u64]); alb.push(255u8)
-                orm.push(base.orm[i]); orm.push(base.orm[i + 1u64]); orm.push(0u8); orm.push(255u8)
+                alb.push(base.albedo[si]); alb.push(base.albedo[si + 1u64]); alb.push(base.albedo[si + 2u64]); alb.push(255u8)
+                orm.push(base.orm[si]); orm.push(base.orm[si + 1u64]); orm.push(0u8); orm.push(255u8)
             }
             px += 1u64
         }
         py += 1u64
     }
-    RoadLaneTex { lane: ROAD_LANE_PAINT, w: nn, h: nn, v0: 0.0, v1: 1.0, albedo: alb, orm: orm }
+    RoadLaneTex { lane: ROAD_LANE_PAINT, w: ww, h: hh, v0: 0.0, v1: 1.0, albedo: alb, orm: orm }
 }
 
 /// Bakes every lane at cell size `n` (clamped `>= 16`; the kerb lane uses
@@ -430,16 +580,19 @@ priv fn rt_sha_hex(bytes: [u8]) -> str {
 }
 
 /// TSV bake-manifest rows for a lane set (header + one row per lane):
-/// `file lane w h v0 v1 mean_luma contrast albedo_sha256`. `file` is the
-/// albedo PNG twin (`road_gutter_albedo.png`, …); the ORM twin shares the stem.
-/// Pure — the driver writes the string beside the PNGs.
+/// `file lane w h v0 v1 mean_luma contrast joint_dn edge_dn albedo_sha256`.
+/// `file` is the albedo PNG twin (`road_gutter_albedo.png`, …); the ORM twin
+/// shares the stem. `joint_dn` is the v0.9.1 stone-joint contrast of the kerb
+/// lane (0 elsewhere) and `edge_dn` the maximum paint-edge gradient (0 for
+/// lanes without hard paint edges). Pure — the driver writes the string beside
+/// the PNGs.
 pub fn road_atlas_manifest(lanes: [RoadLaneTex]) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("file\tlane\tw\th\tv0\tv1\tmean_luma\tcontrast\talbedo_sha256\n")
+    out.push_str("file\tlane\tw\th\tv0\tv1\tmean_luma\tcontrast\tjoint_dn\tedge_dn\talbedo_sha256\n")
     let i = 0u64
     while i < lanes.len() {
         let stem = road_lane_stem(lanes[i].lane)
-        out.push_str("${stem}_albedo.png\t${road_lane_name(lanes[i].lane)}\t${lanes[i].w}\t${lanes[i].h}\t${rt_f3(lanes[i].v0)}\t${rt_f3(lanes[i].v1)}\t${rt_f3(road_lane_mean_luma(lanes[i]))}\t${rt_f3(road_lane_contrast(lanes[i]))}\t${rt_sha_hex(lanes[i].albedo.view_of())}\n")
+        out.push_str("${stem}_albedo.png\t${road_lane_name(lanes[i].lane)}\t${lanes[i].w}\t${lanes[i].h}\t${rt_f3(lanes[i].v0)}\t${rt_f3(lanes[i].v1)}\t${rt_f3(road_lane_mean_luma(lanes[i]))}\t${rt_f3(road_lane_contrast(lanes[i]))}\t${rt_f3(road_lane_kerb_joint_dn(lanes[i]))}\t${rt_f3(road_lane_edge_gradient(lanes[i]))}\t${rt_sha_hex(lanes[i].albedo.view_of())}\n")
         i += 1u64
     }
     out.to_str() ?? ""

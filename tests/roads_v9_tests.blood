@@ -263,49 +263,62 @@ test "v0.9.0 dropped kerbs: flush 0.0 m lip, 1.75 m ramp blend, 0.6 m tactile st
     let ks = trimmed_kerb_sidewalk(hf, net, js, opts)
     assert ks.dropped_kerbs == 1u64
     assert ks.tactile_zones == 1u64
-    assert ks.tactile.tris > 0u64 && ks.tactile.verts > 0u64
-    assert v9_ok(ks.tactile.width_m, TACTILE_W_M, 1.0e-12)
-    // every tactile vertex sits on the sidewalk surface (lift + local kerb height)
+    assert ks.tactile_pads == TACTILE_PADS_PER_CROSSING
+    assert TACTILE_PADS_PER_CROSSING == 1u64
+    assert v9_ok(TACTILE_PAD_DEPTH_M, 0.6, 1.0e-12)
+    // one straight pad: width = 2 × 3.2 m, depth 0.6 m, 0.5 m segments
+    let segs = 13u64
+    assert ks.tactile.verts == 2u64 * (segs + 1u64)
+    assert ks.tactile.tris == 2u64 * segs
+    // every pad vertex sits on the dropped sidewalk surface (lip height 0)
     let n = ks.tactile.verts
-    assert n % 2u64 == 0u64
     let i = 0u64
     while i < n {
         let x = ks.tactile.positions[i * 3u64].to_f64()
         let y = ks.tactile.positions[i * 3u64 + 1u64].to_f64()
         let z = ks.tactile.positions[i * 3u64 + 2u64].to_f64()
         let rel = y - height_at(hf, x, z) - 0.02
-        assert rel >= -1.0e-3 && rel <= 0.15 + 1.0e-3
-        // u is the across-strip coordinate (0 inner, 1 outer)
+        assert rel >= -1.0e-3 && rel <= 1.0e-3
+        // u is the across-depth coordinate (0 kerb edge, 1 outward)
         let u = ks.tactile.uvs[i * 2u64].to_f64()
-        assert v9_ok(u, if i % 2u64 == 0u64 { 0.0 } else { 1.0 }, 1.0e-6)
+        assert v9_ok(u, if i < segs + 1u64 { 0.0 } else { 1.0 }, 1.0e-6)
         i += 1u64
     }
-    // each station pair is one TACTILE_W_M-wide band
-    let s = 0u64
-    while s + 1u64 < n {
-        let ax = ks.tactile.positions[s * 3u64].to_f64()
-        let az = ks.tactile.positions[s * 3u64 + 2u64].to_f64()
-        let bx = ks.tactile.positions[(s + 1u64) * 3u64].to_f64()
-        let bz = ks.tactile.positions[(s + 1u64) * 3u64 + 2u64].to_f64()
-        let d = std.f64.sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az))
-        assert v9_ok(d, TACTILE_W_M, 0.02)
-        s += 2u64
+    // row 0 is one straight chord of the crossing width, not a corner ribbon
+    let ax = ks.tactile.positions[0u64].to_f64()
+    let az = ks.tactile.positions[2u64].to_f64()
+    let bx = ks.tactile.positions[segs * 3u64].to_f64()
+    let bz = ks.tactile.positions[segs * 3u64 + 2u64].to_f64()
+    let wchord = std.f64.sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az))
+    assert v9_ok(wchord, 6.4, 1.0e-3)
+    let j = 1u64
+    while j < segs {
+        let jx = ks.tactile.positions[j * 3u64].to_f64()
+        let jz = ks.tactile.positions[j * 3u64 + 2u64].to_f64()
+        let cross = (bx - ax) * (jz - az) - (bz - az) * (jx - ax)
+        assert std.f64.abs(cross) / wchord <= 0.01
+        j += 1u64
     }
-    // tactile v follows its own arc length (>= 0, non-decreasing per station)
-    let last_v = -1.0
-    let q = 0u64
-    while q < n {
-        let v = ks.tactile.uvs[q * 2u64 + 1u64].to_f64()
-        assert v >= 0.0 && v >= last_v - 1.0e-9
-        last_v = v
-        q += 2u64
+    // the two rows are exactly TACTILE_PAD_DEPTH_M apart
+    let d = 0u64
+    while d <= segs {
+        let x0 = ks.tactile.positions[d * 3u64].to_f64()
+        let z0 = ks.tactile.positions[d * 3u64 + 2u64].to_f64()
+        let x1 = ks.tactile.positions[(segs + 1u64 + d) * 3u64].to_f64()
+        let z1 = ks.tactile.positions[(segs + 1u64 + d) * 3u64 + 2u64].to_f64()
+        let dd = std.f64.sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0))
+        assert v9_ok(dd, TACTILE_PAD_DEPTH_M, 2.0e-3)
+        d += 1u64
     }
+    // v runs along the crossing width in 0.6 m blister tiles
+    assert v9_ok(ks.tactile.uvs[0u64 * 2u64 + 1u64].to_f64(), 0.0, 1.0e-9)
+    assert v9_ok(ks.tactile.uvs[segs * 2u64 + 1u64].to_f64(), 6.4 / TACTILE_W_M, 1.0e-6)
     // no zone -> no tactile geometry
     let kn = trimmed_kerb_sidewalk(hf, net, js, KerbSidewalkOpts.default())
-    assert kn.tactile_zones == 0u64 && kn.tactile.tris == 0u64
+    assert kn.tactile_zones == 0u64 && kn.tactile_pads == 0u64 && kn.tactile.tris == 0u64
 }
 
-test "v0.9.0 markings: decal quads lift 0, roles counted, no crossing quad inside a junction" {
+test "v0.9.1 markings: all StripDecal, stop/zebra decals inside junctions, lift 0" {
     let hf = v9_nhf()
     let nx = v9_net_x()
     let jx = v9_juncs(nx)
@@ -316,36 +329,40 @@ test "v0.9.0 markings: decal quads lift 0, roles counted, no crossing quad insid
     // paint rests on the road strip surface (surface lift 0.02, zero paint lift)
     assert v9_heights_ok(hf, mx.positions.view_of(), 0.02, 2.0e-4)
     assert mx.roles.len() == mx.verts / 4u64
-    assert mx.strip_decals + mx.junction_paints == mx.roles.len()
-    assert mx.junction_paints == mx.stop_bars
+    assert mx.strip_decals == mx.roles.len()
     assert mx.strip_decals > 0u64
+    assert mx.dropped_in_junction == 0u64
+    assert mx.junction_decals > 0u64
     assert marking_role_name(MarkingRole.StripDecal) == "strip-decal"
-    assert marking_role_name(MarkingRole.JunctionPaint) == "junction-paint"
-    // stop bars are junction paint; dashes/edge lines are strip decals
+    // junction paint is decal geometry inside the ring (KI-W15-1 retired)
     let q = 0u64
     while q < jx.len() {
-        assert v9_mark_tris_inside(mx.positions.view_of(), mx.indices.view_of(), jx[q].ring_xz.view_of()) == 0u64
+        if jx[q].degree >= 3u64 {
+            assert v9_mark_tris_inside(mx.positions.view_of(), mx.indices.view_of(), jx[q].ring_xz.view_of()) > 0u64
+        }
         q += 1u64
     }
-    // zebra crossing request: bars stay outside every junction polygon
+    // zebra crossing request: bars are decals inside the junction polygon
     let mz = MarkingOpts.default()
     marking_opts_add_zebra(mut mz, 1u64, true)
     marking_opts_add_zebra(mut mz, 0u64, false)
     let mzk = road_markings_trimmed(hf, nx, jx, mz)
-    assert mzk.zebra_bars == 8u64 && mzk.junction_paints >= mzk.stop_bars
+    assert mzk.zebra_bars == 8u64
+    assert mzk.junction_decals > 0u64
     assert mzk.decal == true && v9_ok(mzk.lift_m, 0.0, 1.0e-12)
     assert v9_heights_ok(hf, mzk.positions.view_of(), 0.02, 2.0e-4)
     let r = 0u64
     while r < jx.len() {
-        assert v9_mark_tris_inside(mzk.positions.view_of(), mzk.indices.view_of(), jx[r].ring_xz.view_of()) == 0u64
+        if jx[r].degree >= 3u64 {
+            assert v9_mark_tris_inside(mzk.positions.view_of(), mzk.indices.view_of(), jx[r].ring_xz.view_of()) > 0u64
+        }
         r += 1u64
     }
-    // roles are exactly the two decal kinds
+    // the single role variant is exhaustive
     let k = 0u64
     while k < mx.roles.len() {
         match mx.roles[k] {
             .StripDecal => {},
-            .JunctionPaint => {},
         }
         k += 1u64
     }
@@ -470,36 +487,57 @@ test "v0.9.0 nested DemPatch: 1 m patch over the 10 m base grid; priority wins" 
     assert v9_ok(dem_patch_sample(tie.view_of(), 50.0, 50.0) ?? -1.0, 205.0, 1.0e-6)
 }
 
-test "v0.9.0 corner-fan paver remap: per-column arc v on fillet arcs, equal on straights" {
+test "v0.9.1 corner-fan UV: arc-length u monotone, texel stretch <= 1.25" {
     let hf = v9_nhf()
     let net = v9_net_x()
     let js = v9_juncs(net)
     let o = KerbSidewalkOpts.default()
     o.clip_over_carriageway = false
     o.face_road_fix = false
+    assert road_fan_uv_name(o.fan_uv) == "arc-length"
+    assert road_fan_uv_name(RoadFanUv.Radial) == "radial"
     let ks = trimmed_kerb_sidewalk(hf, net, js, o)
     assert ks.sidewalk.verts % 3u64 == 0u64
-    // unclipped sidewalk verts are station triples (inner, crown, outer);
-    // on the four fillet arcs the outer column's arc (and v) is longer.
-    let differing = 0u64
-    let max0 = 0.0
-    let max2 = 0.0
     let stations = ks.sidewalk.verts / 3u64
+    // u = column arc / 2.4 m is monotone per column; v = radial / 2.4 m
+    // (0, 1.0, 2.0 over the 2.0 m band) is constant per column.
+    let last0 = -1.0
+    let last1 = -1.0
+    let last2 = -1.0
     let s = 0u64
     while s < stations {
         let u0 = ks.sidewalk.uvs[s * 6u64].to_f64()
+        let u1 = ks.sidewalk.uvs[s * 6u64 + 2u64].to_f64()
         let u2 = ks.sidewalk.uvs[s * 6u64 + 4u64].to_f64()
         let v0 = ks.sidewalk.uvs[s * 6u64 + 1u64].to_f64()
+        let v1 = ks.sidewalk.uvs[s * 6u64 + 3u64].to_f64()
         let v2 = ks.sidewalk.uvs[s * 6u64 + 5u64].to_f64()
-        assert v9_ok(u0, 0.0, 1.0e-9) && v9_ok(u2, 1.0, 1.0e-9)
-        if v2 - v0 > 1.0e-4 { differing += 1u64 }
-        if v0 > max0 { max0 = v0 }
-        if v2 > max2 { max2 = v2 }
+        assert u0 >= last0 - 1.0e-9 && u1 >= last1 - 1.0e-9 && u2 >= last2 - 1.0e-9
+        last0 = u0
+        last1 = u1
+        last2 = u2
+        assert v9_ok(v0, 0.0, 1.0e-6)
+        assert v9_ok(v1, 1.0 / SIDEWALK_PAVER_TILE_M, 1.0e-6)
+        assert v9_ok(v2, 2.0 / SIDEWALK_PAVER_TILE_M, 1.0e-6)
         s += 1u64
     }
-    assert differing >= 4u64
-    assert max2 > max0 + 1.0e-3
-    // straight run: both columns advance by the same per-station arc (no warp)
+    assert last2 > last0 + 1.0e-3
+    // no concentric stretch: the across-band and along-arc texel densities
+    // match within 1.25× (measured 1.0 on the fan)
+    let stretch = sidewalk_fan_stretch(ks.sidewalk, o.fan_uv)
+    assert stretch > 0.9 && stretch <= 1.25
+    // control: the legacy radial mapping leaves the paver grid wider than the
+    // 2.4 m tile across a 2.0 m band (measured ~1.2× vs ~1.0×)
+    let r = KerbSidewalkOpts.default()
+    r.clip_over_carriageway = false
+    r.face_road_fix = false
+    r.fan_uv = RoadFanUv.Radial
+    let kr = trimmed_kerb_sidewalk(hf, net, js, r)
+    let srad = sidewalk_fan_stretch(kr.sidewalk, RoadFanUv.Radial)
+    assert srad > stretch + 0.05
+    // only UVs differ between the modes; positions are identical
+    assert v9_fnv_f32(ks.sidewalk.positions.view_of()) == v9_fnv_f32(kr.sidewalk.positions.view_of())
+    // straight run: every column advances by the same arc per station
     let ns = v9_net_straight_100()
     let kss = trimmed_kerb_sidewalk(hf, ns, v9_juncs(ns), KerbSidewalkOpts.default())
     let nst = kss.sidewalk.verts / 3u64
@@ -512,10 +550,10 @@ test "v0.9.0 corner-fan paver remap: per-column arc v on fillet arcs, equal on s
         let x1 = kss.sidewalk.positions[(t + 1u64) * 9u64].to_f64()
         // only consecutive stations on the straight run (away from the end caps)
         if std.f64.abs(z0) > 3.4 && std.f64.abs(z1) > 3.4 && x0 > 20.0 && x0 < 80.0 && x1 > 20.0 && x1 < 80.0 {
-            let a0 = kss.sidewalk.uvs[t * 6u64 + 1u64].to_f64()
-            let a1 = kss.sidewalk.uvs[(t + 1u64) * 6u64 + 1u64].to_f64()
-            let c0 = kss.sidewalk.uvs[t * 6u64 + 5u64].to_f64()
-            let c1 = kss.sidewalk.uvs[(t + 1u64) * 6u64 + 5u64].to_f64()
+            let a0 = kss.sidewalk.uvs[t * 6u64].to_f64()
+            let a1 = kss.sidewalk.uvs[(t + 1u64) * 6u64].to_f64()
+            let c0 = kss.sidewalk.uvs[t * 6u64 + 4u64].to_f64()
+            let c1 = kss.sidewalk.uvs[(t + 1u64) * 6u64 + 4u64].to_f64()
             assert v9_ok(a1 - a0, c1 - c0, 1.0e-4)
             compared += 1u64
         }
@@ -524,7 +562,7 @@ test "v0.9.0 corner-fan paver remap: per-column arc v on fillet arcs, equal on s
     assert compared >= 8u64
 }
 
-test "v0.9.0 junction apron + baked paint UVs: apron lane band, paint cell, deterministic" {
+test "v0.9.1 junction apron: clean apron UVs with the legacy paint flag, deterministic" {
     let hf = v9_nhf()
     let nx = v9_net_x()
     let jx = v9_juncs(nx)
@@ -537,15 +575,16 @@ test "v0.9.0 junction apron + baked paint UVs: apron lane band, paint cell, dete
         assert u >= APRON_UV_U_MIN - 1.0e-6 && u <= APRON_UV_U_MAX + 1.0e-6
         i += 1u64
     }
+    // v0.9.1: the legacy paint flag no longer switches UVs — baked junction
+    // paint is retired and the clean apron lane is always used (KI-50).
     let jp = junction_surface_mesh(jx, hf, 0.02, 8.0, true)
     assert jp.paint == true
     assert jp.verts == jt.verts && jp.tris == jt.tris
+    assert v9_fnv_f32(jp.uvs.view_of()) == v9_fnv_f32(jt.uvs.view_of())
     let q = 0u64
     while q < jp.verts {
         let u = jp.uvs[q * 2u64].to_f64()
-        let v = jp.uvs[q * 2u64 + 1u64].to_f64()
-        assert u >= 0.0 && u <= 1.0
-        assert v >= 0.0 && v < 1.0
+        assert u >= APRON_UV_U_MIN - 1.0e-6 && u <= APRON_UV_U_MAX + 1.0e-6
         q += 1u64
     }
     // deterministic + role mapping
@@ -558,4 +597,107 @@ test "v0.9.0 junction apron + baked paint UVs: apron lane band, paint cell, dete
     let sq: [f64; 8] = [0.0, 0.0, 0.0, 8.0, 8.0, 8.0, 8.0, 0.0]
     let p = drape_polygon_mesh(hf, sq, 0.02, 8.0)
     assert p.paint == false
+}
+
+test "v0.9.1 kerb joint: >= 12 DN at the view texel, manifest stat" {
+    let t = road_lane_kerb(4242u64, 512u64, 512u64)
+    let dn = road_lane_kerb_joint_dn(t)
+    assert v9_ok(ROAD_KERB_JOINT_CONTRAST, 12.0, 1.0e-12)
+    assert v9_ok(ROAD_KERB_JOINT_BAND_M, 0.018, 1.0e-12)
+    assert dn >= ROAD_KERB_JOINT_CONTRAST
+    // resolution-independent: the 96² test cell measures the same joint at the
+    // 128 columns/m view texel
+    let t96 = road_lane_kerb(4242u64, 96u64, 96u64)
+    assert road_lane_kerb_joint_dn(t96) >= ROAD_KERB_JOINT_CONTRAST
+    // the joint is local: the middle of the stone face keeps the base tone
+    let row = (0.72 * t.h.to_f64()).to_u64()
+    let seam = t.albedo[(row * t.w + 0u64) * 4u64].to_f64()
+    let face = t.albedo[(row * t.w + t.w / 2u64) * 4u64].to_f64()
+    assert face > seam + 12.0
+    // non-kerb lanes have no joint stat
+    let lanes = road_atlas_bake(4242u64, 96u64)
+    assert road_lane_kerb_joint_dn(lanes[ROAD_LANE_ASPHALT]) == 0.0
+    assert road_lane_kerb_joint_dn(lanes[ROAD_LANE_APRON]) == 0.0
+    // manifest pins the stat (header + committed fixture)
+    let mf = road_atlas_manifest(lanes.view_of())
+    assert v9_contains(mf, "joint_dn")
+    assert v9_contains(mf, "edge_dn")
+    provide { std.sys.Host } {
+        let txt = std.sys.Fs.read_text("tests/fixtures/roads/road_atlas_manifest.tsv".clone())?
+        assert v9_contains(txt, "joint_dn")
+        assert v9_contains(txt, "road_kerb_albedo.png\tkerb\t512\t512")
+    }
+}
+
+test "v0.9.1 tactile pads: one per crossing approach, straight at a corner return" {
+    let hf = v9_nhf()
+    let net = v9_net_x()
+    let js = v9_juncs(net)
+    let o = KerbSidewalkOpts.default()
+    // four crossing approaches (one per X arm) + one at the corner return arc
+    kerb_opts_add_zone(mut o, 30.0, 3.5, 1.2)
+    kerb_opts_add_zone(mut o, -30.0, 3.5, 1.2)
+    kerb_opts_add_zone(mut o, 3.5, 30.0, 1.2)
+    kerb_opts_add_zone(mut o, 3.5, -30.0, 1.2)
+    kerb_opts_add_zone(mut o, 3.0, 3.0, 1.2)
+    let ks = trimmed_kerb_sidewalk(hf, net, js, o)
+    assert ks.dropped_kerbs == 5u64
+    assert ks.tactile_zones == 5u64
+    assert ks.tactile_pads == 5u64 * TACTILE_PADS_PER_CROSSING
+    // one pad = 2 rows × (segments + 1); width 2.4 m at 0.5 m segments = 5
+    let segs = 5u64
+    assert ks.tactile.verts == 5u64 * 2u64 * (segs + 1u64)
+    assert ks.tactile.tris == 5u64 * 2u64 * segs
+    let p = 0u64
+    while p < 5u64 {
+        let base = p * 2u64 * (segs + 1u64)
+        let ax = ks.tactile.positions[base * 3u64].to_f64()
+        let az = ks.tactile.positions[base * 3u64 + 2u64].to_f64()
+        let bx = ks.tactile.positions[(base + segs) * 3u64].to_f64()
+        let bz = ks.tactile.positions[(base + segs) * 3u64 + 2u64].to_f64()
+        let w = std.f64.sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az))
+        assert v9_ok(w, 2.4, 2.0e-3)
+        // every row-0 vertex sits on the straight chord: no corner ribbon
+        let j = 1u64
+        while j < segs {
+            let px = ks.tactile.positions[(base + j) * 3u64].to_f64()
+            let pz = ks.tactile.positions[(base + j) * 3u64 + 2u64].to_f64()
+            let cross = (bx - ax) * (pz - az) - (bz - az) * (px - ax)
+            assert std.f64.abs(cross) / w <= 0.01
+            j += 1u64
+        }
+        // row 1 is the same pad 0.6 m outward
+        let d = 0u64
+        while d <= segs {
+            let x0 = ks.tactile.positions[(base + d) * 3u64].to_f64()
+            let z0 = ks.tactile.positions[(base + d) * 3u64 + 2u64].to_f64()
+            let x1 = ks.tactile.positions[(base + segs + 1u64 + d) * 3u64].to_f64()
+            let z1 = ks.tactile.positions[(base + segs + 1u64 + d) * 3u64 + 2u64].to_f64()
+            let dd = std.f64.sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0))
+            assert v9_ok(dd, TACTILE_PAD_DEPTH_M, 2.0e-3)
+            d += 1u64
+        }
+        p += 1u64
+    }
+}
+
+test "v0.9.1 paint lane: 2x texel density, hard paint edge gradient" {
+    let p = road_lane_paint(4242u64, 128u64)
+    assert ROAD_PAINT_TEXEL_SCALE == 2u64
+    assert p.w == 256u64 && p.h == 256u64
+    let g = road_lane_edge_gradient(p)
+    assert v9_ok(ROAD_PAINT_EDGE_GRADIENT_MIN, 120.0, 1.0e-12)
+    assert g >= ROAD_PAINT_EDGE_GRADIENT_MIN
+    // atlas bakes the paint lane at 2× the other cells
+    let lanes = road_atlas_bake(4242u64, 96u64)
+    assert lanes[ROAD_LANE_ASPHALT].w == 96u64
+    assert lanes[ROAD_LANE_PAINT].w == 192u64 && lanes[ROAD_LANE_PAINT].h == 192u64
+    assert road_lane_edge_gradient(lanes[ROAD_LANE_PAINT]) >= ROAD_PAINT_EDGE_GRADIENT_MIN
+    // non-paint lanes with soft content stay below the paint gate
+    assert road_lane_edge_gradient(lanes[ROAD_LANE_APRON]) < ROAD_PAINT_EDGE_GRADIENT_MIN
+    // committed fixture was re-baked at 2× density (512 → 1024²)
+    provide { std.sys.Host } {
+        let txt = std.sys.Fs.read_text("tests/fixtures/roads/road_atlas_manifest.tsv".clone())?
+        assert v9_contains(txt, "road_paint_albedo.png\tpaint\t1024\t1024")
+    }
 }
