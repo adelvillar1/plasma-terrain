@@ -155,8 +155,8 @@ priv fn seam_gap(hf: Heightfield, a: RingSpec, b: RingSpec) -> f64 {
     max_gap
 }
 
-fn main() -> u8 {
-    provide { std.sys.Host } {
+fn main() -> u8 needs { std.sys.Host } {
+    {
         let out = std.bytes.Bytes.new()
         let hp = HeightParams.default()
         let t0 = std.perf.now_ns()
