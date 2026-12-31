@@ -1,0 +1,124 @@
+/// Building seat on real terrain (Wave 17 P3, port of city-3d's
+/// `profile()` / `foundations()` idea): split footprint edges at terrain grid
+/// lines so the bilinear heightfield's exact extremes along the ring are
+/// found, then return the pad datum (highest terrain point under the ring) and
+/// the foot (lowest) — the skirt needed to close the wall to the ground is
+/// `datum - foot`. Pure and total; invalid grids/rings yield (0, 0).
+namespace terrain
+
+/// One sample along a footprint edge: `t` in 0..1 and terrain height `h`.
+pub struct EdgeSample {
+    pub t: f64
+    pub h: f64
+}
+
+/// Collect the edge parameters where segment a-b crosses grid lines of `hf`
+/// (both axes) plus the endpoints, sorted ascending and de-duplicated.
+priv fn grid_ts(hf: Heightfield, ax: f64, az: f64, bx: f64, bz: f64) -> Vec<f64> {
+    let ts = Vec.with_capacity<f64>(8u64)
+    ts.push(0.0)
+    ts.push(1.0)
+    let n = hf.grid_n
+    let cell = hf.cell_m
+    if n >= 2u64 && cell > 1.0e-9 {
+        let gx0 = hf.origin_x - hf.half_extent_m
+        let gz0 = hf.origin_z - hf.half_extent_m
+        let dx = bx - ax
+        let dz = bz - az
+        if std.f64.abs(dx) > 1.0e-12 {
+            let k = 0u64
+            while k < n {
+                let xg = gx0 + k.to_f64() * cell
+                let t = (xg - ax) / dx
+                if t > 1.0e-12 && t < 1.0 - 1.0e-12 { ts.push(t) }
+                k += 1u64
+            }
+        }
+        if std.f64.abs(dz) > 1.0e-12 {
+            let k = 0u64
+            while k < n {
+                let zg = gz0 + k.to_f64() * cell
+                let t = (zg - az) / dz
+                if t > 1.0e-12 && t < 1.0 - 1.0e-12 { ts.push(t) }
+                k += 1u64
+            }
+        }
+    }
+    // Insertion sort + de-duplicate (within 1e-9).
+    let m = ts.len()
+    let a = 1u64
+    while a < m {
+        let key = ts[a]
+        let mut_b = a
+        while mut_b > 0u64 && ts[mut_b - 1u64] > key {
+            ts[mut_b] = ts[mut_b - 1u64]
+            mut_b -= 1u64
+        }
+        ts[mut_b] = key
+        a += 1u64
+    }
+    let out = Vec.with_capacity<f64>(m)
+    let i = 0u64
+    while i < m {
+        if i == 0u64 || std.f64.abs(ts[i] - ts[i - 1u64]) > 1.0e-9 { out.push(ts[i]) }
+        i += 1u64
+    }
+    out
+}
+
+/// Terrain height profile along footprint edge a -> b: samples at the
+/// endpoints and at every grid-line crossing (where a bilinear heightfield's
+/// extremes along the segment can occur), in order of increasing `t`.
+pub fn edge_profile(hf: Heightfield, ax: f64, az: f64, bx: f64, bz: f64) -> Vec<EdgeSample> {
+    let ts = grid_ts(hf, ax, az, bx, bz)
+    let out = Vec.with_capacity<EdgeSample>(ts.len())
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let h = height_at(hf, ax + (bx - ax) * t, az + (bz - az) * t)
+        out.push(EdgeSample { t: t, h: h })
+        i += 1u64
+    }
+    out
+}
+
+/// Building seat profile for a footprint ring (`ring_xz` is a flat list of
+/// x, z pairs, open ring): `(datum_m, foot_m)` — datum is the highest terrain
+/// height along the ring (pad elevation), foot the lowest (skirt bottom).
+/// Returns (0, 0) for rings with fewer than 3 points or an invalid grid.
+pub fn building_base_profile(hf: Heightfield, ring_xz: [f64]) -> (f64, f64) {
+    let n = ring_xz.len() / 2u64
+    if n < 3u64 || hf.grid_n < 2u64 || hf.heights.len() != hf.grid_n * hf.grid_n {
+        return (0.0, 0.0)
+    }
+    let mut_datum = -1.0e30
+    let mut_foot = 1.0e30
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let ax = ring_xz[i * 2u64]
+        let az = ring_xz[i * 2u64 + 1u64]
+        let bx = ring_xz[j * 2u64]
+        let bz = ring_xz[j * 2u64 + 1u64]
+        let prof = edge_profile(hf, ax, az, bx, bz)
+        let k = 0u64
+        while k < prof.len() {
+            let h = prof[k].h
+            if h > mut_datum { mut_datum = h }
+            if h < mut_foot { mut_foot = h }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if mut_datum < -1.0e29 { return (0.0, 0.0) }
+    (mut_datum, mut_foot)
+}
+
+/// Convenience for builders: `(base_m, fill_m)` where `base_m` is the pad
+/// datum and `fill_m = max(0, datum - foot)` is the plinth skirt depth needed
+/// to close the footprint to the lowest terrain point. Total.
+pub fn building_seat(hf: Heightfield, ring_xz: [f64]) -> (f64, f64) {
+    let (datum, foot) = building_base_profile(hf, ring_xz)
+    let d = datum - foot
+    (datum, if d > 0.0 { d } else { 0.0 })
+}

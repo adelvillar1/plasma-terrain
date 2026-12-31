@@ -1,0 +1,101 @@
+/// Tests for terrain building seat profile (`building_base.blood`): flat and
+/// sloped heightfields, grid-line edge splitting, exact bilinear extremes,
+/// degenerate rings.
+namespace terrain
+
+priv fn bb_flat(h: f32, n: u64, half: f64) -> Heightfield {
+    let hs = Vec.with_capacity<f32>(n * n)
+    let i = 0u64
+    while i < n * n {
+        hs.push(h)
+        i += 1u64
+    }
+    match heightfield_from_dem(move hs, 0.0, 0.0, half, n) {
+        .Some(v) => v
+        .None => heightfield_new(HeightParams { erosion_passes: 0u64, ..HeightParams.default() }, 0.0, 0.0, 4.0, 2u64)
+    }
+}
+
+priv fn bb_ramp(slope: f64, base: f64, n: u64, half: f64) -> Heightfield {
+    let cell = (2.0 * half) / (n - 1u64).to_f64()
+    let hs = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            let x = -half + ix.to_f64() * cell
+            hs.push((base + slope * x).to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    match heightfield_from_dem(move hs, 0.0, 0.0, half, n) {
+        .Some(v) => v
+        .None => bb_flat(0.0f32, 2u64, 4.0)
+    }
+}
+
+priv fn bb_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "terrain building_base: flat ground seat has no skirt" {
+    let hf = bb_flat(10.0f32, 5u64, 40.0)
+    let ring_xz: [f64; 8] = [-10.0, -10.0, 10.0, -10.0, 10.0, 10.0, -10.0, 10.0]
+    let (datum, foot) = building_base_profile(hf, ring_xz)
+    assert bb_near(datum, 10.0, 1e-4) && bb_near(foot, 10.0, 1e-4)
+    let (base, fill) = building_seat(hf, ring_xz)
+    assert bb_near(base, 10.0, 1e-4) && bb_near(fill, 0.0, 1e-4)
+}
+
+test "terrain building_base: sloped ground datum/foot at ring extremes" {
+    // Ramp h = x over a 5x5 grid (half 40, cell 20, grid lines -40..40).
+    let hf = bb_ramp(1.0, 0.0, 5u64, 40.0)
+    let ring_xz: [f64; 8] = [-3.0, -12.0, 17.0, -12.0, 17.0, 12.0, -3.0, 12.0]
+    let (datum, foot) = building_base_profile(hf, ring_xz)
+    assert bb_near(datum, 17.0, 1e-3)
+    assert bb_near(foot, -3.0, 1e-3)
+    let (base, fill) = building_seat(hf, ring_xz)
+    assert bb_near(base, 17.0, 1e-3)
+    assert bb_near(fill, 20.0, 1e-3)
+}
+
+test "terrain building_base: edge_profile splits at grid lines" {
+    let hf = bb_ramp(1.0, 0.0, 5u64, 40.0)
+    let prof = edge_profile(hf, -3.0, 0.0, 17.0, 0.0)
+    // Endpoints plus the x = 0 grid line crossing at t = 3/20.
+    assert prof.len() == 3u64
+    assert bb_near(prof[0u64].t, 0.0, 1e-9) && bb_near(prof[0u64].h, -3.0, 1e-3)
+    assert bb_near(prof[1u64].t, 0.15, 1e-9) && bb_near(prof[1u64].h, 0.0, 1e-3)
+    assert bb_near(prof[2u64].t, 1.0, 1e-9) && bb_near(prof[2u64].h, 17.0, 1e-3)
+    // Fully inside one cell: only the endpoints.
+    let inside = edge_profile(hf, 2.0, 2.0, 8.0, 6.0)
+    assert inside.len() == 2u64
+    // Monotone t for a diagonal crossing several lines.
+    let diag = edge_profile(hf, -45.0, -45.0, 45.0, 45.0)
+    assert diag.len() >= 5u64
+    let i = 1u64
+    while i < diag.len() {
+        assert diag[i].t > diag[i - 1u64].t
+        i += 1u64
+    }
+}
+
+test "terrain building_base: concave ring and degenerate inputs" {
+    let hf = bb_ramp(0.5, 2.0, 5u64, 40.0)
+    // L-shaped footprint spanning x in [-10, 30], z in [-10, 30] (notch removed).
+    let ring_xz: [f64; 12] = [-10.0, -10.0, 30.0, -10.0, 30.0, 10.0, 10.0, 10.0, 10.0, 30.0, -10.0, 30.0]
+    let (datum, foot) = building_base_profile(hf, ring_xz)
+    assert bb_near(datum, 2.0 + 0.5 * 30.0, 1e-3)
+    assert bb_near(foot, 2.0 + 0.5 * -10.0, 1e-3)
+    // Degenerate rings.
+    let two: [f64; 4] = [0.0, 0.0, 10.0, 0.0]
+    let (d2, f2) = building_base_profile(hf, two)
+    assert d2 == 0.0 && f2 == 0.0
+    let odd: [f64; 5] = [0.0, 0.0, 10.0, 0.0, 10.0]
+    let (d3, f3) = building_base_profile(hf, odd)
+    assert d3 == 0.0 && f3 == 0.0
+    let empty: [f64; 0] = []
+    let (d4, f4) = building_base_profile(hf, empty)
+    assert d4 == 0.0 && f4 == 0.0
+}
