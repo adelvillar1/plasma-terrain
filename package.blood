@@ -1,6 +1,6 @@
 Package {
     name: "terrain"
-    version: "0.9.1"
+    version: "0.9.2"
     entry: "terrain.main"
     deps: [
         Dep { name: "geom" },

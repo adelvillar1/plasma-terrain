@@ -4832,24 +4832,29 @@ pub fn trimmed_kerb_sidewalk(
             let apn = junctions[ji].approaches[(a + 1u64) % kja]
             if ap.high_corner < mut_nc && apn.low_corner < mut_nc {
                 let mut_to = if apn.low_index <= ap.high_index { apn.low_index + ringn } else { apn.low_index }
-                let gp = Vec.with_capacity<f64>((mut_to - ap.high_index + 1u64) * 2u64)
-                let q = ap.high_index
-                while q <= mut_to {
-                    let idx = q % ringn
-                    gp.push(junctions[ji].ring_xz[idx * 2u64])
-                    gp.push(junctions[ji].ring_xz[idx * 2u64 + 1u64])
-                    q += 1u64
+                // Guard: degenerate junction rings (real OpenMapTiles road
+                // networks can produce high_index > mut_to) must skip the
+                // corner gap instead of underflowing mut_to - high_index.
+                if mut_to >= ap.high_index {
+                    let gp = Vec.with_capacity<f64>((mut_to - ap.high_index + 1u64) * 2u64)
+                    let q = ap.high_index
+                    while q <= mut_to {
+                        let idx = q % ringn
+                        gp.push(junctions[ji].ring_xz[idx * 2u64])
+                        gp.push(junctions[ji].ring_xz[idx * 2u64 + 1u64])
+                        q += 1u64
+                    }
+                    let gp2 = Vec.with_capacity<f64>(gp.len())
+                    let q2 = 0u64
+                    while q2 < gp.len() {
+                        gp2.push(gp[q2])
+                        q2 += 1u64
+                    }
+                    fwd[ap.high_corner] = apn.low_corner
+                    back[apn.low_corner] = ap.high_corner
+                    fwd_gap[ap.high_corner] = gp
+                    back_gap[apn.low_corner] = gp2
                 }
-                let gp2 = Vec.with_capacity<f64>(gp.len())
-                let q2 = 0u64
-                while q2 < gp.len() {
-                    gp2.push(gp[q2])
-                    q2 += 1u64
-                }
-                fwd[ap.high_corner] = apn.low_corner
-                back[apn.low_corner] = ap.high_corner
-                fwd_gap[ap.high_corner] = gp
-                back_gap[apn.low_corner] = gp2
             }
             a += 1u64
         }

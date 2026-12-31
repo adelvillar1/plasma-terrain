@@ -25,7 +25,7 @@ placement/density helpers including a **vegetation `DensityGrid`**
 (`density_from_cells` max-per-cell rule, `class_at`, `species_weights_at`,
 `tree_density_grid`). Pure L1 library; no GPU, I/O, services or failures.
 
-Status: **v0.9.1** (Blood 0.0.19, macOS arm64; Wave 16 Phase 0 KL-t). Pure
+Status: **v0.9.2 — `trimmed_kerb_sidewalk` guards degenerate junction rings (`mut_to < high_index` skips the corner gap; was an integer underflow trap on real OpenMapTiles road networks). v0.9.1** (Blood 0.0.19, macOS arm64; Wave 16 Phase 0 KL-t). Pure
 library: no `needs`, no failures, no I/O. Dependencies `geom` and `png`
 (`Dep { name: "geom" }`, `Dep { name: "png" }`; `png` is only used for
 `png.Image` return types — callers call `png.encode`). No app/sky vocabulary,
