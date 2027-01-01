@@ -1391,7 +1391,7 @@ terrain.density_set_grid(mut dp, move grid)
 
 ## Testing
 
-- `tests/terrain_tests.blood` — **58 pure tests** (the 52 v0.6.0 tests +
+- `tests/terrain_tests.blood` — **59 pure tests** (the 52 v0.6.0 tests +
   6 v0.7.0 additions: scanned tile tone gates + asphalt 10 m high-pass,
   `lawn_tone_v7` pure constants, `biome_ground_for` palette + slot remap,
   dry-palette bake vs lush wrapper identity, road-wear field rules with
@@ -1425,7 +1425,7 @@ terrain.density_set_grid(mut dp, move grid)
   DEM fixture FNV height hashes pinned, DensityGrid set/query/validity,
   max-per-cell rule with nested polygons, `tree_density_grid`
   identity/multiplication, class mapping + species weights.
-- `tests/roads_network_tests.blood` — **16 pure tests** (v0.5.0): class width
+- `tests/roads_network_tests.blood` — **20 pure tests** (v0.5.0): class width
   table + path-only flag + width clamps + centre-line gating; X junction
   topology (shared vertex splits both ways, incident records, 60 m half-ways,
   `network_stats`); T junction snap (endpoint within half-width + 0.25 m
@@ -1463,7 +1463,7 @@ terrain.density_set_grid(mut dp, move grid)
   `blood run --release terrain.main` (chunk PNGs + measurement JSON) and
   `scripts/gen_dem_fixtures.py` (DEM grids); provenance and numbers in
   `tests/fixtures/NOTES.md`, `materials/SOURCES.md` and `dem/NOTES.md`.
-- `tests/roads_clustered_tests.blood` — **4 v0.6.0 tests**: short-link node
+- `tests/roads_clustered_tests.blood` — **5 tests** (4 v0.6.0 + 1 v0.8.0 ribbon-clip): short-link node
   cluster (node_ids sorted, every approach trim ≤ 0.5·L, internal link has no
   strip, deterministic), 60° narrow fork cap (v0.5.0 trim > 20 m → capped
   ≤ 16 m, valid ring/seams), closed-loop way (no loop-node junction, untrimmed
@@ -1487,7 +1487,10 @@ terrain.density_set_grid(mut dp, move grid)
 - Fresh workspace copy verification: `blood check .` ok;
   `BLOOD_NO_VERDICT_CACHE=1 blood test . --release` → **95/95 passed**
   (59 `terrain_tests` + 20 `roads_network_tests` + 5
-  `roads_clustered_tests` + 11 `roads_v9_tests`; v0.9.1).
+  `roads_clustered_tests` + 11 `roads_v9_tests`; v0.9.1 — v0.10.0 adds
+  `tests/building_base_tests.blood` (4 tests), **99 total**).
+
+- `tests/building_base_tests.blood` — **4 v0.10.0 tests**: `edge_profile` / `building_base_profile` / `building_seat` on synthetic and real footprints (datum/seat heights, degenerate rings).
 
 ## Known issues
 
